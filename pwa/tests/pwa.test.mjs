@@ -91,7 +91,7 @@ test("PulseStore persists likes, playlists, history, and TTL audio cache", () =>
 
   const reloaded2 = new PulseStore(storage);
   assert.equal(reloaded2.library.playlists[0].tracks.length, 2);
-  assert.equal(reloaded2.library.playlists[0].tracks[1].id, "dz_202");
+  assert.equal(reloaded2.library.playlists[0].tracks[0].id, "dz_202");
 
   reloaded2.removeTrackFromPlaylist(found.id, "dz_202");
   assert.equal(reloaded2.library.playlists[0].tracks.length, 1);

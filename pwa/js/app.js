@@ -637,6 +637,7 @@ async function renderRoute(route) {
   if (route.type === "playlist") {
     const pl = store.library.playlists.find((p) => p.id === route.id);
     if (!pl) { popRoute(); return; }
+    const showFilter = pl.tracks.length > 15;
     dom.mainScroll.innerHTML = `
       ${headerBar("Playlist")}
       <div class="detail-hero">
@@ -651,8 +652,35 @@ async function renderRoute(route) {
         ${pl.tracks.length ? `<button type="button" class="pill-btn" data-play-list="pl_${esc(pl.id)}">Play All</button>` : `<button type="button" class="pill-btn" id="btn-pl-go-search">Add Songs</button>`}
         <button type="button" class="pill-btn danger" data-delete-playlist="${esc(pl.id)}">Delete</button>
       </div>
-      ${pl.tracks.length ? renderTrackListHtml(pl.tracks, `pl_${pl.id}`, { removePlaylistId: pl.id }) : `<div class="empty-state"><strong>Empty playlist</strong><p>Tap + on any track in Home or Search to add songs here.</p></div>`}
+      ${showFilter ? `
+        <div class="search-bar" style="margin-bottom:12px;">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="var(--text-muted)" stroke-width="1.9"><circle cx="9" cy="9" r="5.5"/><line x1="13.2" y1="13.2" x2="17" y2="17"/></svg>
+          <input type="search" id="pl-filter-input" placeholder="Filter ${pl.tracks.length} songs..." autocomplete="off" autocorrect="off" spellcheck="false" />
+        </div>
+      ` : ""}
+      <div id="playlist-tracks-root">
+        ${pl.tracks.length ? renderTrackListHtml(pl.tracks, `pl_${pl.id}`, { removePlaylistId: pl.id }) : `<div class="empty-state"><strong>Empty playlist</strong><p>Tap + on any track in Home or Search to add songs here.</p></div>`}
+      </div>
     `;
+    const filterInput = document.getElementById("pl-filter-input");
+    if (filterInput) {
+      filterInput.addEventListener("input", () => {
+        const q = filterInput.value.trim().toLowerCase();
+        const filtered = q
+          ? pl.tracks.filter((t) =>
+              (t.title || "").toLowerCase().includes(q) ||
+              (t.artist || "").toLowerCase().includes(q) ||
+              (t.album || "").toLowerCase().includes(q)
+            )
+          : pl.tracks;
+        const root = document.getElementById("playlist-tracks-root");
+        if (root) {
+          root.innerHTML = filtered.length
+            ? renderTrackListHtml(filtered, `pl_${pl.id}`, { removePlaylistId: pl.id })
+            : `<div class="empty-state"><strong>No matching songs</strong><p>Try a different filter.</p></div>`;
+        }
+      });
+    }
     return;
   }
 

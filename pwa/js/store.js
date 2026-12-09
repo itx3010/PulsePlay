@@ -165,7 +165,7 @@ export class PulseStore {
       id: track.id || `tr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     };
     if (!pl.tracks.some((t) => t.id === normalizedTrack.id)) {
-      pl.tracks.push(normalizedTrack);
+      pl.tracks.unshift(normalizedTrack);
       if (!pl.image && normalizedTrack.image) pl.image = normalizedTrack.image;
       this._save(STORAGE_KEYS.library, this.library);
       this._notify();
