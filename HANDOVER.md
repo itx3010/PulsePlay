@@ -78,6 +78,25 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — GPUI Phase 4 Pulse View, Home/Search parity, About Artist, and Win32 pickers:
+  added immersive full-screen Pulse View (`TogglePulseView` via `F` scoped to
+  `PulsePlayShell && !PulseTextInput`, cover click in Player Bar and Right Panel, expand button,
+  GPU 32-bar mirrored beat-reactive visualizer + ambient glow in `src/ui/pulse_canvas.rs`,
+  clickable artist link, drag-to-seek slider, transport/like/add controls, `Esc` closes modals
+  first then Pulse View); added Home & Search parity in `src/ui/views.rs` (`HomeFeed.made_for_you`
+  editorial shelf with region filtering and quick-play autoplay, `"Your imported playlists"` Home
+  shelf, 3-portrait Radio Station collage with `RADIO` badge and autoplay, Search
+  `top_result.kind == "artist"` card with circular portrait, fan count, Artist view navigation,
+  and Play top tracks); added cached Right Panel `"About the Artist"` card (`NowPlayingArtistInfo`
+  + 64-entry `np_artist_cache` in `src/ui/app.rs` with portrait banner, fan/album counts, and
+  `"View Artist Page"` CTA); wired off-UI-thread native Windows file/folder pickers
+  (`GetOpenFileNameW` with `OFN_NOCHANGEDIR` and `.csv`/`.json` filters, `SHBrowseForFolderW` with
+  initial folder callback in `src/tray.rs`) to Settings `"Browse..."` buttons with a `dialog_open`
+  re-entrancy guard and cross-platform stubs. Verified `cargo test -j 4` (25/25), `node --test
+  pwa/tests/pwa.test.mjs` (7/7), `cargo build --release -j 4` (18.4 MB / 17.56 MiB stripped
+  `PulsePlay.exe`, 0 Rust compiler warnings), and live release GPUI window + Win32 tray +
+  minimize-to-tray + single-instance restore (`exit 0`) + `WM_CLOSE` (`exit 0`, 0 orphan tray
+  windows) + `--server-only` HTTP 200.
 - **2026-12-09** — GPUI Phase 3 polish & release verification: added full keyboard playback
   shortcuts (`Space`, `N`/`P`, `←`/`→` ±5s seek, `↑`/`↓` ±5% volume, `M`, `S`, `R`, `Q`, `L`,
   `/`/`Ctrl+K`) scoped to `PulsePlayShell && !PulseTextInput` so text inputs are never hijacked;
