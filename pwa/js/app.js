@@ -6,7 +6,11 @@ import {
   generateHeartbeatWaveform,
   LiveBackdropRenderer
 } from "./themes.js";
-import { DeezerCatalogClient } from "./deezer.js";
+import {
+  DeezerCatalogClient,
+  isHomeFeedEmpty,
+  resolveArtistNavigationTarget
+} from "./deezer.js";
 import {
   importExportifyCsv,
   importSpotifyGdprJson,
@@ -973,14 +977,39 @@ function openImportSheet() {
   });
 }
 
-function refreshLibraryViewsIfActive() {
+function refreshLibraryViewsIfActive(changeType = "all") {
   const activeRoute = state.routeStack[state.routeStack.length - 1];
-  if (activeRoute && (activeRoute.type === "playlist" || activeRoute.type === "liked" || activeRoute.type === "recent")) {
-    renderRoute(activeRoute);
+  if (activeRoute) {
+    if (activeRoute.type === "playlist" || activeRoute.type === "liked") {
+      if (changeType !== "library" && changeType !== "all") return;
+      const prevScroll = dom.mainScroll.scrollTop;
+      const prevFilter = activeRoute.type === "playlist"
+        ? (document.getElementById("pl-filter-input")?.value || "")
+        : "";
+      renderRoute(activeRoute);
+      if (prevFilter) {
+        const nextInput = document.getElementById("pl-filter-input");
+        if (nextInput) {
+          nextInput.value = prevFilter;
+          nextInput.dispatchEvent(new Event("input"));
+        }
+      }
+      dom.mainScroll.scrollTop = prevScroll;
+      return;
+    }
+    if (activeRoute.type === "recent") {
+      if (changeType !== "history" && changeType !== "all") return;
+      const prevScroll = dom.mainScroll.scrollTop;
+      renderRoute(activeRoute);
+      dom.mainScroll.scrollTop = prevScroll;
+    }
     return;
   }
-  if (!activeRoute && state.tab === "library") {
+  if (state.tab === "library") {
+    if (changeType === "settings" || changeType === "cache") return;
+    const prevScroll = dom.mainScroll.scrollTop;
     renderLibrary();
+    dom.mainScroll.scrollTop = prevScroll;
   }
 }
 
@@ -1096,16 +1125,18 @@ const toggleCurrentLike = () => {
 dom.btnMiniLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpAddPl.addEventListener("click", () => openAddToPlaylistSheet(playback.state.currentTrack));
-dom.btnNpArtist.addEventListener("click", () => {
+dom.btnNpArtist.addEventListener("click", async () => {
   const t = playback.state.currentTrack;
   if (!t) return;
-  if (t.artistId) {
-    pushRoute({ type: "artist", id: t.artistId, name: t.artist });
+  const target = await resolveArtistNavigationTarget(t, catalog);
+  if (!target) return;
+  if (target.kind === "artist") {
+    pushRoute({ type: "artist", id: target.id, name: target.name });
   } else {
     closeNowPlaying();
-    state.searchQuery = t.artist;
+    state.searchQuery = target.query;
     switchTab("search");
-    runSearch(t.artist);
+    runSearch(target.query);
   }
 });
 
@@ -1351,9 +1382,9 @@ playback.subscribe((ps) => {
   });
 });
 
-store.subscribe(() => {
+store.subscribe((_, changeType) => {
   renderPlaybackUi(playback.state);
-  refreshLibraryViewsIfActive();
+  refreshLibraryViewsIfActive(changeType);
 });
 
 async function loadHomeFeed() {
@@ -1361,11 +1392,17 @@ async function loadHomeFeed() {
   state.homeError = null;
   if (state.tab === "home" && state.routeStack.length === 0) renderHome();
   try {
-    state.homeFeed = await catalog.buildHomeFeed({
+    const feed = await catalog.buildHomeFeed({
       favoriteArtists: store.settings.favoriteArtists,
       history: store.history,
       library: store.library
     });
+    if (isHomeFeedEmpty(feed)) {
+      state.homeFeed = null;
+      state.homeError = "Could not reach catalog. Check your connection and retry.";
+    } else {
+      state.homeFeed = feed;
+    }
     state.homeLoading = false;
   } catch (err) {
     state.homeLoading = false;

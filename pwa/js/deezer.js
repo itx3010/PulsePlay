@@ -23,6 +23,43 @@ export function isValidDeezerId(id) {
   return s.length > 0 && s.length <= 20 && /^[0-9]+$/.test(s);
 }
 
+export function primaryArtistName(raw) {
+  let primary = String(raw || "");
+  for (const sep of [",", "&", "feat.", "ft.", " x "]) {
+    const idx = primary.toLowerCase().indexOf(sep);
+    if (idx > 0) primary = primary.slice(0, idx);
+  }
+  return primary.trim();
+}
+
+export function isHomeFeedEmpty(feed) {
+  if (!feed || typeof feed !== "object") return true;
+  return (
+    (feed.artists?.length || 0) === 0 &&
+    (feed.quickPicks?.length || 0) === 0 &&
+    (feed.mixes?.length || 0) === 0 &&
+    (feed.stations?.length || 0) === 0 &&
+    (feed.trending?.length || 0) === 0
+  );
+}
+
+export async function resolveArtistNavigationTarget(track, catalogClient) {
+  if (!track) return null;
+  if (isValidDeezerId(track.artistId)) {
+    return { kind: "artist", id: String(track.artistId).trim(), name: track.artist || "Artist" };
+  }
+  const queryName = primaryArtistName(track.artist) || String(track.artist || "").trim();
+  if (queryName && catalogClient && typeof catalogClient.searchArtistByName === "function") {
+    try {
+      const matched = await catalogClient.searchArtistByName(queryName);
+      if (matched && isValidDeezerId(matched.id)) {
+        return { kind: "artist", id: String(matched.id), name: matched.name || queryName };
+      }
+    } catch {}
+  }
+  return queryName ? { kind: "search", query: queryName } : null;
+}
+
 export function extractUserTopArtists({ favoriteArtists = [], history = { recentTracks: [] }, library = { likedTracks: [], playlists: [] }, limit = 8 }) {
   const scores = new Map();
   const bump = (raw, pts) => {
