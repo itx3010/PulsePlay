@@ -1434,7 +1434,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, .wave-scrubbe
     padding: 20px;
 }
 .pl-modal-card {
-    width: min(440px, 100%);
+    width: min(468px, 100%);
     max-height: 82vh;
     background: var(--bg-panel);
     border: 1px solid var(--stroke-strong);
@@ -1520,6 +1520,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, .wave-scrubbe
     display: flex;
     gap: 8px;
     align-items: center;
+}
+.pl-create-row .text-input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+}
+.pl-create-row .btn {
+    flex-shrink: 0;
 }
 .pl-section-label {
     font-size: 11px;
