@@ -14,6 +14,8 @@ import {
 } from "../js/themes.js";
 import {
   isValidDeezerId,
+  isHomeFeedEmpty,
+  resolveArtistNavigationTarget,
   extractUserTopArtists,
   normalizeDeezerTrack,
   DeezerCatalogClient
@@ -322,4 +324,48 @@ test("createTimeoutSignal returns an AbortSignal and sw.js only falls back to in
   const swSrc = fs.readFileSync(path.join(pwaRoot, "sw.js"), "utf8");
   assert.ok(swSrc.includes('req.mode === "navigate"'));
   assert.ok(swSrc.includes("status: 503"));
+});
+
+test("isHomeFeedEmpty detects offline empty feed and PulseStore tags history vs library notifications", async () => {
+  const offlineClient = new DeezerCatalogClient(async () => {
+    throw new Error("offline");
+  });
+  const emptyFeed = await offlineClient.buildHomeFeed({});
+  assert.equal(isHomeFeedEmpty(emptyFeed), true);
+  assert.equal(isHomeFeedEmpty({ artists: [{ id: "1" }], quickPicks: [], mixes: [], stations: [], trending: [] }), false);
+
+  const store = new PulseStore(makeMemoryStorage());
+  const events = [];
+  store.subscribe((_, changeType) => events.push(changeType));
+  const track = { id: "dz_500", title: "Song", artist: "Artist" };
+  store.recordPlay(track);
+  store.toggleLike(track);
+  store.updateSettings({ motionEnabled: false });
+  store.clearAudioCache();
+  assert.deepEqual(events, ["history", "library", "settings", "cache"]);
+});
+
+test("resolveArtistNavigationTarget resolves non-numeric artistId via name lookup and falls back to search", async () => {
+  const direct = await resolveArtistNavigationTarget(
+    { artistId: "4050205", artist: "The Weeknd" },
+    { searchArtistByName: async () => { throw new Error("should not call"); } }
+  );
+  assert.deepEqual(direct, { kind: "artist", id: "4050205", name: "The Weeknd" });
+
+  const lookedUp = await resolveArtistNavigationTarget(
+    { artistId: "spotify_artist_abc", artist: "Amr Diab feat. Guest" },
+    {
+      searchArtistByName: async (name) => {
+        assert.equal(name, "Amr Diab");
+        return { id: "2792", name: "Amr Diab" };
+      }
+    }
+  );
+  assert.deepEqual(lookedUp, { kind: "artist", id: "2792", name: "Amr Diab" });
+
+  const searchFallback = await resolveArtistNavigationTarget(
+    { artistId: "yt_channel_xyz", artist: "Indie Artist" },
+    { searchArtistByName: async () => null }
+  );
+  assert.deepEqual(searchFallback, { kind: "search", query: "Indie Artist" });
 });

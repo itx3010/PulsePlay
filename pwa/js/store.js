@@ -39,9 +39,9 @@ export class PulseStore {
     return () => this.listeners.delete(fn);
   }
 
-  _notify() {
+  _notify(changeType = "all") {
     for (const fn of this.listeners) {
-      try { fn(this); } catch {}
+      try { fn(this, changeType); } catch {}
     }
   }
 
@@ -93,7 +93,7 @@ export class PulseStore {
       liked = true;
     }
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
     return liked;
   }
 
@@ -108,7 +108,7 @@ export class PulseStore {
       this.history.recentTracks.length = 120;
     }
     this._save(STORAGE_KEYS.history, this.history);
-    this._notify();
+    this._notify("history");
   }
 
   createPlaylist(name, tracks = [], origin = "custom", image = "") {
@@ -123,7 +123,7 @@ export class PulseStore {
     };
     this.library.playlists.unshift(pl);
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
     return pl;
   }
 
@@ -146,7 +146,7 @@ export class PulseStore {
       this.library.playlists.unshift(normalized);
     }
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
     return normalized;
   }
 
@@ -168,7 +168,7 @@ export class PulseStore {
       pl.tracks.unshift(normalizedTrack);
       if (!pl.image && normalizedTrack.image) pl.image = normalizedTrack.image;
       this._save(STORAGE_KEYS.library, this.library);
-      this._notify();
+      this._notify("library");
       return true;
     }
     return false;
@@ -179,13 +179,13 @@ export class PulseStore {
     if (!pl) return;
     pl.tracks = pl.tracks.filter((t) => t.id !== trackId);
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
   }
 
   deletePlaylist(playlistId) {
     this.library.playlists = this.library.playlists.filter((p) => p.id !== playlistId);
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
   }
 
   isAlbumSaved(albumId) {
@@ -210,14 +210,14 @@ export class PulseStore {
       saved = true;
     }
     this._save(STORAGE_KEYS.library, this.library);
-    this._notify();
+    this._notify("library");
     return saved;
   }
 
   updateSettings(patch) {
     this.settings = { ...this.settings, ...patch };
     this._save(STORAGE_KEYS.settings, this.settings);
-    this._notify();
+    this._notify("settings");
   }
 
   getMappedVideoId(lookupKey) {
@@ -276,6 +276,6 @@ export class PulseStore {
   clearAudioCache() {
     this.audioCache = { ytMap: {}, streams: {} };
     this._save(STORAGE_KEYS.audioCache, this.audioCache);
-    this._notify();
+    this._notify("cache");
   }
 }
