@@ -24,3 +24,11 @@ android/.idea/
 android/*.iml
 android/app/*.iml
 
+# iOS generated project & build outputs
+ios/*.xcodeproj/
+ios/build/
+ios/*.ipa
+ios/DerivedData/
+ios/PulsePlay/Info.plist
+
+

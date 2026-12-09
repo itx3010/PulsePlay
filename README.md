@@ -64,6 +64,29 @@ cd android
 
 A GitHub Actions workflow (`.github/workflows/android-apk.yml`) also builds and uploads `PulsePlay-Android.apk` automatically.
 
+## Standalone iOS App (`ios/`)
+
+PulsePlay also ships a standalone native **SwiftUI iOS** app (`iOS 16.0+`, `Swift 5.9`, `AVPlayer`, `MPNowPlayingInfoCenter`, on-device InnerTube resolver) that requires **no PC server and no `yt-dlp` binary**:
+
+- **Ad-Free On-Device Streaming & Background Audio:** Pure-Swift `YouTubeAudioResolver` queries InnerTube Search & multi-client Player (`IOS`, `ANDROID_VR`, `TVHTML5`) for native `AVPlayer` AAC/M4A & HLS streams with TTL caching, persistent video mapping, and next-2 queue prefetching. Supports background audio (`UIBackgroundModes: audio`), lock-screen artwork, Control Center scrubbing, and headphone unplug pause.
+- **Beat-Reactive UI & 12 Themes:** Native GPU-accelerated SwiftUI `TimelineView` + `Canvas` engine for all 6 animated live themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`) + 6 static dark themes, adaptive album-art accent glow, 72-bar deterministic heartbeat waveform scrubber, and 48-bar live spectrum visualizer.
+- **Full Discovery & Zero-Premium Spotify Import:** Deezer home feed (Arab Trending, Global Charts, Top Mixes, Tri-Avatar Artist Radio Stations, Favorite Artists), debounced Search with YouTube fallback, Artist pages (`Fans also like`), Album pages, plus public Spotify URL, bulk track links, Exportify `.csv`, and Spotify GDPR `.json` imports via the iOS Files picker.
+
+### Sideloading `PulsePlay-iOS.ipa`
+
+Download the unsigned `PulsePlay-iOS.ipa` from [GitHub Releases](https://github.com/itx3010/PulsePlay/releases) (or the `iOS IPA Build` Actions artifact) and install it with **AltStore**, **SideStore**, **Sideloadly**, or **TrollStore**.
+
+### Building Locally (macOS + Xcode 16 + XcodeGen)
+
+```bash
+cd ios
+brew install xcodegen
+xcodegen generate
+xcodebuild test -project PulsePlay.xcodeproj -scheme PulsePlay -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO
+```
+
+A GitHub Actions macOS workflow (`.github/workflows/ios-ipa.yml`) runs `XCTest` and packages `PulsePlay-iOS.ipa` automatically.
+
 ## Privacy & Local Data
 
 All user settings, imported playlists, listening history, caches, and OAuth tokens are stored strictly locally in `data/` (excluded via `.gitignore`) and never leave your machine.
