@@ -157,8 +157,9 @@ fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInst
         }
     });
 
-    let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray));
-    ui::launch_gpui_desktop(state, Arc::clone(&rt));
+    let (media_tx, media_rx) = mpsc::channel();
+    let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray), media_tx);
+    ui::launch_gpui_desktop(state, Arc::clone(&rt), media_rx);
     tray_handle.shutdown();
 
     let _ = stop_tx.send(());

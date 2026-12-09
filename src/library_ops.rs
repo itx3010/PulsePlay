@@ -13,6 +13,36 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FAVORITE_GENRES: usize = 16;
+const MAX_FAVORITE_ARTISTS: usize = 24;
+
+pub const ONBOARDING_GENRES: &[&str] = &[
+    "Arab Hits",
+    "Hip-Hop & Rap",
+    "Late Night R&B",
+    "Pop Anthems",
+    "Egyptian Trap",
+    "Electronic / Club",
+    "Chill / Lo-Fi",
+    "Levantine Pop",
+    "Indie & Rock",
+    "Workout Energy",
+];
+
+pub const FALLBACK_ONBOARDING_ARTISTS: &[&str] = &[
+    "AL SHAMI",
+    "Amr Diab",
+    "Siilawy",
+    "Nassif Zeytoun",
+    "Marwan Pablo",
+    "Cairokee",
+    "Sherine",
+    "The Weeknd",
+    "Eminem",
+    "Drake",
+    "Adele",
+    "Billie Eilish",
+];
 
 fn now_unix_ms() -> u128 {
     SystemTime::now()
@@ -449,6 +479,28 @@ pub async fn remove_track_from_playlist(
     Ok((pl_clone, library))
 }
 
+pub async fn update_playlist_details(
+    state: &Arc<AppState>,
+    playlist_id: &str,
+    raw_name: &str,
+    raw_description: &str,
+) -> Result<(Playlist, Library), String> {
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return Err("Playlist name is required.".to_string());
+    }
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = state.store.read_strict("library.json")?;
+    let Some(pl) = library.playlists.iter_mut().find(|p| p.id == playlist_id) else {
+        return Err("Playlist not found.".to_string());
+    };
+    pl.name = name;
+    pl.description = raw_description.trim().to_string();
+    let pl_clone = pl.clone();
+    state.store.write("library.json", &library)?;
+    Ok((pl_clone, library))
+}
+
 pub async fn delete_playlist(
     state: &Arc<AppState>,
     playlist_id: &str,
@@ -460,9 +512,9 @@ pub async fn delete_playlist(
     Ok(library)
 }
 
-pub async fn record_history(state: &Arc<AppState>, track: Track) -> Result<(), String> {
+pub async fn record_history(state: &Arc<AppState>, track: Track) -> Result<History, String> {
     if track.title.is_empty() || track.artist.is_empty() {
-        return Ok(());
+        return Ok(load_history(state));
     }
     let _guard = state.store_lock.lock().await;
     let mut history: History = state.store.read_strict("history.json")?;
@@ -474,12 +526,68 @@ pub async fn record_history(state: &Arc<AppState>, track: Track) -> Result<(), S
             title: track.title,
             artist: track.artist,
             artist_id: track.artist_id,
+            album: track.album,
+            duration_ms: track.duration_ms,
             image: track.image,
+            youtube_id: track.youtube_id,
+            source: track.source,
             played_at: iso_now(),
         },
     );
     history.recent_tracks.truncate(80);
-    state.store.write("history.json", &history)
+    state.store.write("history.json", &history)?;
+    Ok(history)
+}
+
+pub async fn clear_history(state: &Arc<AppState>) -> Result<History, String> {
+    let _guard = state.store_lock.lock().await;
+    let empty = History::default();
+    state.store.write("history.json", &empty)?;
+    Ok(empty)
+}
+
+fn sanitize_taste_list(raw: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let clean = item.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if seen.insert(key) {
+            out.push(clean);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub async fn save_taste_preferences(
+    state: &Arc<AppState>,
+    genres: Vec<String>,
+    artists: Vec<String>,
+    onboarding_complete: bool,
+) -> Result<Settings, String> {
+    let clean_genres = sanitize_taste_list(genres, MAX_FAVORITE_GENRES);
+    let clean_artists = sanitize_taste_list(artists, MAX_FAVORITE_ARTISTS);
+    let _guard = state.store_lock.lock().await;
+    let mut settings: Settings = state.store.read_strict("settings.json")?;
+    settings.favorite_genres = clean_genres;
+    settings.favorite_artists = clean_artists;
+    settings.onboarding_complete = onboarding_complete;
+    state.store.write("settings.json", &settings)?;
+    Ok(settings)
+}
+
+pub async fn mark_onboarding_complete(state: &Arc<AppState>) -> Result<Settings, String> {
+    let _guard = state.store_lock.lock().await;
+    let mut settings: Settings = state.store.read_strict("settings.json")?;
+    settings.onboarding_complete = true;
+    state.store.write("settings.json", &settings)?;
+    Ok(settings)
 }
 
 pub async fn save_theme(state: &Arc<AppState>, theme_id: &str) -> Result<Settings, String> {
@@ -777,5 +885,73 @@ mod tests {
         );
         assert_eq!(qidx, None);
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_playlist_edit_history_and_taste_preferences() {
+        let root = temp_root("phase3_ops");
+        let state = AppState::new(&root, 43897).expect("AppState init");
+        let t1 = sample_track("tr_h1", "Midnight City");
+        let t2 = sample_track("tr_h2", "Starboy");
+
+        let (_, _, pl, _) = create_playlist(&state, "Original", "Old desc", Some(t1.clone()))
+            .await
+            .expect("create playlist");
+
+        assert!(update_playlist_details(&state, &pl.id, "   ", "desc")
+            .await
+            .is_err());
+        assert!(update_playlist_details(&state, "unknown_pl", "New", "desc")
+            .await
+            .is_err());
+
+        let (updated, lib) =
+            update_playlist_details(&state, &pl.id, "  Night Drive  ", "  Synthwave  ")
+                .await
+                .expect("update details");
+        assert_eq!(updated.name, "Night Drive");
+        assert_eq!(updated.description, "Synthwave");
+        assert_eq!(lib.playlists[0].name, "Night Drive");
+        assert_eq!(lib.playlists[0].description, "Synthwave");
+
+        let hist1 = record_history(&state, t1.clone()).await.expect("hist 1");
+        assert_eq!(hist1.recent_tracks.len(), 1);
+        assert_eq!(hist1.recent_tracks[0].album, "Test Album");
+        assert_eq!(hist1.recent_tracks[0].duration_ms, 180_000);
+        assert_eq!(hist1.recent_tracks[0].to_track().title, "Midnight City");
+
+        let hist2 = record_history(&state, t2.clone()).await.expect("hist 2");
+        assert_eq!(hist2.recent_tracks.len(), 2);
+        assert_eq!(hist2.recent_tracks[0].id, "tr_h2");
+
+        let hist3 = record_history(&state, t1.clone()).await.expect("hist dedup");
+        assert_eq!(hist3.recent_tracks.len(), 2);
+        assert_eq!(hist3.recent_tracks[0].id, "tr_h1");
+
+        let cleared = clear_history(&state).await.expect("clear history");
+        assert!(cleared.recent_tracks.is_empty());
+
+        let settings = save_taste_preferences(
+            &state,
+            vec![
+                " Arab Hits ".to_string(),
+                "arab hits".to_string(),
+                "".to_string(),
+                "Electronic / Club".to_string(),
+            ],
+            vec![
+                "Amr Diab".to_string(),
+                "amr diab".to_string(),
+                "The Weeknd".to_string(),
+            ],
+            true,
+        )
+        .await
+        .expect("save taste");
+        assert!(settings.onboarding_complete);
+        assert_eq!(settings.favorite_genres, vec!["Arab Hits", "Electronic / Club"]);
+        assert_eq!(settings.favorite_artists, vec!["Amr Diab", "The Weeknd"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

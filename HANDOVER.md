@@ -78,6 +78,22 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-09** — GPUI Phase 3 polish & release verification: added full keyboard playback
+  shortcuts (`Space`, `N`/`P`, `←`/`→` ±5s seek, `↑`/`↓` ±5% volume, `M`, `S`, `R`, `Q`, `L`,
+  `/`/`Ctrl+K`) scoped to `PulsePlayShell && !PulseTextInput` so text inputs are never hijacked;
+  wired global Windows hardware media keys (`RegisterHotKey` for `VK_MEDIA_PLAY_PAUSE`,
+  `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`, `VK_MEDIA_STOP`) plus tray menu Play/Pause/Next/Prev
+  controls in `src/tray.rs`; added `ViewRoute::History` ("Recently Played") with sidebar nav,
+  Home shelf, full metadata persistence (`album`, `duration_ms`, `youtube_id`, `source`), and
+  Clear History; added playlist rename/description edit (`update_playlist_details` +
+  `ModalState::EditPlaylist`); added two-step Taste-Picker / Onboarding modal ("Tune Vibe")
+  persisting `favorite_genres`, `favorite_artists`, and `onboarding_complete`; added Spotify URL
+  auto-import from topbar search, live 3-bar equalizer indicator on playing track rows, Windows
+  local-time greeting (`GetLocalTime`), and Settings shortcuts reference card. Verified
+  `cargo test -j 4` (20/20), `node --test pwa/tests/pwa.test.mjs` (7/7),
+  `cargo build --release -j 4` (18.2 MB stripped `PulsePlay.exe`, 0 Rust warnings), and live
+  release GPUI window + Win32 tray + minimize-to-tray + single-instance restore + `WM_CLOSE`
+  exit 0 + `--server-only` HTTP 200.
 - **2026-12-09** — GPUI Phase 2B: added tabbed Settings (`Themes`, `Spotify Import`, `Audio & Tray`)
   with full Spotify import & sync UI (public playlist/album/track URL, bulk track links into Liked
   Songs with live link counter, Exportify CSV / GDPR JSON file path import, PKCE OAuth connect with

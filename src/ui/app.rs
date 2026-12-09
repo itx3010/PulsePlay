@@ -1,11 +1,13 @@
 use crate::audio::{ResolveInput, YtDlpStatus};
 use crate::library_ops::{self, QueueRemoveOutcome};
 use crate::models::{
-    AlbumDetails, ArtistProfile, HomeFeed, Library, SearchResponse, Settings, StationDetails, Track,
+    AlbumDetails, ArtistProfile, History, HomeFeed, Library, SearchResponse, Settings,
+    StationDetails, Track,
 };
 use crate::native_audio::{resolve_and_load_track, AudioEngine, AudioSnapshot, PlaybackState};
 use crate::server::AppState;
-use crate::tray;
+use crate::spotify::parse_spotify_url;
+use crate::tray::{self, MediaCommand};
 use crate::ui::covers::CoverCache;
 use crate::ui::pulse_canvas::render_live_backdrop;
 use crate::ui::slider::horizontal_slider;
@@ -28,7 +30,23 @@ use tokio::runtime::Runtime;
 
 actions!(
     pulseplay_shell,
-    [TogglePlayPause, FocusSearch, CloseModal, QuitApp]
+    [
+        TogglePlayPause,
+        NextTrack,
+        PrevTrack,
+        SeekForward,
+        SeekBackward,
+        VolumeUp,
+        VolumeDown,
+        ToggleMute,
+        ToggleShuffle,
+        CycleRepeat,
+        ToggleQueuePanel,
+        ToggleLikeCurrent,
+        FocusSearch,
+        CloseModal,
+        QuitApp,
+    ]
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +54,7 @@ pub enum ViewRoute {
     Home,
     Search,
     Liked,
+    History,
     Playlist(String),
     Artist,
     Album,
@@ -96,6 +115,10 @@ pub enum ModalState {
     CreatePlaylist {
         error: Option<String>,
     },
+    EditPlaylist {
+        id: String,
+        error: Option<String>,
+    },
     AddToPlaylist {
         track: Track,
         error: Option<String>,
@@ -104,6 +127,11 @@ pub enum ModalState {
         id: String,
         name: String,
         track_count: usize,
+    },
+    Onboarding {
+        step: u8,
+        selected_genres: Vec<String>,
+        selected_artists: Vec<String>,
     },
 }
 
@@ -156,6 +184,8 @@ enum AppEvent {
     },
     SpotifyDisconnected,
     SpotifyError(String),
+    HistoryUpdated(History),
+    TasteSaved(Settings),
     ErrorToast(String),
 }
 
@@ -167,6 +197,7 @@ pub struct PulsePlayApp {
     pub theme: ThemePalette,
     pub settings: Settings,
     pub library: Library,
+    pub history: History,
     pub route: ViewRoute,
     pub home_filter: HomeFilter,
     pub home_feed: Option<HomeFeed>,
@@ -210,6 +241,7 @@ pub struct PulsePlayApp {
     focus_handle: FocusHandle,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
+    media_rx: Receiver<MediaCommand>,
     search_seq: u64,
     detail_seq: u64,
     pending_search: Option<(String, Instant)>,
@@ -226,9 +258,15 @@ pub struct PulsePlayApp {
 }
 
 impl PulsePlayApp {
-    pub fn new(state: Arc<AppState>, rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Arc<AppState>,
+        rt: Arc<Runtime>,
+        media_rx: Receiver<MediaCommand>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = library_ops::load_settings(&state);
         let library = library_ops::load_library(&state);
+        let history = library_ops::load_history(&state);
         let spotify_connected = library_ops::is_spotify_connected(&state);
         let last_library_revision = state.library_revision.load(Ordering::Relaxed);
         let theme = theme_by_id(&settings.theme);
@@ -238,7 +276,12 @@ impl PulsePlayApp {
         let (event_tx, event_rx) = mpsc::channel();
 
         let search_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "What do you want to play?", 160, true);
+            let mut input = TextInput::new(
+                cx,
+                "Search songs, artists, or paste a Spotify link...",
+                260,
+                true,
+            );
             input.set_theme(theme, cx);
             input
         });
@@ -343,7 +386,7 @@ impl PulsePlayApp {
         subscriptions.push(cx.subscribe(
             &playlist_name_input,
             |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submitted(_) => this.submit_create_playlist(cx),
+                TextInputEvent::Submitted(_) => this.submit_playlist_form(cx),
                 TextInputEvent::Cancelled => {
                     this.modal = None;
                     cx.notify();
@@ -354,7 +397,7 @@ impl PulsePlayApp {
         subscriptions.push(cx.subscribe(
             &playlist_desc_input,
             |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submitted(_) => this.submit_create_playlist(cx),
+                TextInputEvent::Submitted(_) => this.submit_playlist_form(cx),
                 TextInputEvent::Cancelled => {
                     this.modal = None;
                     cx.notify();
@@ -447,6 +490,19 @@ impl PulsePlayApp {
             },
         ));
 
+        let initial_modal = if !settings.onboarding_complete
+            && library.playlists.is_empty()
+            && library.liked_tracks.is_empty()
+        {
+            Some(ModalState::Onboarding {
+                step: 0,
+                selected_genres: settings.favorite_genres.clone(),
+                selected_artists: settings.favorite_artists.clone(),
+            })
+        } else {
+            None
+        };
+
         let mut app = Self {
             state,
             rt,
@@ -455,6 +511,7 @@ impl PulsePlayApp {
             theme,
             settings,
             library,
+            history,
             route: ViewRoute::Home,
             home_filter: HomeFilter::All,
             home_feed: None,
@@ -486,7 +543,7 @@ impl PulsePlayApp {
             spotify_busy: None,
             spotify_status: None,
             playlist_filter_query: String::new(),
-            modal: None,
+            modal: initial_modal,
             toast: None,
             search_input,
             playlist_filter_input,
@@ -501,6 +558,7 @@ impl PulsePlayApp {
             focus_handle: cx.focus_handle(),
             event_tx,
             event_rx,
+            media_rx,
             search_seq: 0,
             detail_seq: 0,
             pending_search: None,
@@ -678,9 +736,28 @@ impl PulsePlayApp {
                     self.spotify_status = Some((msg.clone(), true));
                     self.show_toast(msg, true);
                 }
+                AppEvent::HistoryUpdated(history) => {
+                    self.history = history;
+                }
+                AppEvent::TasteSaved(settings) => {
+                    self.settings = settings;
+                    self.modal = None;
+                    self.show_toast("Home feed tuned to your taste!".to_string(), false);
+                    self.load_home_feed(cx);
+                }
                 AppEvent::ErrorToast(msg) => {
                     self.show_toast(msg, true);
                 }
+            }
+        }
+
+        while let Ok(cmd) = self.media_rx.try_recv() {
+            dirty = true;
+            match cmd {
+                MediaCommand::PlayPause => self.toggle_play_pause(cx),
+                MediaCommand::Next => self.play_next(true, cx),
+                MediaCommand::Prev => self.play_prev(cx),
+                MediaCommand::Stop => self.stop_playback(cx),
             }
         }
 
@@ -841,6 +918,41 @@ impl PulsePlayApp {
     pub fn execute_search(&mut self, query: String, cx: &mut Context<Self>) {
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        if parse_spotify_url(&trimmed).is_some() {
+            self.search_input.update(cx, |i, cx| i.clear(cx));
+            self.search_query.clear();
+            self.pending_search = None;
+            if self.spotify_busy.is_some() {
+                return;
+            }
+            self.spotify_busy = Some("Importing Spotify link...".to_string());
+            self.show_toast("Importing Spotify link...".to_string(), false);
+            cx.notify();
+            let state = Arc::clone(&self.state);
+            let tx = self.event_tx.clone();
+            self.rt.spawn(async move {
+                match library_ops::import_spotify_url(&state, &trimmed).await {
+                    Ok((playlist, library)) => {
+                        let count = playlist.tracks.len();
+                        let msg = format!(
+                            "Imported \"{}\" ({count} {}).",
+                            playlist.name,
+                            if count == 1 { "track" } else { "tracks" }
+                        );
+                        let _ = tx.send(AppEvent::SpotifyImportDone {
+                            library,
+                            message: msg,
+                            open_playlist: Some(playlist.id),
+                            connected: None,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::SpotifyError(e));
+                    }
+                }
+            });
             return;
         }
         self.search_seq += 1;
@@ -1304,9 +1416,12 @@ impl PulsePlayApp {
         let state = Arc::clone(&self.state);
         let engine = self.engine.clone();
         let track_for_history = track.clone();
+        let tx = self.event_tx.clone();
         self.rt.spawn(async move {
             resolve_and_load_track(Arc::clone(&state), engine, request_id, track).await;
-            let _ = library_ops::record_history(&state, track_for_history).await;
+            if let Ok(history) = library_ops::record_history(&state, track_for_history).await {
+                let _ = tx.send(AppEvent::HistoryUpdated(history));
+            }
         });
 
         self.prefetch_upcoming();
@@ -1440,6 +1555,70 @@ impl PulsePlayApp {
         cx.notify();
     }
 
+    pub fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.engine.stop();
+        self.audio_snap = self.engine.snapshot();
+        cx.notify();
+    }
+
+    pub fn seek_relative_ms(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
+        let dur = self.audio_snap.duration_ms;
+        if dur == 0 {
+            return;
+        }
+        let next = (self.audio_snap.position_ms as i64 + delta_ms).clamp(0, dur as i64) as u64;
+        self.engine.seek_ms(next);
+        self.audio_snap.position_ms = next;
+        cx.notify();
+    }
+
+    pub fn adjust_volume_delta(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.audio_snap.volume + delta).clamp(0.0, 1.0);
+        self.set_volume_ratio(next, cx);
+    }
+
+    pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        let msg = if self.shuffle_enabled {
+            "Shuffle enabled"
+        } else {
+            "Shuffle disabled"
+        };
+        self.show_toast(msg.to_string(), false);
+        cx.notify();
+    }
+
+    pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.repeat_mode = self.repeat_mode.next();
+        let msg = match self.repeat_mode {
+            RepeatMode::Off => "Repeat off",
+            RepeatMode::All => "Repeat all",
+            RepeatMode::One => "Repeat one",
+        };
+        self.show_toast(msg.to_string(), false);
+        cx.notify();
+    }
+
+    pub fn clear_listening_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.recent_tracks.is_empty() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::clear_history(&state).await {
+                Ok(history) => {
+                    let _ = tx.send(AppEvent::HistoryUpdated(history));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorToast(e));
+                }
+            }
+        });
+        self.show_toast("Cleared listening history.".to_string(), false);
+        cx.notify();
+    }
+
     pub fn toggle_like(&mut self, track: Track, cx: &mut Context<Self>) {
         let state = Arc::clone(&self.state);
         let tx = self.event_tx.clone();
@@ -1548,6 +1727,156 @@ impl PulsePlayApp {
         self.modal = Some(ModalState::CreatePlaylist { error: None });
         window.focus(&self.playlist_name_input.focus_handle(cx));
         cx.notify();
+    }
+
+    pub fn open_edit_playlist_modal(
+        &mut self,
+        id: String,
+        name: String,
+        description: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_name_input
+            .update(cx, |i, cx| i.set_text(name, cx));
+        self.playlist_desc_input
+            .update(cx, |i, cx| i.set_text(description, cx));
+        self.modal = Some(ModalState::EditPlaylist { id, error: None });
+        window.focus(&self.playlist_name_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    pub fn open_onboarding_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal = Some(ModalState::Onboarding {
+            step: 0,
+            selected_genres: self.settings.favorite_genres.clone(),
+            selected_artists: self.settings.favorite_artists.clone(),
+        });
+        cx.notify();
+    }
+
+    pub fn close_onboarding(&mut self, mark_done: bool, cx: &mut Context<Self>) {
+        self.modal = None;
+        if mark_done && !self.settings.onboarding_complete {
+            self.settings.onboarding_complete = true;
+            let state = Arc::clone(&self.state);
+            let tx = self.event_tx.clone();
+            self.rt.spawn(async move {
+                if let Ok(settings) = library_ops::mark_onboarding_complete(&state).await {
+                    let _ = tx.send(AppEvent::SettingsUpdated {
+                        settings,
+                        local_count: None,
+                        toast: None,
+                    });
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_onboarding_genre(&mut self, genre: String, cx: &mut Context<Self>) {
+        if let Some(ModalState::Onboarding {
+            selected_genres, ..
+        }) = &mut self.modal
+        {
+            if let Some(pos) = selected_genres
+                .iter()
+                .position(|g| g.eq_ignore_ascii_case(&genre))
+            {
+                selected_genres.remove(pos);
+            } else {
+                selected_genres.push(genre);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_onboarding_artist(&mut self, artist: String, cx: &mut Context<Self>) {
+        if let Some(ModalState::Onboarding {
+            selected_artists, ..
+        }) = &mut self.modal
+        {
+            if let Some(pos) = selected_artists
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(&artist))
+            {
+                selected_artists.remove(pos);
+            } else {
+                selected_artists.push(artist);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_onboarding_step(&mut self, next_step: u8, cx: &mut Context<Self>) {
+        if let Some(ModalState::Onboarding { step, .. }) = &mut self.modal {
+            *step = next_step;
+            cx.notify();
+        }
+    }
+
+    fn save_onboarding_taste(&mut self, _cx: &mut Context<Self>) {
+        let (genres, artists) = match &self.modal {
+            Some(ModalState::Onboarding {
+                selected_genres,
+                selected_artists,
+                ..
+            }) => (selected_genres.clone(), selected_artists.clone()),
+            _ => return,
+        };
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::save_taste_preferences(&state, genres, artists, true).await {
+                Ok(settings) => {
+                    let _ = tx.send(AppEvent::TasteSaved(settings));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorToast(e));
+                }
+            }
+        });
+    }
+
+    fn submit_playlist_form(&mut self, cx: &mut Context<Self>) {
+        match &self.modal {
+            Some(ModalState::CreatePlaylist { .. }) => self.submit_create_playlist(cx),
+            Some(ModalState::EditPlaylist { id, .. }) => {
+                let id = id.clone();
+                self.submit_edit_playlist(id, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_edit_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+        let name = self.playlist_name_input.read(cx).text();
+        let desc = self.playlist_desc_input.read(cx).text();
+        if name.trim().is_empty() {
+            self.modal = Some(ModalState::EditPlaylist {
+                id,
+                error: Some("Enter a playlist name first.".to_string()),
+            });
+            cx.notify();
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::update_playlist_details(&state, &id, &name, &desc).await {
+                Ok((pl, library)) => {
+                    let _ = tx.send(AppEvent::LibraryUpdated {
+                        library,
+                        toast: Some(format!("Updated playlist \"{}\"", pl.name)),
+                        open_playlist: None,
+                        close_modal: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorToast(e));
+                }
+            }
+        });
     }
 
     pub fn open_add_to_playlist_modal(
@@ -1733,12 +2062,76 @@ impl PulsePlayApp {
         self.toggle_play_pause(cx);
     }
 
+    fn on_action_next_track(&mut self, _: &NextTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.play_next(true, cx);
+    }
+
+    fn on_action_prev_track(&mut self, _: &PrevTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.play_prev(cx);
+    }
+
+    fn on_action_seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
+        self.seek_relative_ms(5_000, cx);
+    }
+
+    fn on_action_seek_backward(&mut self, _: &SeekBackward, _: &mut Window, cx: &mut Context<Self>) {
+        self.seek_relative_ms(-5_000, cx);
+    }
+
+    fn on_action_volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_volume_delta(0.05, cx);
+    }
+
+    fn on_action_volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_volume_delta(-0.05, cx);
+    }
+
+    fn on_action_toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mute(cx);
+    }
+
+    fn on_action_toggle_shuffle(&mut self, _: &ToggleShuffle, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_shuffle(cx);
+    }
+
+    fn on_action_cycle_repeat(&mut self, _: &CycleRepeat, _: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_repeat(cx);
+    }
+
+    fn on_action_toggle_queue_panel(
+        &mut self,
+        _: &ToggleQueuePanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel_open && self.right_tab == RightPanelTab::Queue {
+            self.right_panel_open = false;
+        } else {
+            self.right_panel_open = true;
+            self.right_tab = RightPanelTab::Queue;
+        }
+        cx.notify();
+    }
+
+    fn on_action_toggle_like_current(
+        &mut self,
+        _: &ToggleLikeCurrent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(track) = self.current_track().cloned() {
+            self.toggle_like(track, cx);
+        }
+    }
+
     fn on_action_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.search_input.focus_handle(cx));
     }
 
     fn on_action_close_modal(&mut self, _: &CloseModal, _: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() {
+        if matches!(self.modal, Some(ModalState::Onboarding { .. })) {
+            self.close_onboarding(true, cx);
+        } else if self.modal.is_some() {
             self.modal = None;
             cx.notify();
         }
@@ -1884,12 +2277,32 @@ impl PulsePlayApp {
             )
             .child(
                 div()
-                    .w(px(248.0))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_onboarding_modal(cx);
+                                }),
+                            )
+                            .child("Tune Vibe"),
+                    )
                     .child(
                         div()
                             .px(px(12.0))
@@ -1973,7 +2386,9 @@ impl PulsePlayApp {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let is_liked_route = self.route == ViewRoute::Liked;
+        let is_history_route = self.route == ViewRoute::History;
         let liked_count = self.library.liked_tracks.len();
+        let history_count = self.history.recent_tracks.len();
 
         let mut list = div()
             .id("sidebar-library-scroll")
@@ -2042,6 +2457,83 @@ impl PulsePlayApp {
                                     .text_size(px(11.5))
                                     .text_color(theme.text_muted)
                                     .child(format!("Playlist · {liked_count} songs")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(if is_history_route {
+                        theme.accent_tint
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.route = ViewRoute::History;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .flex_none()
+                            .rounded(px(8.0))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(if is_history_route {
+                                theme.accent
+                            } else {
+                                theme.stroke
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(18.0))
+                            .text_color(if is_history_route {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child("◷"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_history_route {
+                                        theme.accent
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .truncate()
+                                    .child("Recently Played"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(if history_count == 0 {
+                                        "Listening history".to_string()
+                                    } else {
+                                        format!(
+                                            "{history_count} {}",
+                                            if history_count == 1 { "track" } else { "tracks" }
+                                        )
+                                    }),
                             ),
                     ),
             );
@@ -3362,6 +3854,135 @@ impl PulsePlayApp {
                         ),
                 )
             }
+            ModalState::EditPlaylist { id, error } => {
+                let edit_id = id.clone();
+                let mut content = div()
+                    .w(px(440.0))
+                    .p(px(22.0))
+                    .rounded(px(16.0))
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.stroke_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Edit Playlist Details"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.modal = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Name"),
+                            )
+                            .child(self.playlist_name_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Description"),
+                            )
+                            .child(self.playlist_desc_input.clone()),
+                    );
+
+                if let Some(err) = error {
+                    content = content.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.danger)
+                            .child(err.clone()),
+                    );
+                }
+
+                content.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(10.0))
+                        .mt(px(4.0))
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded_full()
+                                .bg(theme.bg_elevated)
+                                .text_size(px(13.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .px(px(18.0))
+                                .py(px(8.0))
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.accent_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.submit_edit_playlist(edit_id.clone(), cx);
+                                    }),
+                                )
+                                .child("Save Changes"),
+                        ),
+                )
+            }
             ModalState::AddToPlaylist { track, error } => {
                 let track_q = track.clone();
                 let mut pl_list = div()
@@ -3697,6 +4318,336 @@ impl PulsePlayApp {
                             ),
                     )
             }
+            ModalState::Onboarding {
+                step,
+                selected_genres,
+                selected_artists,
+            } => {
+                let is_step_genres = *step == 0;
+                let title = if is_step_genres {
+                    "Pick your genres & vibes"
+                } else {
+                    "Pick your favorite artists"
+                };
+                let subtitle = if is_step_genres {
+                    "Tap what moves you — PulsePlay tunes your Home mixes and shelves around your taste."
+                } else {
+                    "We build personalized Mixes and Radio Stations from the artists you choose."
+                };
+                let count_label = if is_step_genres {
+                    let n = selected_genres.len();
+                    format!("{n} {} selected", if n == 1 { "genre" } else { "genres" })
+                } else {
+                    let n = selected_artists.len();
+                    format!("{n} {} selected", if n == 1 { "artist" } else { "artists" })
+                };
+
+                let body = if is_step_genres {
+                    let mut grid = div().flex().flex_wrap().gap(px(10.0));
+                    for &genre in library_ops::ONBOARDING_GENRES {
+                        let active = selected_genres
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(genre));
+                        let genre_owned = genre.to_string();
+                        grid = grid.child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .rounded_full()
+                                .bg(if active {
+                                    theme.accent
+                                } else {
+                                    theme.bg_elevated
+                                })
+                                .border_1()
+                                .border_color(if active { theme.accent } else { theme.stroke })
+                                .text_size(px(13.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    theme.accent_fg
+                                } else {
+                                    theme.text_primary
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(if active {
+                                        theme.accent_hover
+                                    } else {
+                                        theme.bg_hover
+                                    })
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_onboarding_genre(genre_owned.clone(), cx);
+                                    }),
+                                )
+                                .child(genre),
+                        );
+                    }
+                    grid.into_any_element()
+                } else {
+                    let mut grid = div()
+                        .id("onboarding-artists-scroll")
+                        .max_h(px(300.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0));
+
+                    let feed_artists = self
+                        .home_feed
+                        .as_ref()
+                        .map(|f| f.favorite_artists.as_slice())
+                        .unwrap_or(&[]);
+
+                    if !feed_artists.is_empty() {
+                        for artist in feed_artists.iter().take(16) {
+                            let active = selected_artists
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&artist.name));
+                            let name_owned = artist.name.clone();
+                            grid = grid.child(
+                                div()
+                                    .w(px(126.0))
+                                    .p(px(10.0))
+                                    .rounded(px(12.0))
+                                    .bg(if active {
+                                        theme.accent_tint
+                                    } else {
+                                        theme.bg_card
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.stroke
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_onboarding_artist(name_owned.clone(), cx);
+                                        }),
+                                    )
+                                    .child(render_cover(
+                                        self,
+                                        &artist.image,
+                                        64.0,
+                                        32.0,
+                                        &artist.name,
+                                        None,
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(12.0))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .truncate()
+                                            .child(artist.name.clone()),
+                                    ),
+                            );
+                        }
+                    } else {
+                        for &name in library_ops::FALLBACK_ONBOARDING_ARTISTS {
+                            let active = selected_artists
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(name));
+                            let name_owned = name.to_string();
+                            grid = grid.child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(9.0))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.bg_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.stroke
+                                    })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if active {
+                                            theme.accent_hover
+                                        } else {
+                                            theme.bg_hover
+                                        })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_onboarding_artist(name_owned.clone(), cx);
+                                        }),
+                                    )
+                                    .child(name),
+                            );
+                        }
+                    }
+                    grid.into_any_element()
+                };
+
+                let mut footer_btns = div().flex().items_center().gap(px(8.0));
+                if !is_step_genres {
+                    footer_btns = footer_btns.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .text_size(px(13.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.set_onboarding_step(0, cx)),
+                            )
+                            .child("Back"),
+                    );
+                }
+
+                footer_btns = footer_btns.child(
+                    div()
+                        .px(px(18.0))
+                        .py(px(9.0))
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.accent_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.accent_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if is_step_genres {
+                                    this.set_onboarding_step(1, cx);
+                                } else {
+                                    this.save_onboarding_taste(cx);
+                                }
+                            }),
+                        )
+                        .child(if is_step_genres {
+                            "Next: Pick Artists"
+                        } else {
+                            "Start Listening"
+                        }),
+                );
+
+                div()
+                    .w(px(580.0))
+                    .p(px(24.0))
+                    .rounded(px(16.0))
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.stroke_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.accent)
+                                            .child("PULSE PLAY · TUNE YOUR VIBE"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_secondary)
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_elevated)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(theme.bg_hover).text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_onboarding(true, cx);
+                                        }),
+                                    )
+                                    .child("Skip"),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(theme.stroke)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_muted)
+                                    .child(count_label),
+                            )
+                            .child(footer_btns),
+                    )
+            }
         };
 
         Some(
@@ -3710,8 +4661,12 @@ impl PulsePlayApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.modal = None;
-                        cx.notify();
+                        if matches!(this.modal, Some(ModalState::Onboarding { .. })) {
+                            this.close_onboarding(true, cx);
+                        } else {
+                            this.modal = None;
+                            cx.notify();
+                        }
                     }),
                 )
                 .child(card),
@@ -3772,6 +4727,17 @@ impl Render for PulsePlayApp {
             .key_context("PulsePlayShell")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_action_toggle_play))
+            .on_action(cx.listener(Self::on_action_next_track))
+            .on_action(cx.listener(Self::on_action_prev_track))
+            .on_action(cx.listener(Self::on_action_seek_forward))
+            .on_action(cx.listener(Self::on_action_seek_backward))
+            .on_action(cx.listener(Self::on_action_volume_up))
+            .on_action(cx.listener(Self::on_action_volume_down))
+            .on_action(cx.listener(Self::on_action_toggle_mute))
+            .on_action(cx.listener(Self::on_action_toggle_shuffle))
+            .on_action(cx.listener(Self::on_action_cycle_repeat))
+            .on_action(cx.listener(Self::on_action_toggle_queue_panel))
+            .on_action(cx.listener(Self::on_action_toggle_like_current))
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_close_modal));
 
@@ -3820,12 +4786,29 @@ impl Render for PulsePlayApp {
     }
 }
 
-pub fn launch_gpui_desktop(state: Arc<AppState>, rt: Arc<Runtime>) {
+pub fn launch_gpui_desktop(
+    state: Arc<AppState>,
+    rt: Arc<Runtime>,
+    media_rx: Receiver<MediaCommand>,
+) {
+    let media_rx = std::cell::RefCell::new(Some(media_rx));
     Application::new().run(move |cx: &mut App| {
         bind_text_input_keys(cx);
+        let shell_only = Some("PulsePlayShell && !PulseTextInput");
         cx.bind_keys([
-            KeyBinding::new("space", TogglePlayPause, Some("PulsePlayShell")),
-            KeyBinding::new("/", FocusSearch, Some("PulsePlayShell")),
+            KeyBinding::new("space", TogglePlayPause, shell_only),
+            KeyBinding::new("n", NextTrack, shell_only),
+            KeyBinding::new("p", PrevTrack, shell_only),
+            KeyBinding::new("right", SeekForward, shell_only),
+            KeyBinding::new("left", SeekBackward, shell_only),
+            KeyBinding::new("up", VolumeUp, shell_only),
+            KeyBinding::new("down", VolumeDown, shell_only),
+            KeyBinding::new("m", ToggleMute, shell_only),
+            KeyBinding::new("s", ToggleShuffle, shell_only),
+            KeyBinding::new("r", CycleRepeat, shell_only),
+            KeyBinding::new("q", ToggleQueuePanel, shell_only),
+            KeyBinding::new("l", ToggleLikeCurrent, shell_only),
+            KeyBinding::new("/", FocusSearch, shell_only),
             KeyBinding::new("ctrl-k", FocusSearch, Some("PulsePlayShell")),
             KeyBinding::new("cmd-k", FocusSearch, Some("PulsePlayShell")),
             KeyBinding::new("escape", CloseModal, Some("PulsePlayShell")),
@@ -3843,6 +4826,10 @@ pub fn launch_gpui_desktop(state: Arc<AppState>, rt: Arc<Runtime>) {
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let state_win = Arc::clone(&state);
         let rt_win = Arc::clone(&rt);
+        let rx_for_win = media_rx
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| mpsc::channel().1);
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3852,7 +4839,7 @@ pub fn launch_gpui_desktop(state: Arc<AppState>, rt: Arc<Runtime>) {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| PulsePlayApp::new(state_win, rt_win, cx)),
+            move |_, cx| cx.new(|cx| PulsePlayApp::new(state_win, rt_win, rx_for_win, cx)),
         );
 
         if let Ok(win) = window {

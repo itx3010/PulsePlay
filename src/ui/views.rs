@@ -1,12 +1,12 @@
 use crate::library_ops;
 use crate::models::{AlbumSummary, Artist, MixCard, StationCard, Track};
 use crate::native_audio::PlaybackState;
+use crate::tray;
 use crate::ui::app::{HomeFilter, PulsePlayApp, SettingsTab, ViewRoute};
 use crate::ui::theme::{all_themes, hex_color_or, ThemePalette};
 use gpui::{
     div, img, prelude::*, px, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, ObjectFit,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn format_duration(ms: u64) -> String {
     let total_sec = ms / 1000;
@@ -41,11 +41,7 @@ pub fn format_fans(fans: u64) -> String {
 }
 
 pub fn time_greeting() -> &'static str {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hour = (secs / 3600) % 24;
+    let hour = tray::local_hour();
     if hour < 12 {
         "Good morning"
     } else if hour < 18 {
@@ -220,6 +216,7 @@ pub fn render_main_view(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> D
         ViewRoute::Home => render_home(app, cx),
         ViewRoute::Search => render_search(app, cx),
         ViewRoute::Liked => render_liked(app, cx),
+        ViewRoute::History => render_history(app, cx),
         ViewRoute::Playlist(id) => render_playlist(app, id, cx),
         ViewRoute::Artist => render_artist(app, cx),
         ViewRoute::Album => render_album(app, cx),
@@ -301,6 +298,49 @@ fn render_home(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
         );
 
     root = root.child(render_quick_grid(app, cx));
+
+    if app.home_filter == HomeFilter::All && !app.history.recent_tracks.is_empty() {
+        let recent_tracks: Vec<Track> = app
+            .history
+            .recent_tracks
+            .iter()
+            .take(6)
+            .map(|r| r.to_track())
+            .collect();
+        root = root
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .mb(px(12.0))
+                    .mt(px(22.0))
+                    .child(
+                        div()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_primary)
+                            .child("Recently played"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(theme.accent_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.route = ViewRoute::History;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("See all"),
+                    ),
+            )
+            .child(render_track_card_grid(app, &recent_tracks, 6, cx));
+    }
 
     if app.home_loading && app.home_feed.is_none() {
         return root.child(loading_state_box("Loading live catalog and mixes...", theme));
@@ -968,10 +1008,29 @@ pub fn render_track_table(
         let artist_id = track.artist_id.clone();
         let artist_name = track.artist.clone();
 
-        let num_label = if is_current && is_playing {
-            "▶".to_string()
+        let num_cell = if is_current && is_playing {
+            let b0 = (4.0 + app.audio_snap.bands[1] * 12.0).clamp(4.0, 16.0);
+            let b1 = (5.0 + app.audio_snap.bands[3] * 13.0).clamp(5.0, 17.0);
+            let b2 = (4.0 + app.audio_snap.bands[5] * 11.0).clamp(4.0, 15.0);
+            div()
+                .w(px(34.0))
+                .h(px(18.0))
+                .flex()
+                .items_end()
+                .gap(px(2.5))
+                .child(div().w(px(3.0)).h(px(b0)).rounded(px(1.5)).bg(theme.accent))
+                .child(div().w(px(3.0)).h(px(b1)).rounded(px(1.5)).bg(theme.accent))
+                .child(div().w(px(3.0)).h(px(b2)).rounded(px(1.5)).bg(theme.accent))
         } else {
-            format!("{}", idx + 1)
+            div()
+                .w(px(34.0))
+                .text_size(px(12.5))
+                .text_color(if is_current {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .child(format!("{}", idx + 1))
         };
 
         let mut actions = div()
@@ -1070,17 +1129,7 @@ pub fn render_track_table(
                         this.play_from_list(q_clone.clone(), idx, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .text_size(px(12.5))
-                        .text_color(if is_current {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(num_label),
-                )
+                .child(num_cell)
                 .child(
                     div()
                         .flex_1()
@@ -1495,6 +1544,125 @@ fn render_liked(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     root
 }
 
+fn render_history(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
+    let theme = app.theme;
+    let tracks: Vec<Track> = app
+        .history
+        .recent_tracks
+        .iter()
+        .map(|r| r.to_track())
+        .collect();
+    let count = tracks.len();
+    let meta = format!(
+        "Listening History · {} {}",
+        count,
+        if count == 1 { "song" } else { "songs" }
+    );
+    let cover = div()
+        .w(px(160.0))
+        .h(px(160.0))
+        .flex_none()
+        .rounded(px(14.0))
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.stroke_strong)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(54.0))
+        .text_color(theme.accent)
+        .child("◷");
+
+    let tracks_play = tracks.clone();
+    let tracks_shuffle = tracks.clone();
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(primary_action_btn(
+            "▶ Play",
+            theme,
+            move |this, cx| {
+                if !tracks_play.is_empty() {
+                    this.play_from_list(tracks_play.clone(), 0, cx);
+                }
+            },
+            cx,
+        ))
+        .child(secondary_action_btn(
+            "⇄ Shuffle",
+            theme,
+            move |this, cx| {
+                if !tracks_shuffle.is_empty() {
+                    this.shuffle_enabled = true;
+                    this.play_from_list(tracks_shuffle.clone(), 0, cx);
+                }
+            },
+            cx,
+        ));
+
+    if !tracks.is_empty() {
+        actions = actions.child(
+            div()
+                .ml_auto()
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded_full()
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.stroke)
+                .text_color(theme.text_secondary)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(theme.danger)
+                        .border_color(theme.danger)
+                        .text_color(theme.accent_fg)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.clear_listening_history(cx);
+                    }),
+                )
+                .child("Clear History"),
+        );
+    }
+
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .p(px(22.0))
+        .child(render_hero_header(
+            cover,
+            "HISTORY",
+            "Recently Played",
+            meta,
+            actions,
+            theme,
+        ));
+
+    if tracks.is_empty() {
+        root = root.child(empty_state_box(
+            "No listening history yet",
+            "Songs you play in PulsePlay appear here automatically so you can jump back in.",
+            Some("Explore Home"),
+            theme,
+            Some(Box::new(|this, cx| {
+                this.route = ViewRoute::Home;
+                cx.notify();
+            })),
+            cx,
+        ));
+    } else {
+        root = root.child(render_track_table(app, &tracks, None, cx));
+    }
+
+    root
+}
+
 fn render_playlist(app: &PulsePlayApp, playlist_id: &str, cx: &mut Context<PulsePlayApp>) -> Div {
     let theme = app.theme;
     let Some(pl) = app.library.playlists.iter().find(|p| p.id == playlist_id) else {
@@ -1543,6 +1711,9 @@ fn render_playlist(app: &PulsePlayApp, playlist_id: &str, cx: &mut Context<Pulse
 
     let tracks_play = filtered_tracks.clone();
     let tracks_shuffle = filtered_tracks.clone();
+    let edit_id = pl.id.clone();
+    let edit_name = pl.name.clone();
+    let edit_desc = pl.description.clone();
     let del_id = pl.id.clone();
     let del_name = pl.name.clone();
     let del_count = count;
@@ -1572,6 +1743,33 @@ fn render_playlist(app: &PulsePlayApp, playlist_id: &str, cx: &mut Context<Pulse
             },
             cx,
         ))
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(9.0))
+                .rounded_full()
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.stroke)
+                .text_color(theme.text_primary)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover).border_color(theme.stroke_strong))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_edit_playlist_modal(
+                            edit_id.clone(),
+                            edit_name.clone(),
+                            edit_desc.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child("Edit Details"),
+        )
         .child(
             div()
                 .ml_auto()
@@ -2514,6 +2712,80 @@ fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
                 .child(if min_tray { "Enabled" } else { "Disabled" }),
         );
 
+    let shortcut_items = [
+        ("Space", "Play / Pause"),
+        ("N / P", "Next / Previous track"),
+        ("← / →", "Seek backward / forward 5s"),
+        ("↑ / ↓", "Volume up / down 5%"),
+        ("M", "Mute / Unmute"),
+        ("S / R", "Shuffle / Repeat mode"),
+        ("L", "Like / Unlike playing track"),
+        ("Q", "Toggle Queue panel"),
+        ("/ or Ctrl+K", "Focus Search"),
+        ("Media Keys", "Global Play, Next, Prev, Stop"),
+    ];
+
+    let mut shortcut_grid = div().flex().flex_wrap().gap(px(8.0));
+    for (key, desc) in shortcut_items {
+        shortcut_grid = shortcut_grid.child(
+            div()
+                .w(px(270.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.stroke)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(desc),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(theme.bg_panel)
+                        .border_1()
+                        .border_color(theme.stroke_strong)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(key),
+                ),
+        );
+    }
+
+    let shortcuts_panel = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("Keyboard Shortcuts & Windows Media Keys"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child("Single-key shortcuts stay disabled while typing in search or form inputs. Hardware media keys and tray menu playback work even when minimized."),
+        )
+        .child(shortcut_grid);
+
     div()
         .flex()
         .flex_col()
@@ -2521,6 +2793,7 @@ fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
         .mt(px(14.0))
         .child(audio_panel)
         .child(tray_panel)
+        .child(shortcuts_panel)
 }
 
 fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
