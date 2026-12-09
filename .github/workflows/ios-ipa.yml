@@ -80,6 +80,7 @@ jobs:
           fi
 
   unit-tests:
+    needs: build-ipa
     runs-on: macos-latest
     timeout-minutes: 12
 

@@ -355,9 +355,11 @@ final class PulseViewModel: ObservableObject {
 
 @main
 struct PulsePlayApp: App {
-    @StateObject private var vm = PulseViewModel()
+    private static let isRunningUnitTests =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     init() {
+        guard !Self.isRunningUnitTests else { return }
         let appearance = UINavigationBarAppearance()
         appearance.configureWithTransparentBackground()
         UINavigationBar.appearance().standardAppearance = appearance
@@ -366,11 +368,23 @@ struct PulsePlayApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .environmentObject(vm)
-                .environmentObject(vm.store)
-                .environmentObject(vm.playback)
-                .preferredColorScheme(.dark)
+            if Self.isRunningUnitTests {
+                Color.clear
+            } else {
+                PulsePlayMainScene()
+            }
         }
+    }
+}
+
+private struct PulsePlayMainScene: View {
+    @StateObject private var vm = PulseViewModel()
+
+    var body: some View {
+        RootView()
+            .environmentObject(vm)
+            .environmentObject(vm.store)
+            .environmentObject(vm.playback)
+            .preferredColorScheme(.dark)
     }
 }
