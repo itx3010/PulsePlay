@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -59,6 +60,8 @@ pub struct AppState {
     pub canon_web_dir: Option<PathBuf>,
     pub redirect_uri: String,
     pub store_lock: Mutex<()>,
+    pub library_revision: AtomicU64,
+    pub minimize_to_tray: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -123,6 +126,8 @@ impl AppState {
             canon_web_dir,
             redirect_uri,
             store_lock: Mutex::new(()),
+            library_revision: AtomicU64::new(0),
+            minimize_to_tray: Arc::new(AtomicBool::new(initial_settings.minimize_to_tray)),
         }))
     }
 }
@@ -267,6 +272,7 @@ struct SettingsPatch {
     onboarding_complete: Option<bool>,
     favorite_genres: Option<Vec<String>>,
     favorite_artists: Option<Vec<String>>,
+    minimize_to_tray: Option<bool>,
 }
 
 async fn handle_settings(
@@ -318,6 +324,10 @@ async fn handle_settings(
                 .filter(|a| !a.is_empty())
                 .take(24)
                 .collect();
+        }
+        if let Some(v) = body.minimize_to_tray {
+            next.minimize_to_tray = v;
+            state.minimize_to_tray.store(v, Ordering::Relaxed);
         }
 
         if let Err(e) = state.store.write("settings.json", &next) {
@@ -430,6 +440,7 @@ async fn handle_callback(
             if let Err(e) = state.store.write("library.json", &synced) {
                 return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
             }
+            state.library_revision.fetch_add(1, Ordering::Relaxed);
             Redirect::to("/?connected=1").into_response()
         }
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),

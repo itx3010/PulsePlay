@@ -1,10 +1,11 @@
 use crate::audio::{ResolveInput, YtDlpStatus};
-use crate::library_ops;
+use crate::library_ops::{self, QueueRemoveOutcome};
 use crate::models::{
     AlbumDetails, ArtistProfile, HomeFeed, Library, SearchResponse, Settings, StationDetails, Track,
 };
 use crate::native_audio::{resolve_and_load_track, AudioEngine, AudioSnapshot, PlaybackState};
 use crate::server::AppState;
+use crate::tray;
 use crate::ui::covers::CoverCache;
 use crate::ui::pulse_canvas::render_live_backdrop;
 use crate::ui::slider::horizontal_slider;
@@ -12,13 +13,14 @@ use crate::ui::text_input::{bind_text_input_keys, TextInput, TextInputEvent};
 use crate::ui::theme::{theme_by_id, ThemePalette};
 use crate::ui::views::{format_duration, render_cover, render_main_view};
 use gpui::{
-    actions, div, prelude::*, px, rgba, size, App, Application, Bounds, Context, Entity,
-    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Render, RenderImage,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, rgba, size, App, Application, Bounds, ClipboardItem, Context,
+    Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Render,
+    RenderImage, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use rand::Rng;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +57,13 @@ pub enum HomeFilter {
 pub enum RightPanelTab {
     NowPlaying,
     Queue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Themes,
+    SpotifyImport,
+    AudioAndDesktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +144,18 @@ enum AppEvent {
         local_count: Option<usize>,
         toast: Option<String>,
     },
+    SpotifyImportDone {
+        library: Library,
+        message: String,
+        open_playlist: Option<String>,
+        connected: Option<bool>,
+    },
+    SpotifyAuthOpened {
+        settings: Settings,
+        message: String,
+    },
+    SpotifyDisconnected,
+    SpotifyError(String),
     ErrorToast(String),
 }
 
@@ -169,13 +190,23 @@ pub struct PulsePlayApp {
     pub audio_snap: AudioSnapshot,
     pub right_panel_open: bool,
     pub right_tab: RightPanelTab,
+    pub settings_tab: SettingsTab,
+    pub spotify_connected: bool,
+    pub spotify_busy: Option<String>,
+    pub spotify_status: Option<(String, bool)>,
+    pub playlist_filter_query: String,
     pub modal: Option<ModalState>,
     toast: Option<ToastMessage>,
     pub search_input: Entity<TextInput>,
+    pub playlist_filter_input: Entity<TextInput>,
     pub playlist_name_input: Entity<TextInput>,
     pub playlist_desc_input: Entity<TextInput>,
     pub inline_playlist_input: Entity<TextInput>,
     pub local_dir_input: Entity<TextInput>,
+    pub spotify_url_input: Entity<TextInput>,
+    pub spotify_bulk_input: Entity<TextInput>,
+    pub spotify_file_input: Entity<TextInput>,
+    pub spotify_client_id_input: Entity<TextInput>,
     focus_handle: FocusHandle,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -183,6 +214,7 @@ pub struct PulsePlayApp {
     detail_seq: u64,
     pending_search: Option<(String, Instant)>,
     last_cover_revision: u64,
+    last_library_revision: u64,
     handled_ended_request: u64,
     handled_error_request: u64,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -197,6 +229,8 @@ impl PulsePlayApp {
     pub fn new(state: Arc<AppState>, rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
         let settings = library_ops::load_settings(&state);
         let library = library_ops::load_library(&state);
+        let spotify_connected = library_ops::is_spotify_connected(&state);
+        let last_library_revision = state.library_revision.load(Ordering::Relaxed);
         let theme = theme_by_id(&settings.theme);
         let engine = AudioEngine::new(settings.volume as f32);
         let audio_snap = engine.snapshot();
@@ -205,6 +239,12 @@ impl PulsePlayApp {
 
         let search_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "What do you want to play?", 160, true);
+            input.set_theme(theme, cx);
+            input
+        });
+        let playlist_filter_input = cx.new(|cx| {
+            let mut input =
+                TextInput::new(cx, "Filter by title, artist, or album...", 120, true);
             input.set_theme(theme, cx);
             input
         });
@@ -229,6 +269,45 @@ impl PulsePlayApp {
             input.set_theme(theme, cx);
             if !local_dir_initial.is_empty() {
                 input.set_text(local_dir_initial, cx);
+            }
+            input
+        });
+        let spotify_url_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                cx,
+                "https://open.spotify.com/playlist/... (or album / track link)",
+                512,
+                false,
+            );
+            input.set_theme(theme, cx);
+            input
+        });
+        let spotify_bulk_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                cx,
+                "Paste track links from Spotify Desktop (Ctrl+A, Ctrl+C)",
+                0,
+                false,
+            );
+            input.set_theme(theme, cx);
+            input
+        });
+        let spotify_file_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                cx,
+                r"C:\Users\you\Downloads\playlist.csv or YourLibrary.json",
+                520,
+                false,
+            );
+            input.set_theme(theme, cx);
+            input
+        });
+        let spotify_cid_initial = settings.spotify_client_id.clone();
+        let spotify_client_id_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Spotify Developer Client ID", 128, false);
+            input.set_theme(theme, cx);
+            if !spotify_cid_initial.is_empty() {
+                input.set_text(spotify_cid_initial, cx);
             }
             input
         });
@@ -302,6 +381,71 @@ impl PulsePlayApp {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &playlist_filter_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    this.playlist_filter_query = text.trim().to_string();
+                    cx.notify();
+                }
+                TextInputEvent::Cancelled => {
+                    this.clear_playlist_filter(cx);
+                }
+                TextInputEvent::Submitted(_) => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &spotify_url_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submitted(_) => this.submit_spotify_url_import(cx),
+                TextInputEvent::Changed(_) => {
+                    if matches!(this.spotify_status, Some((_, true))) {
+                        this.spotify_status = None;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &spotify_bulk_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submitted(_) => this.submit_spotify_bulk_import(cx),
+                TextInputEvent::Changed(_) => {
+                    if matches!(this.spotify_status, Some((_, true))) {
+                        this.spotify_status = None;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &spotify_file_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submitted(_) => this.submit_spotify_file_import(cx),
+                TextInputEvent::Changed(_) => {
+                    if matches!(this.spotify_status, Some((_, true))) {
+                        this.spotify_status = None;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &spotify_client_id_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submitted(_) => this.save_spotify_client_id(cx),
+                TextInputEvent::Changed(_) => {
+                    if matches!(this.spotify_status, Some((_, true))) {
+                        this.spotify_status = None;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        ));
 
         let mut app = Self {
             state,
@@ -337,13 +481,23 @@ impl PulsePlayApp {
             audio_snap,
             right_panel_open: true,
             right_tab: RightPanelTab::NowPlaying,
+            settings_tab: SettingsTab::Themes,
+            spotify_connected,
+            spotify_busy: None,
+            spotify_status: None,
+            playlist_filter_query: String::new(),
             modal: None,
             toast: None,
             search_input,
+            playlist_filter_input,
             playlist_name_input,
             playlist_desc_input,
             inline_playlist_input,
             local_dir_input,
+            spotify_url_input,
+            spotify_bulk_input,
+            spotify_file_input,
+            spotify_client_id_input,
             focus_handle: cx.focus_handle(),
             event_tx,
             event_rx,
@@ -351,6 +505,7 @@ impl PulsePlayApp {
             detail_seq: 0,
             pending_search: None,
             last_cover_revision: 0,
+            last_library_revision,
             handled_ended_request: 0,
             handled_error_request: 0,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -468,7 +623,7 @@ impl PulsePlayApp {
                         self.modal = None;
                     }
                     if let Some(pid) = open_playlist {
-                        self.route = ViewRoute::Playlist(pid);
+                        self.open_playlist(pid, cx);
                     }
                     if let Some(msg) = toast {
                         self.show_toast(msg, false);
@@ -487,10 +642,72 @@ impl PulsePlayApp {
                         self.show_toast(msg, false);
                     }
                 }
+                AppEvent::SpotifyImportDone {
+                    library,
+                    message,
+                    open_playlist,
+                    connected,
+                } => {
+                    self.library = library;
+                    self.spotify_busy = None;
+                    if let Some(is_conn) = connected {
+                        self.spotify_connected = is_conn;
+                    }
+                    self.spotify_status = Some((message.clone(), false));
+                    self.show_toast(message, false);
+                    if let Some(pid) = open_playlist {
+                        self.open_playlist(pid, cx);
+                    }
+                }
+                AppEvent::SpotifyAuthOpened { settings, message } => {
+                    self.settings = settings;
+                    self.spotify_busy = None;
+                    self.spotify_status = Some((message.clone(), false));
+                    self.show_toast(message, false);
+                }
+                AppEvent::SpotifyDisconnected => {
+                    self.spotify_connected = false;
+                    self.spotify_busy = None;
+                    let msg = "Disconnected Spotify account. Imported playlists remain in your library."
+                        .to_string();
+                    self.spotify_status = Some((msg.clone(), false));
+                    self.show_toast(msg, false);
+                }
+                AppEvent::SpotifyError(msg) => {
+                    self.spotify_busy = None;
+                    self.spotify_status = Some((msg.clone(), true));
+                    self.show_toast(msg, true);
+                }
                 AppEvent::ErrorToast(msg) => {
                     self.show_toast(msg, true);
                 }
             }
+        }
+
+        let lib_rev = self.state.library_revision.load(Ordering::Relaxed);
+        if lib_rev != self.last_library_revision {
+            self.last_library_revision = lib_rev;
+            self.library = library_ops::load_library(&self.state);
+            self.spotify_connected = library_ops::is_spotify_connected(&self.state);
+            self.spotify_busy = None;
+            let msg = format!(
+                "Spotify connected & synced ({} playlists, {} liked songs).",
+                self.library.playlists.len(),
+                self.library.liked_tracks.len()
+            );
+            self.spotify_status = Some((msg.clone(), false));
+            self.show_toast(msg, false);
+            dirty = true;
+        }
+
+        let tray_enabled = self.state.minimize_to_tray.load(Ordering::Relaxed);
+        if tray_enabled != self.settings.minimize_to_tray {
+            self.settings.minimize_to_tray = tray_enabled;
+            let state = Arc::clone(&self.state);
+            self.rt.spawn(async move {
+                let _ = library_ops::save_minimize_to_tray(&state, tray_enabled).await;
+            });
+            dirty = true;
         }
 
         if let Some((q, due)) = self.pending_search.clone() {
@@ -741,6 +958,341 @@ impl PulsePlayApp {
         }
     }
 
+    pub fn move_queue_track_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx > 0
+            && library_ops::move_queue_item(&mut self.queue, &mut self.queue_index, idx, idx - 1)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn move_queue_track_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx + 1 < self.queue.len()
+            && library_ops::move_queue_item(&mut self.queue, &mut self.queue_index, idx, idx + 1)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn remove_queue_track(&mut self, idx: usize, cx: &mut Context<Self>) {
+        match library_ops::remove_queue_item(&mut self.queue, &mut self.queue_index, idx) {
+            QueueRemoveOutcome::NoOp => {}
+            QueueRemoveOutcome::KeepPlaying => {
+                cx.notify();
+            }
+            QueueRemoveOutcome::PlayCurrent => {
+                self.start_current_track(cx);
+            }
+            QueueRemoveOutcome::StopPlayback => {
+                self.engine.stop();
+                self.audio_snap = self.engine.snapshot();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.queue.clear();
+        self.queue_index = None;
+        self.engine.stop();
+        self.audio_snap = self.engine.snapshot();
+        self.show_toast("Cleared queue.".to_string(), false);
+        cx.notify();
+    }
+
+    pub fn open_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.route != ViewRoute::Playlist(id.clone()) {
+            self.playlist_filter_query.clear();
+            self.playlist_filter_input.update(cx, |i, cx| i.clear(cx));
+            self.route = ViewRoute::Playlist(id);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_playlist_filter(&mut self, cx: &mut Context<Self>) {
+        self.playlist_filter_query.clear();
+        self.playlist_filter_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    pub fn open_spotify_import(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = SettingsTab::SpotifyImport;
+        self.route = ViewRoute::Settings;
+        cx.notify();
+    }
+
+    pub fn submit_spotify_url_import(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        let url = self.spotify_url_input.read(cx).text();
+        if url.trim().is_empty() {
+            let msg = "Paste a public Spotify playlist, album, or track URL first.".to_string();
+            self.spotify_status = Some((msg.clone(), true));
+            self.show_toast(msg, true);
+            cx.notify();
+            return;
+        }
+        self.spotify_busy = Some("Importing public Spotify URL...".to_string());
+        self.spotify_status = None;
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::import_spotify_url(&state, &url).await {
+                Ok((playlist, library)) => {
+                    let count = playlist.tracks.len();
+                    let msg = format!(
+                        "Imported \"{}\" ({count} {}).",
+                        playlist.name,
+                        if count == 1 { "track" } else { "tracks" }
+                    );
+                    let _ = tx.send(AppEvent::SpotifyImportDone {
+                        library,
+                        message: msg,
+                        open_playlist: Some(playlist.id),
+                        connected: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn submit_spotify_bulk_import(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        let raw = self.spotify_bulk_input.read(cx).text();
+        let detected = library_ops::extract_spotify_track_urls(&raw).len();
+        if detected == 0 {
+            let msg = "No valid Spotify track links found. Copy songs in Spotify Desktop (Ctrl+A, Ctrl+C) and paste them here."
+                .to_string();
+            self.spotify_status = Some((msg.clone(), true));
+            self.show_toast(msg, true);
+            cx.notify();
+            return;
+        }
+        self.spotify_busy = Some(format!(
+            "Importing {detected} Spotify {} into Liked Songs...",
+            if detected == 1 { "track" } else { "tracks" }
+        ));
+        self.spotify_status = None;
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::import_spotify_bulk_tracks(&state, &raw).await {
+                Ok((imported, added, library)) => {
+                    let msg = format!(
+                        "Imported {imported} Spotify tracks ({added} new added to Liked Songs)."
+                    );
+                    let _ = tx.send(AppEvent::SpotifyImportDone {
+                        library,
+                        message: msg,
+                        open_playlist: None,
+                        connected: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn submit_spotify_file_import(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        let raw_path = self.spotify_file_input.read(cx).text();
+        if raw_path.trim().is_empty() {
+            let msg = "Enter the path to an Exportify .csv or Spotify GDPR .json file.".to_string();
+            self.spotify_status = Some((msg.clone(), true));
+            self.show_toast(msg, true);
+            cx.notify();
+            return;
+        }
+        self.spotify_busy = Some("Parsing Spotify export file...".to_string());
+        self.spotify_status = None;
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::import_spotify_file_path(&state, &raw_path).await {
+                Ok((playlists, library)) => {
+                    let pl_count = playlists.len();
+                    let tr_count: usize = playlists.iter().map(|p| p.tracks.len()).sum();
+                    let open_id = playlists.first().map(|p| p.id.clone());
+                    let msg = format!(
+                        "Imported {pl_count} {} ({tr_count} tracks) from file.",
+                        if pl_count == 1 { "playlist" } else { "playlists" }
+                    );
+                    let _ = tx.send(AppEvent::SpotifyImportDone {
+                        library,
+                        message: msg,
+                        open_playlist: open_id,
+                        connected: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn save_spotify_client_id(&mut self, cx: &mut Context<Self>) {
+        let cid = self.spotify_client_id_input.read(cx).text();
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::save_spotify_client_id(&state, &cid).await {
+                Ok(settings) => {
+                    let msg = if settings.spotify_client_id.is_empty() {
+                        "Cleared Spotify Client ID.".to_string()
+                    } else {
+                        "Saved Spotify Client ID.".to_string()
+                    };
+                    let _ = tx.send(AppEvent::SettingsUpdated {
+                        settings,
+                        local_count: None,
+                        toast: Some(msg),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn connect_spotify_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        let cid = self.spotify_client_id_input.read(cx).text();
+        self.spotify_busy = Some("Preparing Spotify PKCE sign-in...".to_string());
+        self.spotify_status = None;
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::start_spotify_oauth(&state, &cid).await {
+                Ok((settings, auth_url)) => match tray::open_external_url(&auth_url) {
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::SpotifyAuthOpened {
+                            settings,
+                            message: "Opened Spotify sign-in in your browser. Library will sync automatically after approval.".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::SpotifyError(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn sync_spotify_library(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        self.spotify_busy = Some("Syncing Spotify Liked Songs & playlists...".to_string());
+        self.spotify_status = None;
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::sync_spotify_account(&state).await {
+                Ok(library) => {
+                    let msg = format!(
+                        "Synced Spotify library ({} playlists, {} liked songs).",
+                        library.playlists.len(),
+                        library.liked_tracks.len()
+                    );
+                    let _ = tx.send(AppEvent::SpotifyImportDone {
+                        library,
+                        message: msg,
+                        open_playlist: None,
+                        connected: Some(true),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn disconnect_spotify(&mut self, _cx: &mut Context<Self>) {
+        if self.spotify_busy.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::disconnect_spotify(&state).await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::SpotifyDisconnected);
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyError(e));
+                }
+            }
+        });
+    }
+
+    pub fn copy_redirect_uri(&mut self, cx: &mut Context<Self>) {
+        let uri = self.state.redirect_uri.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(uri.clone()));
+        self.show_toast(format!("Copied redirect URI: {uri}"), false);
+        cx.notify();
+    }
+
+    pub fn toggle_minimize_to_tray(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.minimize_to_tray;
+        self.settings.minimize_to_tray = next;
+        self.state.minimize_to_tray.store(next, Ordering::Relaxed);
+        let msg = if next {
+            "Minimize to System Tray enabled.".to_string()
+        } else {
+            "Minimize to System Tray disabled.".to_string()
+        };
+        self.show_toast(msg, false);
+        cx.notify();
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match library_ops::save_minimize_to_tray(&state, next).await {
+                Ok(settings) => {
+                    let _ = tx.send(AppEvent::SettingsUpdated {
+                        settings,
+                        local_count: None,
+                        toast: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorToast(e));
+                }
+            }
+        });
+    }
+
     fn start_current_track(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current_track().cloned() else {
             return;
@@ -945,6 +1497,8 @@ impl PulsePlayApp {
     fn sync_input_themes(&self, cx: &mut Context<Self>) {
         let theme = self.theme;
         self.search_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.playlist_filter_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
         self.playlist_name_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
         self.playlist_desc_input
@@ -952,6 +1506,14 @@ impl PulsePlayApp {
         self.inline_playlist_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
         self.local_dir_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.spotify_url_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.spotify_bulk_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.spotify_file_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.spotify_client_id_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
     }
 
@@ -1370,7 +1932,7 @@ impl PulsePlayApp {
                                     cx.notify();
                                 }),
                             )
-                            .child("Themes & Audio"),
+                            .child("Settings"),
                     )
                     .child(
                         div()
@@ -1526,8 +2088,7 @@ impl PulsePlayApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.route = ViewRoute::Playlist(pid.clone());
-                                cx.notify();
+                                this.open_playlist(pid.clone(), cx);
                             }),
                         )
                         .child(render_cover(self, &cover_url, 44.0, 8.0, &pl.name, None))
@@ -1596,24 +2157,53 @@ impl PulsePlayApp {
                     )
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded_full()
-                            .bg(theme.accent_tint)
-                            .border_1()
-                            .border_color(theme.accent)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.accent).text_color(theme.accent_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_create_playlist_modal(window, cx);
-                                }),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_elevated)
+                                    .border_1()
+                                    .border_color(theme.stroke)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(theme.bg_hover).text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_spotify_import(cx);
+                                        }),
+                                    )
+                                    .child("Import"),
                             )
-                            .child("+ New"),
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.accent_tint)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.accent).text_color(theme.accent_fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_create_playlist_modal(window, cx);
+                                        }),
+                                    )
+                                    .child("+ New"),
+                            ),
                     ),
             )
             .child(list)
@@ -1954,14 +2544,51 @@ impl PulsePlayApp {
                         .p(px(14.0))
                         .text_size(px(12.5))
                         .text_color(theme.text_muted)
-                        .child("Your queue is empty."),
+                        .child("Your queue is empty. Play a track or click + to add songs."),
                 );
             } else {
+                let q_len = self.queue.len();
+                q_list = q_list.child(
+                    div()
+                        .px(px(6.0))
+                        .pb(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .child(format!(
+                                    "{q_len} {} · Reorder or remove",
+                                    if q_len == 1 { "track" } else { "tracks" }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(theme.bg_elevated)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.danger))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.clear_queue(cx)),
+                                )
+                                .child("Clear"),
+                        ),
+                );
                 for (idx, tr) in self.queue.iter().enumerate() {
                     let active = self.queue_index == Some(idx);
+                    let can_up = idx > 0;
+                    let can_down = idx + 1 < q_len;
                     q_list = q_list.child(
                         div()
-                            .p(px(8.0))
+                            .p(px(6.0))
                             .rounded(px(8.0))
                             .bg(if active {
                                 theme.accent_tint
@@ -1970,7 +2597,7 @@ impl PulsePlayApp {
                             })
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.bg_hover))
                             .on_mouse_down(
@@ -1979,15 +2606,16 @@ impl PulsePlayApp {
                                     this.jump_to_queue_index(idx, cx);
                                 }),
                             )
-                            .child(render_cover(self, &tr.image, 36.0, 6.0, &tr.title, None))
+                            .child(render_cover(self, &tr.image, 32.0, 6.0, &tr.title, None))
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active {
                                                 theme.accent
@@ -1999,10 +2627,107 @@ impl PulsePlayApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.5))
                                             .text_color(theme.text_muted)
                                             .truncate()
                                             .child(tr.artist.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(if can_up {
+                                                theme.text_secondary
+                                            } else {
+                                                theme.stroke_strong
+                                            })
+                                            .when(can_up, |el| {
+                                                el.hover(move |s| {
+                                                    s.bg(theme.bg_elevated)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.move_queue_track_up(idx, cx);
+                                                    }),
+                                                )
+                                            })
+                                            .when(!can_up, |el| {
+                                                el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                            })
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(if can_down {
+                                                theme.text_secondary
+                                            } else {
+                                                theme.stroke_strong
+                                            })
+                                            .when(can_down, |el| {
+                                                el.hover(move |s| {
+                                                    s.bg(theme.bg_elevated)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.move_queue_track_down(idx, cx);
+                                                    }),
+                                                )
+                                            })
+                                            .when(!can_down, |el| {
+                                                el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                            })
+                                            .child("↓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(move |s| {
+                                                s.bg(theme.bg_elevated).text_color(theme.danger)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_queue_track(idx, cx);
+                                                }),
+                                            )
+                                            .child("×"),
                                     ),
                             ),
                     );

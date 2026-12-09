@@ -1,6 +1,7 @@
+use crate::library_ops;
 use crate::models::{AlbumSummary, Artist, MixCard, StationCard, Track};
 use crate::native_audio::PlaybackState;
-use crate::ui::app::{HomeFilter, PulsePlayApp, ViewRoute};
+use crate::ui::app::{HomeFilter, PulsePlayApp, SettingsTab, ViewRoute};
 use crate::ui::theme::{all_themes, hex_color_or, ThemePalette};
 use gpui::{
     div, img, prelude::*, px, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, ObjectFit,
@@ -465,8 +466,7 @@ fn render_quick_grid(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div 
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.route = ViewRoute::Playlist(pl_id.clone());
-                        cx.notify();
+                        this.open_playlist(pl_id.clone(), cx);
                     }),
                 )
                 .child(render_cover(app, &cover_url, 56.0, 0.0, &name, None))
@@ -1533,8 +1533,16 @@ fn render_playlist(app: &PulsePlayApp, playlist_id: &str, cx: &mut Context<Pulse
     );
     let cover = render_cover(app, &cover_url, 160.0, 14.0, &pl.name, None);
 
-    let tracks_play = pl.tracks.clone();
-    let tracks_shuffle = pl.tracks.clone();
+    let filter_query = app.playlist_filter_query.trim();
+    let is_filtering = !filter_query.is_empty();
+    let filtered_tracks = if is_filtering {
+        library_ops::filter_tracks(&pl.tracks, filter_query)
+    } else {
+        pl.tracks.clone()
+    };
+
+    let tracks_play = filtered_tracks.clone();
+    let tracks_shuffle = filtered_tracks.clone();
     let del_id = pl.id.clone();
     let del_name = pl.name.clone();
     let del_count = count;
@@ -1629,7 +1637,73 @@ fn render_playlist(app: &PulsePlayApp, playlist_id: &str, cx: &mut Context<Pulse
             cx,
         ));
     } else {
-        root = root.child(render_track_table(app, &pl.tracks, Some(&pl.id), cx));
+        let mut filter_bar = div()
+            .mb(px(14.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w(px(340.0))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .child(app.playlist_filter_input.clone())
+                    .when(is_filtering, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(8.0))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded_full()
+                                .bg(theme.bg_hover)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_playlist_filter(cx);
+                                    }),
+                                )
+                                .child("×"),
+                        )
+                    }),
+            );
+
+        if is_filtering {
+            filter_bar = filter_bar.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "Showing {} of {} {}",
+                        filtered_tracks.len(),
+                        count,
+                        if count == 1 { "track" } else { "tracks" }
+                    )),
+            );
+        }
+
+        root = root.child(filter_bar);
+
+        if filtered_tracks.is_empty() {
+            root = root.child(empty_state_box(
+                "No tracks match your filter",
+                &format!("Nothing in \"{}\" matched \"{filter_query}\".", pl.name),
+                Some("Clear Filter"),
+                theme,
+                Some(Box::new(|this, cx| this.clear_playlist_filter(cx))),
+                cx,
+            ));
+        } else {
+            root = root.child(render_track_table(app, &filtered_tracks, Some(&pl.id), cx));
+        }
     }
 
     root
@@ -1974,23 +2048,342 @@ fn render_theme_card(
         )
 }
 
-fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
+fn render_spotify_import_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     let theme = app.theme;
-    let themes = all_themes();
+    let busy = app.spotify_busy.is_some();
+    let bulk_raw = app.spotify_bulk_input.read(cx).text();
+    let detected_bulk = library_ops::extract_spotify_track_urls(&bulk_raw).len();
 
-    let mut live_grid = div().flex().flex_wrap().gap(px(12.0));
-    let mut static_grid = div().flex().flex_wrap().gap(px(12.0));
+    let mut container = div().flex().flex_col().gap(px(14.0)).mt(px(14.0));
 
-    for t in themes {
-        let active = t.id == theme.id;
-        let card = render_theme_card(t, active, theme, cx);
-        if t.live {
-            live_grid = live_grid.child(card);
-        } else {
-            static_grid = static_grid.child(card);
-        }
+    if let Some(busy_msg) = &app.spotify_busy {
+        container = container.child(loading_state_box(busy_msg, theme));
+    } else if let Some((status_msg, is_err)) = &app.spotify_status {
+        container = container.child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(theme.bg_card)
+                .border_1()
+                .border_color(if *is_err { theme.danger } else { theme.accent })
+                .text_size(px(13.0))
+                .text_color(if *is_err {
+                    theme.danger
+                } else {
+                    theme.text_primary
+                })
+                .child(status_msg.clone()),
+        );
     }
 
+    let url_card = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("Public Spotify Playlist, Album, or Track URL"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child("Paste any public open.spotify.com link or spotify: URI — no login required."),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(div().flex_1().child(app.spotify_url_input.clone()))
+                .child(primary_action_btn(
+                    if busy { "Importing..." } else { "Import URL" },
+                    theme,
+                    |this, cx| this.submit_spotify_url_import(cx),
+                    cx,
+                )),
+        );
+
+    let bulk_hint = if detected_bulk > 0 {
+        format!(
+            "{detected_bulk} valid Spotify track {} detected — ready to add to Liked Songs.",
+            if detected_bulk == 1 { "link" } else { "links" }
+        )
+    } else {
+        "Tip: Open Liked Songs in Spotify Desktop, press Ctrl+A then Ctrl+C, and paste here."
+            .to_string()
+    };
+
+    let bulk_card = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("Bulk Track Links (Liked Songs)"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(if detected_bulk > 0 {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                })
+                .child(bulk_hint),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(div().flex_1().child(app.spotify_bulk_input.clone()))
+                .child(primary_action_btn(
+                    if busy {
+                        "Importing..."
+                    } else {
+                        "Import to Liked"
+                    },
+                    theme,
+                    |this, cx| this.submit_spotify_bulk_import(cx),
+                    cx,
+                )),
+        );
+
+    let file_card = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child("Exportify CSV or Spotify GDPR JSON File"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child("Paste a local .csv, Playlist1.json, or YourLibrary.json path (Windows \"Copy as path\" quotes are handled automatically)."),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(div().flex_1().child(app.spotify_file_input.clone()))
+                .child(primary_action_btn(
+                    if busy { "Importing..." } else { "Import File" },
+                    theme,
+                    |this, cx| this.submit_spotify_file_import(cx),
+                    cx,
+                )),
+        );
+
+    let profile_label = app
+        .library
+        .profile
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .filter(|s| !s.is_empty());
+    let conn_badge = if app.spotify_connected {
+        match profile_label {
+            Some(name) => format!("Connected · {name}"),
+            None => "Connected".to_string(),
+        }
+    } else {
+        "Not connected".to_string()
+    };
+    let last_sync = app
+        .library
+        .last_synced_at
+        .as_deref()
+        .unwrap_or("Never synced");
+
+    let mut oauth_actions = div().flex().flex_wrap().items_center().gap(px(10.0));
+    if app.spotify_connected {
+        oauth_actions = oauth_actions
+            .child(primary_action_btn(
+                if busy { "Syncing..." } else { "Sync Library Now" },
+                theme,
+                |this, cx| this.sync_spotify_library(cx),
+                cx,
+            ))
+            .child(secondary_action_btn(
+                "Reconnect Spotify",
+                theme,
+                |this, cx| this.connect_spotify_oauth(cx),
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .rounded_full()
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.danger)
+                    .text_color(theme.danger)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.danger).text_color(theme.accent_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.disconnect_spotify(cx)),
+                    )
+                    .child("Disconnect"),
+            );
+    } else {
+        oauth_actions = oauth_actions
+            .child(primary_action_btn(
+                if busy {
+                    "Opening..."
+                } else {
+                    "Connect Spotify (PKCE)"
+                },
+                theme,
+                |this, cx| this.connect_spotify_oauth(cx),
+                cx,
+            ))
+            .child(secondary_action_btn(
+                "Save Client ID",
+                theme,
+                |this, cx| this.save_spotify_client_id(cx),
+                cx,
+            ));
+    }
+
+    let oauth_card = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child("Spotify Account Sync (PKCE OAuth)"),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(if app.spotify_connected {
+                            theme.accent_tint
+                        } else {
+                            theme.bg_elevated
+                        })
+                        .border_1()
+                        .border_color(if app.spotify_connected {
+                            theme.accent
+                        } else {
+                            theme.stroke
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if app.spotify_connected {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(conn_badge),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child(format!(
+                    "Last synced: {last_sync} · Library: {} playlists, {} liked songs.",
+                    app.library.playlists.len(),
+                    app.library.liked_tracks.len()
+                )),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.stroke)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .truncate()
+                        .child(format!("Redirect URI: {}", app.state.redirect_uri)),
+                )
+                .child(secondary_action_btn(
+                    "Copy URI",
+                    theme,
+                    |this, cx| this.copy_redirect_uri(cx),
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("Spotify App Client ID (add the Redirect URI above in your Spotify Developer Dashboard)"),
+                )
+                .child(app.spotify_client_id_input.clone()),
+        )
+        .child(oauth_actions);
+
+    container
+        .child(url_card)
+        .child(bulk_card)
+        .child(file_card)
+        .child(oauth_card)
+}
+
+fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
+    let theme = app.theme;
     let yt_text = if app.yt_dlp_status.available {
         format!("Ready · yt-dlp {}", app.yt_dlp_status.version)
     } else {
@@ -1998,7 +2391,6 @@ fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     };
 
     let audio_panel = div()
-        .mt(px(12.0))
         .p(px(18.0))
         .rounded(px(14.0))
         .bg(theme.bg_card)
@@ -2057,7 +2449,135 @@ fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
                 )),
         );
 
+    let min_tray = app.settings.minimize_to_tray;
+    let tray_panel = div()
+        .p(px(18.0))
+        .rounded(px(14.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.stroke)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child("Minimize to Windows System Tray"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_secondary)
+                        .child("Hides the desktop window to the tray when minimized so music keeps playing cleanly in the background. Relaunching PulsePlay restores the window."),
+                ),
+        )
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(9.0))
+                .rounded_full()
+                .flex_none()
+                .bg(if min_tray {
+                    theme.accent
+                } else {
+                    theme.bg_elevated
+                })
+                .border_1()
+                .border_color(if min_tray { theme.accent } else { theme.stroke })
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if min_tray {
+                    theme.accent_fg
+                } else {
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if min_tray {
+                        theme.accent_hover
+                    } else {
+                        theme.bg_hover
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.toggle_minimize_to_tray(cx)),
+                )
+                .child(if min_tray { "Enabled" } else { "Disabled" }),
+        );
+
     div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .mt(px(14.0))
+        .child(audio_panel)
+        .child(tray_panel)
+}
+
+fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
+    let theme = app.theme;
+    let tabs = [
+        (SettingsTab::Themes, "Themes"),
+        (SettingsTab::SpotifyImport, "Spotify Import"),
+        (SettingsTab::AudioAndDesktop, "Audio & Tray"),
+    ];
+
+    let mut tab_bar = div().flex().flex_wrap().gap(px(8.0)).mt(px(16.0));
+    for (tab, label) in tabs {
+        let active = app.settings_tab == tab;
+        let bg = if active {
+            theme.accent
+        } else {
+            theme.bg_elevated
+        };
+        let fg = if active {
+            theme.accent_fg
+        } else {
+            theme.text_secondary
+        };
+        let hover_bg = if active {
+            theme.accent_hover
+        } else {
+            theme.bg_hover
+        };
+        tab_bar = tab_bar.child(
+            div()
+                .px(px(16.0))
+                .py(px(7.0))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.stroke })
+                .text_size(px(13.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = tab;
+                        cx.notify();
+                    }),
+                )
+                .child(label),
+        );
+    }
+
+    let mut root = div()
         .flex()
         .flex_col()
         .w_full()
@@ -2067,23 +2587,48 @@ fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
                 .text_size(px(28.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.text_primary)
-                .child("Themes & Audio"),
+                .child("Settings"),
         )
         .child(
             div()
                 .mt(px(4.0))
                 .text_size(px(13.0))
                 .text_color(theme.text_secondary)
-                .child("GPU-accelerated native UI · Palette switches instantly and saves to settings.json."),
+                .child("GPU-accelerated native UI · Themes, Spotify import, audio engine, and system tray."),
         )
-        .child(section_header(
-            "Animated Live Themes",
-            Some("6 signature palettes"),
-            theme,
-        ))
-        .child(live_grid)
-        .child(section_header("Static Themes", Some("6 clean dark palettes"), theme))
-        .child(static_grid)
-        .child(section_header("Ad-Free Audio Engine", None, theme))
-        .child(audio_panel)
+        .child(tab_bar);
+
+    match app.settings_tab {
+        SettingsTab::Themes => {
+            let themes = all_themes();
+            let mut live_grid = div().flex().flex_wrap().gap(px(12.0));
+            let mut static_grid = div().flex().flex_wrap().gap(px(12.0));
+            for t in themes {
+                let active = t.id == theme.id;
+                let card = render_theme_card(t, active, theme, cx);
+                if t.live {
+                    live_grid = live_grid.child(card);
+                } else {
+                    static_grid = static_grid.child(card);
+                }
+            }
+            root = root
+                .child(section_header(
+                    "Animated Live Themes",
+                    Some("6 beat-reactive GPU scenes"),
+                    theme,
+                ))
+                .child(live_grid)
+                .child(section_header("Static Themes", Some("6 clean dark palettes"), theme))
+                .child(static_grid);
+        }
+        SettingsTab::SpotifyImport => {
+            root = root.child(render_spotify_import_panel(app, cx));
+        }
+        SettingsTab::AudioAndDesktop => {
+            root = root.child(render_audio_and_tray_panel(app, cx));
+        }
+    }
+
+    root
 }
