@@ -1,0 +1,341 @@
+package com.pulseplay.android.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.pulseplay.android.PulsePlayApp
+import com.pulseplay.android.data.model.AlbumDetails
+import com.pulseplay.android.data.model.ArtistProfile
+import com.pulseplay.android.data.model.HomeFeed
+import com.pulseplay.android.data.model.Playlist
+import com.pulseplay.android.data.model.SavedAlbum
+import com.pulseplay.android.data.model.SearchResponse
+import com.pulseplay.android.data.model.StationDetails
+import com.pulseplay.android.data.model.TopSearchResult
+import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.playback.PulseAudioTelemetry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class MainTab { HOME, SEARCH, LIBRARY, THEMES }
+
+sealed interface DetailRoute {
+    data class Artist(val artistId: String?, val artistName: String) : DetailRoute
+    data class Album(val albumId: String) : DetailRoute
+    data class Station(val artistId: String, val kind: String) : DetailRoute
+    data class PlaylistView(val playlist: Playlist) : DetailRoute
+}
+
+data class PulseUiState(
+    val activeTab: MainTab = MainTab.HOME,
+    val detailStack: List<DetailRoute> = emptyList(),
+    val showNowPlaying: Boolean = false,
+    val homeFeed: HomeFeed? = null,
+    val isHomeLoading: Boolean = false,
+    val homeError: String? = null,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchResult: SearchResponse? = null,
+    val artistProfile: ArtistProfile? = null,
+    val isArtistLoading: Boolean = false,
+    val albumDetails: AlbumDetails? = null,
+    val isAlbumLoading: Boolean = false,
+    val stationDetails: StationDetails? = null,
+    val isStationLoading: Boolean = false,
+    val isImporting: Boolean = false,
+    val importStatus: String? = null,
+    val cacheStats: Pair<Int, Int> = 0 to 0
+)
+
+class PulseViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as PulsePlayApp
+
+    val library = app.store.library
+    val history = app.store.history
+    val settings = app.store.settings
+    val playback = app.playbackController.state
+    val beatTelemetry = PulseAudioTelemetry.state
+
+    private val _ui = MutableStateFlow(PulseUiState(cacheStats = app.audioResolver.cacheStats()))
+    val ui: StateFlow<PulseUiState> = _ui.asStateFlow()
+
+    private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toasts: SharedFlow<String> = _toasts.asSharedFlow()
+
+    private var searchJob: Job? = null
+
+    init {
+        app.playbackController.connectIfNeeded()
+        loadHomeFeed()
+    }
+
+    fun selectTab(tab: MainTab) {
+        _ui.update { it.copy(activeTab = tab, detailStack = emptyList(), cacheStats = app.audioResolver.cacheStats()) }
+    }
+
+    fun setNowPlayingVisible(visible: Boolean) {
+        _ui.update { it.copy(showNowPlaying = visible) }
+    }
+
+    fun popDetail(): Boolean {
+        val stack = _ui.value.detailStack
+        if (stack.isEmpty()) return false
+        val nextStack = stack.dropLast(1)
+        _ui.update { it.copy(detailStack = nextStack) }
+        nextStack.lastOrNull()?.let { reloadRoute(it) }
+        return true
+    }
+
+    fun loadHomeFeed(force: Boolean = false) {
+        if (_ui.value.isHomeLoading) return
+        if (!force && _ui.value.homeFeed != null) return
+        viewModelScope.launch {
+            _ui.update { it.copy(isHomeLoading = true, homeError = null) }
+            runCatching {
+                app.catalog.getHomeFeed(
+                    favoriteArtists = settings.value.favoriteArtists,
+                    history = history.value,
+                    library = library.value
+                )
+            }.onSuccess { feed ->
+                _ui.update { it.copy(homeFeed = feed, isHomeLoading = false, homeError = null) }
+            }.onFailure { err ->
+                _ui.update { it.copy(isHomeLoading = false, homeError = err.localizedMessage ?: "Network error") }
+            }
+        }
+    }
+
+    fun onSearchQueryChange(newQuery: String) {
+        _ui.update { it.copy(searchQuery = newQuery) }
+        searchJob?.cancel()
+        if (newQuery.isBlank()) {
+            _ui.update { it.copy(searchResult = null, isSearching = false) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            delay(360L)
+            executeSearch(newQuery)
+        }
+    }
+
+    fun submitSearch() {
+        val q = _ui.value.searchQuery
+        if (q.isBlank()) return
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch { executeSearch(q) }
+    }
+
+    private suspend fun executeSearch(query: String) {
+        _ui.update { it.copy(isSearching = true) }
+        val deezer = runCatching { app.catalog.searchCatalog(query) }.getOrNull()
+        val hasDeezerHits = deezer != null &&
+            (deezer.tracks.isNotEmpty() || deezer.artists.isNotEmpty() || deezer.albums.isNotEmpty())
+
+        val finalResult = if (hasDeezerHits && deezer != null) {
+            deezer
+        } else {
+            // Standalone fallback: direct on-device NewPipeExtractor YouTube search
+            val ytTracks = app.audioResolver.searchTracks(query, limit = 14)
+            SearchResponse(
+                source = "youtube",
+                topResult = ytTracks.firstOrNull()?.let { TopSearchResult.TrackHit(it) },
+                tracks = ytTracks
+            )
+        }
+        _ui.update { it.copy(searchResult = finalResult, isSearching = false) }
+    }
+
+    fun openArtist(artistId: String?, artistName: String) {
+        val route = DetailRoute.Artist(artistId, artistName)
+        _ui.update { it.copy(detailStack = it.detailStack + route, artistProfile = null, isArtistLoading = true) }
+        loadArtist(artistId, artistName)
+    }
+
+    private fun loadArtist(artistId: String?, artistName: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isArtistLoading = true) }
+            val profile = runCatching { app.catalog.getArtistProfile(artistId, artistName) }.getOrNull()
+            _ui.update { it.copy(artistProfile = profile, isArtistLoading = false) }
+        }
+    }
+
+    fun openAlbum(albumId: String) {
+        val route = DetailRoute.Album(albumId)
+        _ui.update { it.copy(detailStack = it.detailStack + route, albumDetails = null, isAlbumLoading = true) }
+        loadAlbum(albumId)
+    }
+
+    private fun loadAlbum(albumId: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isAlbumLoading = true) }
+            val details = runCatching { app.catalog.getAlbumDetails(albumId) }.getOrNull()
+            _ui.update { it.copy(albumDetails = details, isAlbumLoading = false) }
+        }
+    }
+
+    fun openStation(artistId: String, kind: String) {
+        val route = DetailRoute.Station(artistId, kind)
+        _ui.update { it.copy(detailStack = it.detailStack + route, stationDetails = null, isStationLoading = true) }
+        loadStation(artistId, kind)
+    }
+
+    private fun loadStation(artistId: String, kind: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isStationLoading = true) }
+            val details = runCatching { app.catalog.getArtistRadio(artistId, kind) }.getOrNull()
+            _ui.update { it.copy(stationDetails = details, isStationLoading = false) }
+        }
+    }
+
+    fun openPlaylist(playlist: Playlist) {
+        val route = DetailRoute.PlaylistView(playlist)
+        _ui.update { it.copy(detailStack = it.detailStack + route) }
+    }
+
+    private fun reloadRoute(route: DetailRoute) {
+        when (route) {
+            is DetailRoute.Artist -> loadArtist(route.artistId, route.artistName)
+            is DetailRoute.Album -> loadAlbum(route.albumId)
+            is DetailRoute.Station -> loadStation(route.artistId, route.kind)
+            is DetailRoute.PlaylistView -> Unit
+        }
+    }
+
+    // --- Playback Actions ---
+    fun playTracks(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
+        app.playbackController.playTrackList(tracks, startIndex, shuffle)
+    }
+
+    fun addToQueue(track: Track) {
+        app.playbackController.addToQueue(track)
+        _toasts.tryEmit("Added \"${track.title}\" to queue")
+    }
+
+    fun togglePlayPause() = app.playbackController.togglePlayPause()
+    fun skipNext() = app.playbackController.skipNext()
+    fun skipPrevious() = app.playbackController.skipPrevious()
+    fun seekTo(ms: Long) = app.playbackController.seekTo(ms)
+    fun toggleShuffle() = app.playbackController.toggleShuffle()
+    fun cycleRepeat() = app.playbackController.cycleRepeatMode()
+    fun selectQueueIndex(idx: Int) = app.playbackController.playFromQueueIndex(idx)
+
+    // --- Library & Favorites ---
+    fun toggleLike(track: Track) {
+        viewModelScope.launch {
+            val liked = app.store.toggleLikeTrack(track)
+            _toasts.tryEmit(if (liked) "Saved to Liked Songs" else "Removed from Liked Songs")
+        }
+    }
+
+    fun toggleSaveAlbum(album: AlbumDetails) {
+        viewModelScope.launch {
+            val saved = app.store.toggleSaveAlbum(
+                SavedAlbum(
+                    id = album.id,
+                    name = album.title,
+                    artist = album.artist,
+                    artistId = album.artistId,
+                    image = album.image,
+                    releaseDate = album.releaseDate,
+                    tracks = album.tracks
+                )
+            )
+            _toasts.tryEmit(if (saved) "Saved album to Library" else "Removed album from Library")
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        viewModelScope.launch {
+            app.store.deletePlaylist(playlistId)
+            _toasts.tryEmit("Playlist deleted")
+        }
+    }
+
+    fun toggleFavoriteArtist(artistName: String) {
+        viewModelScope.launch {
+            val added = app.store.toggleFavoriteArtist(artistName)
+            _toasts.tryEmit(if (added) "Following $artistName" else "Unfollowed $artistName")
+        }
+    }
+
+    // --- Spotify Zero-Premium Import ---
+    fun importSpotifyUrl(url: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isImporting = true, importStatus = "Fetching public Spotify metadata...") }
+            runCatching { app.spotifyImporter.importPublicSpotifyUrl(url) }
+                .onSuccess { playlist ->
+                    app.store.upsertPlaylists(listOf(playlist))
+                    val msg = "Imported \"${playlist.name}\" (${playlist.tracks.size} tracks)"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Spotify URL import failed"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+        }
+    }
+
+    fun importBulkSpotifyLinks(rawText: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isImporting = true, importStatus = "Importing Spotify track links...") }
+            runCatching { app.spotifyImporter.importBulkTrackUrls(rawText) }
+                .onSuccess { res ->
+                    val added = app.store.addLikedTracks(res.tracks)
+                    val msg = "Added $added tracks to Liked Songs (${res.tracks.size}/${res.requestedCount} resolved)"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Bulk import failed"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+        }
+    }
+
+    fun importExportFile(fileName: String, content: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(isImporting = true, importStatus = "Parsing $fileName...") }
+            runCatching { app.spotifyImporter.importExportFile(fileName, content) }
+                .onSuccess { playlists ->
+                    app.store.upsertPlaylists(playlists)
+                    val totalTracks = playlists.sumOf { it.tracks.size }
+                    val msg = "Imported ${playlists.size} playlist(s) · $totalTracks tracks"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "File import failed"
+                    _ui.update { it.copy(isImporting = false, importStatus = msg) }
+                    _toasts.tryEmit(msg)
+                }
+        }
+    }
+
+    // --- Themes & Settings ---
+    fun selectTheme(themeId: String) {
+        viewModelScope.launch { app.store.setTheme(themeId) }
+    }
+
+    fun setLiveMotionEnabled(enabled: Boolean) {
+        viewModelScope.launch { app.store.setLiveMotionEnabled(enabled) }
+    }
+
+    fun clearAudioCache() {
+        viewModelScope.launch {
+            app.audioResolver.clearCaches()
+            _ui.update { it.copy(cacheStats = app.audioResolver.cacheStats()) }
+            _toasts.tryEmit("Cleared audio stream cache")
+        }
+    }
+}

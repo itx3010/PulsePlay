@@ -1,5 +1,5 @@
 # Personal user data, Spotify OAuth tokens, playlists, listening history, and browser profile
-data/
+/data/
 
 # Rust & CMake build outputs
 target/
@@ -14,3 +14,13 @@ package.json
 
 # Local temp files
 *.tmp
+
+# Android build & local config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+

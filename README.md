@@ -44,6 +44,26 @@ cargo test
 .\target\release\PulsePlay.exe --server-only
 ```
 
+## Standalone Android App (`android/`)
+
+PulsePlay also ships a standalone native **Android** app (`Kotlin` + `Jetpack Compose` + `Media3 ExoPlayer` + on-device `NewPipeExtractor`) that requires **no PC server and no `yt-dlp` binary**:
+
+- **Ad-Free On-Device Streaming & Background Playback:** Resolves YouTube audio directly on-device via `NewPipeExtractor` with TTL caching and queue prefetching, played through a `MediaSessionService` foreground notification with lock-screen & Bluetooth controls.
+- **Zero-Permission Beat-Reactive Engine:** Custom ExoPlayer `BeatAudioProcessor` taps decoded PCM frames directly to drive real-time bass energy, beat-ring ripples, a 72-bar heartbeat waveform scrubber, and a 48-bar live spectrum visualizer.
+- **Full Discovery & Zero-Premium Spotify Import:** Deezer home feed (Arab Trending, Global Pop & Rap, Top Mixes, Artist Radio Stations, Favorite Artists), Search with YouTube fallback, Artist pages (`Fans also like`), Album pages, plus public Spotify URL, bulk track link, Exportify `.csv`, and Spotify GDPR `.json` imports.
+- **All 12 Themes:** All 6 animated live Canvas themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`) + 6 static dark themes.
+
+```powershell
+# Run Android unit tests and build APKs locally (requires JDK 21 & Android SDK 34)
+cd android
+.\gradlew.bat testDebugUnitTest assembleRelease assembleDebug
+# Outputs:
+#   android\app\build\outputs\apk\release\app-release.apk
+#   android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+A GitHub Actions workflow (`.github/workflows/android-apk.yml`) also builds and uploads `PulsePlay-Android.apk` automatically.
+
 ## Privacy & Local Data
 
 All user settings, imported playlists, listening history, caches, and OAuth tokens are stored strictly locally in `data/` (excluded via `.gitignore`) and never leave your machine.
