@@ -1,47 +1,52 @@
 # PulsePlay
 
-Standalone ad-free desktop music player for Windows 11 written in **Rust** (`axum` + `tokio` + `reqwest` + native Win32 system tray, Minimize-to-Tray, and Maximize-to-Borderless-Fullscreen) with Spotify library import, live catalog discovery, beat-reactive Pulse UI, animated live themes, and full-track ad-free audio playback.
+Standalone ad-free music player for Windows 11 written in **Rust** (`gpui 0.2.2` native GPU UI + `rodio 0.23.0` native audio + `axum` + `tokio` + `reqwest` + native Win32 system tray, global hardware media keys, and file/folder pickers) with Spotify library import, live catalog discovery, beat-reactive Pulse UI, animated live themes, and full-track ad-free audio playback.
 
 ## Highlights
 
-- **Single self-contained native binary (`PulsePlay.exe`)** — zero `node.exe` or Electron runtime required (~6.6 MB). Embeds the multi-resolution Windows icon (`assets/pulseplay.ico`) and fallback `web/` assets.
+- **Single self-contained native binary (`PulsePlay.exe`)** — zero browser, `node.exe`, or Electron runtime required (~18.4 MB stripped). Renders natively on the GPU via `gpui` and decodes/streams audio natively via `rodio`, while keeping `--server-only` and legacy Chromium `--web` modes intact.
 - **6 Animated Live Themes + 6 Static Themes:**
-  - **Live Themes (beat-reactive canvas behind frosted dark-glass panels, 0% CPU when hidden):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, and `Abyssal Biolume`.
-  - **Static Themes:** `Pulse Coral`, `Acid Lime`, `Hot Magenta`, `Spotify Dark`, `Midnight Mint`, `Catppuccin Rose`, plus a live **Custom CSS** editor.
-- **Beat-Reactive UI & Live Pulse View:**
-  - Web Audio API bass-reactive heartbeat waveform scrubber, beat rings, 48-bar full-screen **Live Pulse View**, space-aware `Made for you` sidebar recommendations, Artist pages (`Fans also like`), Album pages, and Personalized Mixes & Radio Stations.
+  - **Live Themes (GPU-rendered beat-reactive canvas behind frosted dark-glass panels):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, and `Abyssal Biolume`.
+  - **Static Themes:** `Pulse Coral`, `Acid Lime`, `Hot Magenta`, `Spotify Dark`, `Midnight Mint`, and `Catppuccin Rose`.
+- **Beat-Reactive UI & Full-Screen Live Pulse View:**
+  - Lock-free Rodio PCM beat & 8-band spectrum tap driving adaptive album-art accent glows, a 72-bar deterministic heartbeat waveform scrubber, a 32-bar full-screen **Live Pulse View** (`F`), space-aware `"Made for you"` sidebar suggestions, `"About the Artist"` cards, Artist pages (`Fans also like`), Album pages, Recently Played history, Taste Picker onboarding (`Tune Vibe`), and Personalized Mixes & 3-portrait Radio Stations.
 - **Spotify Library Import (3 ways — no Premium required):**
-  1. **Public Spotify URLs & Bulk `Ctrl+A` → `Ctrl+C` paste** (zero API key).
-  2. **Exportify `.csv` / Spotify GDPR `.json`** (`Playlist1.json`, `YourLibrary.json`).
+  1. **Public Spotify URLs & Bulk `Ctrl+A` → `Ctrl+C` paste** (zero API key, plus direct URL paste into the top search bar).
+  2. **Exportify `.csv` / Spotify GDPR `.json`** (`Playlist1.json`, `YourLibrary.json`) via native Windows file picker (`Browse...`).
   3. **Official Spotify OAuth 2.0 PKCE** (`Redirect URI: http://127.0.0.1:43821/callback`).
 - **Ad-Free Full-Track Playback:**
-  - Matches an optional **Local Music Folder** (`MP3`, `FLAC`, `M4A`, `WAV`, `OGG`, `OPUS`, `WEBM`) first.
-  - Otherwise resolves ad-free audio via InnerTube + `yt-dlp` with persistent local caching, hover/queue prefetching, HTTP `Range` streaming, and automatic `403`/`410` URL refresh.
-- **Native Win32 Desktop Integration:**
-  - **Minimize-to-Tray** keeps audio playing in the background (click tray icon to show/hide, right-click for menu, re-launching `PulsePlay.exe` restores the running window).
-  - **Hide Top Bar on Fullscreen** turns clicking the Maximize `□` square into borderless fullscreen (press `F11` to exit).
+  - Matches an optional **Local Music Folder** (`MP3`, `FLAC`, `M4A`, `WAV`, `OGG`, `OPUS`, `WEBM`, selectable via native Windows folder picker) first.
+  - Otherwise resolves ad-free audio via InnerTube + `yt-dlp` with persistent local caching, upcoming-queue prefetching, and automatic `403`/`410` URL refresh.
+- **Native Win32 Desktop Integration & Keyboard Shortcuts:**
+  - **Minimize-to-Tray** keeps audio playing in the background (click tray icon to show/hide, right-click for playback & exit menu, re-launching `PulsePlay.exe` restores the running window).
+  - **Global Windows Hardware Media Keys** (`Play/Pause`, `Next`, `Previous`, `Stop`) work even when minimized to tray.
+  - **In-App Shortcuts:** `Space` play/pause, `N`/`P` next/prev, `←`/`→` ±5s seek, `↑`/`↓` ±5% volume, `M` mute, `S` shuffle, `R` repeat, `Q` queue, `L` like, `F` Live Pulse View, `/` or `Ctrl+K` search, `Esc` close modal or Pulse View.
 
 ## Requirements
 
-- Windows 10/11 (x64)
-- A Chromium browser installed (Brave, Edge, or Chrome — used in frameless `--app` mode)
+- Windows 10/11 (x64) with DirectX 11+ GPU support
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH` for online streaming (optional if using a Local Music Folder)
 - Rust toolchain (`cargo`) to build from source
+- Optional: Chromium browser (Brave, Edge, or Chrome) only if launching the legacy `--web` mode
 
 ## Build & Run
 
 ```powershell
 # Build optimized release binary (outputs target\release\PulsePlay.exe)
-cargo build --release
+cargo build --release -j 4
 
-# Run tests
-cargo test
+# Run Rust & PWA unit tests
+cargo test -j 4
+node --test pwa/tests/pwa.test.mjs
 
-# Launch desktop app
+# Launch native GPUI desktop app
 .\target\release\PulsePlay.exe
 
 # Or run headless HTTP server only (default port 43821, override via PULSEPLAY_PORT)
 .\target\release\PulsePlay.exe --server-only
+
+# Or launch legacy Chromium --app web shell fallback
+.\target\release\PulsePlay.exe --web
 ```
 
 ## Standalone Android App (`android/`)
