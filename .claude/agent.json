@@ -1,0 +1,63 @@
+{
+  "project": "PulsePlay",
+  "description": "Standalone ad-free music player across Windows desktop (Rust + Web), Android (Kotlin/Compose), iOS (SwiftUI), and Safari PWA with Spotify import, live catalog, and beat-reactive themes.",
+  "mainBranch": "main",
+  "overridePrefix": "PULSEPLAY",
+  "mainDeploys": false,
+  "checks": "cargo test && node --test pwa/tests/pwa.test.mjs",
+  "scopes": [
+    "desktop",
+    "web",
+    "pwa",
+    "android",
+    "ios",
+    "ci",
+    "docs",
+    "repo"
+  ],
+  "people": null,
+  "owned": [],
+  "comments": {
+    "paths": [],
+    "extensions": [
+      "rs",
+      "js",
+      "mjs",
+      "cjs",
+      "ts",
+      "tsx",
+      "kt",
+      "kts",
+      "swift"
+    ],
+    "ignore": []
+  },
+  "worktree": {
+    "copy": [
+      "node_modules"
+    ],
+    "share": [
+      ".agent"
+    ]
+  },
+  "groundwork": "0.19.0",
+  "installed": {
+    ".claude/hooks/git-guard.mjs": "72bec2620a69dca7",
+    ".claude/hooks/lib/comments.mjs": "67da193bcdb70df7",
+    ".claude/hooks/lib/config.mjs": "b2d695f00a573921",
+    ".claude/hooks/lib/scaffold.mjs": "507c022d14f1846f",
+    ".claude/hooks/lib/worktree.mjs": "4c49afb6518a663e",
+    ".claude/hooks/session-end.mjs": "5cf4c4c433712cbf",
+    ".claude/hooks/session-start.mjs": "e51e546eea68bbec",
+    ".claude/hooks/worktree-ready.mjs": "fa4e59ea2cfdbbd5",
+    ".claude/hooks/write-guard.mjs": "a7c7d67236ba3883",
+    ".claude/skills/ask-first/SKILL.md": "5e8f0cf9a3b05e64",
+    ".claude/skills/git-commit-push/SKILL.md": "8115a510acd3a0f2",
+    ".claude/skills/no-inline-comments/SKILL.md": "72fe72a58f1cae04",
+    ".githooks/commit-msg": "d7b484b3e2c84cf5",
+    ".githooks/pre-commit": "bf2af634cc9e9ded",
+    ".githooks/pre-push": "367be1db38fd34df",
+    "scripts/new-worktree.mjs": "be2a804850355d6f"
+  },
+  "offered": {}
+}

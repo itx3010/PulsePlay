@@ -1,0 +1,73 @@
+# HANDOVER — PulsePlay
+
+The memory of this repository: what it is, why it is shaped this way and what has bitten. Every
+session that learns something a later one needs writes it here before it ends.
+
+## 1. What this is
+
+Standalone ad-free music player across Windows desktop (Rust + Web), Android (Kotlin/Compose), iOS
+(SwiftUI), and Safari PWA with Spotify import, live catalog discovery, and beat-reactive themes.
+
+## 2. How it is put together
+
+Four self-contained clients share the same product concept and 12 themes (6 live animated + 6
+static) while storing all personal user data locally:
+
+- **Windows desktop (`src/`, `web/`, `build.rs`, `Cargo.toml`)** — single native Rust binary
+  (`PulsePlay.exe`) using `axum` + `tokio` + `reqwest` + `windows-sys`. Serves `web/` on loopback
+  (`127.0.0.1:43821`, override via `PULSEPLAY_PORT`), launches a Chromium `--app` window with Win32
+  single-instance mutex and Minimize-to-Tray (`src/tray.rs`), resolves audio from a local folder or
+  InnerTube/`yt-dlp` (`src/audio.rs`), queries Deezer catalog (`src/catalog.rs`), imports Spotify
+  links/CSV/GDPR JSON/PKCE OAuth (`src/spotify.rs`), and persists settings/playlists/caches in
+  gitignored `data/` (`src/store.rs`).
+- **Safari PWA (`pwa/`)** — zero-server static web app deployed to GitHub Pages
+  (`.github/workflows/pages-pwa.yml`). Modular ES modules in `pwa/js/` (`app.js`, `audio.js`,
+  `deezer.js`, `spotify.js`, `store.js`, `themes.js`), tested with Node's built-in test runner
+  (`node --test pwa/tests/pwa.test.mjs`).
+- **Android app (`android/`)** — standalone Kotlin + Jetpack Compose + Media3 ExoPlayer + on-device
+  `NewPipeExtractor` with `BeatAudioProcessor` and `MediaSessionService`. Built and unit-tested via
+  Gradle (`./gradlew testDebugUnitTest assembleRelease assembleDebug`, CI in
+  `.github/workflows/android-apk.yml`).
+- **iOS app (`ios/`)** — standalone SwiftUI (`iOS 16+`) + `AVPlayer` + on-device InnerTube resolver
+  generated via `XcodeGen` (`ios/project.yml`). Built and tested via macOS GitHub Actions
+  (`.github/workflows/ios-ipa.yml`).
+
+## 3. Decisions
+
+Each of these was a choice. Read the reason before reversing one. Add the date and who decided.
+
+1. **2026-12-09 (Alex)** — Native multi-platform stack (Rust + Win32 desktop, vanilla JS/CSS PWA,
+   Kotlin/Compose Android, SwiftUI iOS) instead of the default Go/Next.js web stack, because
+   PulsePlay is a local-first standalone desktop and mobile media player with no central server.
+2. **2026-12-09 (Alex)** — Installed `groundwork` v0.19.0 for repo rules, Claude Code hooks,
+   `.githooks/`, worktree scaffolding, UI/security/performance rules, and `relay-handoff`.
+   Kept existing `.github/workflows/` untouched (GitHub-hosted runners on `itx3010/PulsePlay`).
+
+## 4. Traps
+
+What looked right and was wrong. One entry per trap: what happens, why, and how to avoid it.
+
+1. **Git hooks are not active on a fresh clone** — `.githooks/` is tracked in git, but Git ignores
+   it until `git config core.hooksPath .githooks` is run once per clone (`groundwork` sets it on
+   install and `worktree-ready.mjs` sets it on new worktrees).
+2. **CRLF breaks POSIX hooks on Windows** — `.gitattributes` forces LF endings on `.githooks/*`
+   and `*.sh`. Do not remove `.gitattributes` or commit CRLF into `.githooks/`.
+3. **Never commit `data/`** — `data/` holds local playlists, listening history, caches, and
+   Spotify OAuth tokens. It is excluded via `.gitignore`; keep all personal state under `data/`.
+4. **Hook overrides** — When a rare deliberate exception is needed, prefix the command with
+   `PULSEPLAY_ALLOW_MAIN_COMMIT=1`, `PULSEPLAY_ALLOW_MAIN_PUSH=1`, `PULSEPLAY_ALLOW_COMMENTS=1`,
+   `PULSEPLAY_ALLOW_BRANCH_SWITCH=1`, or `PULSEPLAY_ALLOW_ATTRIBUTION=1`.
+5. **No self-hosted `active-server` runner on `itx3010/PulsePlay`** — Existing workflows target
+   GitHub-hosted runners (`ubuntu-latest` / `macos-latest`). Do not add `groundwork --ops`
+   workflows pointing at `active-server` unless a self-hosted runner is registered on the repo.
+
+## 5. Log
+
+Newest first. One entry per change that a later reader needs the story of: what was done, what
+was verified, what was left.
+
+- **2026-12-09** — Installed `groundwork` v0.19.0 (`CLAUDE.md`, `AGENTS.md`, `HANDOVER.md`,
+  `NEXT_STEPS.md`, `.claude/` hooks/rules/skills, `.githooks/`, `.agents/rules/`,
+  `scripts/new-worktree.mjs`, `.gitattributes`), added `relay-handoff` skill and relay rules, and
+  updated `.gitignore` for `.agent/`. Verified `cargo test` (5/5 passed), `node --test
+  pwa/tests/pwa.test.mjs` (7/7 passed), and git/Claude hook checks.
