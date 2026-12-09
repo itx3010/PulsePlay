@@ -114,6 +114,12 @@ pub struct Settings {
     pub favorite_genres: Vec<String>,
     #[serde(default)]
     pub favorite_artists: Vec<String>,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_theme() -> String {
@@ -135,6 +141,7 @@ impl Default for Settings {
             onboarding_complete: false,
             favorite_genres: Vec::new(),
             favorite_artists: Vec::new(),
+            minimize_to_tray: true,
         }
     }
 }

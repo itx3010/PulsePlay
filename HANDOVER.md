@@ -78,6 +78,16 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-09** — GPUI Phase 2B: added tabbed Settings (`Themes`, `Spotify Import`, `Audio & Tray`)
+  with full Spotify import & sync UI (public playlist/album/track URL, bulk track links into Liked
+  Songs with live link counter, Exportify CSV / GDPR JSON file path import, PKCE OAuth connect with
+  allow-listed browser launch, Redirect URI copy, sync/disconnect, and automatic callback reload via
+  `AppState::library_revision`); added in-playlist multi-token track filter (`ViewRoute::Playlist`)
+  and queue track reorder (up/down/remove/clear) in the Queue panel; wired background Win32
+  Minimize-to-Tray + single-instance restore (`PulsePlayTrayWnd` + `ShowWindowAsync`) for the native
+  GPUI window with persisted `settings.minimize_to_tray`. Verified `cargo test -j 4` (19/19),
+  `node --test pwa/tests/pwa.test.mjs` (7/7), `cargo build -j 4`, live GPUI minimize-to-tray +
+  single-instance restore + `WM_CLOSE` clean shutdown, and `--server-only` HTTP 200.
 - **2026-12-09** — GPUI Phase 2A: added lock-free `BeatTapSource` PCM beat/8-band spectrum tap in
   `src/native_audio.rs`, GPU-rendered beat-reactive canvas scenes for all 6 live themes in
   `src/ui/pulse_canvas.rs`, adaptive 30fps/8fps ticker, continuous drag-to-seek/scrub sliders in
