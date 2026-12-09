@@ -443,6 +443,171 @@ fn paint_abyssal(
     }
 }
 
+pub fn interpolate_visualizer_bars(
+    bands: &[f32; 8],
+    elapsed_secs: f32,
+    is_playing: bool,
+    bar_count: usize,
+) -> Vec<f32> {
+    if bar_count == 0 {
+        return Vec::new();
+    }
+    let last_band = (bands.len() - 1) as f32;
+    (0..bar_count)
+        .map(|i| {
+            let norm = if bar_count > 1 {
+                i as f32 / (bar_count - 1) as f32
+            } else {
+                0.5
+            };
+            let dist_from_center = (norm * 2.0 - 1.0).abs();
+            let band_pos = dist_from_center * last_band;
+            let lo = (band_pos.floor() as usize).min(bands.len() - 1);
+            let hi = (lo + 1).min(bands.len() - 1);
+            let frac = band_pos - lo as f32;
+            let sampled = (bands[lo] * (1.0 - frac) + bands[hi] * frac).clamp(0.0, 1.0);
+            let ripple =
+                ((elapsed_secs * 3.4 + i as f32 * 0.42).sin() * 0.5 + 0.5) * if is_playing { 0.14 } else { 0.08 };
+            let envelope = 0.35 + 0.65 * (norm * std::f32::consts::PI).sin();
+            if is_playing {
+                (sampled * 0.86 + ripple * envelope).clamp(0.06, 1.0)
+            } else {
+                (0.06 + ripple * envelope).clamp(0.05, 0.24)
+            }
+        })
+        .collect()
+}
+
+pub fn render_pulse_ambient_glow(
+    theme: ThemePalette,
+    elapsed_secs: f32,
+    energy: f32,
+    bass: f32,
+) -> impl IntoElement {
+    let energy = energy.clamp(0.0, 1.0);
+    let bass = bass.clamp(0.0, 1.0);
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, (), window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 1.0 || h <= 1.0 {
+                return;
+            }
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let base = w.min(h);
+
+            paint_disc(
+                window,
+                ox + w * 0.28 + (elapsed_secs * 0.28).sin() * 34.0,
+                oy + h * 0.46 + (elapsed_secs * 0.21).cos() * 24.0,
+                base * (0.34 + bass * 0.14),
+                with_alpha(theme.accent, 0.14 + bass * 0.12),
+            );
+            paint_disc(
+                window,
+                ox + w * 0.72 + (elapsed_secs * 0.23).cos() * 30.0,
+                oy + h * 0.52 + (elapsed_secs * 0.19).sin() * 26.0,
+                base * (0.32 + energy * 0.12),
+                with_alpha(theme.secondary, 0.11 + energy * 0.1),
+            );
+            paint_disc(
+                window,
+                ox + w * 0.5,
+                oy + h * 0.5,
+                base * (0.2 + bass * 0.08),
+                with_alpha(theme.accent_hover, 0.06 + bass * 0.07),
+            );
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub fn render_pulse_visualizer(
+    theme: ThemePalette,
+    bands: [f32; 8],
+    energy: f32,
+    bass: f32,
+    elapsed_secs: f32,
+    is_playing: bool,
+) -> impl IntoElement {
+    let energy = energy.clamp(0.0, 1.0);
+    let bass = bass.clamp(0.0, 1.0);
+
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, (), window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 4.0 || h <= 4.0 {
+                return;
+            }
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let bar_count = 32usize;
+            let levels = interpolate_visualizer_bars(&bands, elapsed_secs, is_playing, bar_count);
+            let gap = 5.0;
+            let bar_w = ((w - gap * (bar_count as f32 - 1.0)) / bar_count as f32).max(3.0);
+            let baseline_y = oy + h * 0.74;
+            let max_up = h * 0.66;
+            let max_down = h * 0.2;
+
+            let mut baseline_pb = PathBuilder::stroke(px(1.0));
+            baseline_pb.move_to(point(px(ox), px(baseline_y)));
+            baseline_pb.line_to(point(px(ox + w), px(baseline_y)));
+            if let Ok(path) = baseline_pb.build() {
+                window.paint_path(path, with_alpha(theme.stroke_strong, 0.55));
+            }
+
+            for (i, level) in levels.iter().enumerate() {
+                let x = ox + i as f32 * (bar_w + gap);
+                let up_h = (4.0 + level * max_up).clamp(4.0, max_up);
+                let down_h = (2.0 + level * max_down).clamp(2.0, max_down);
+                let radius = (bar_w * 0.5).min(4.0);
+
+                let t = i as f32 / (bar_count - 1) as f32;
+                let base_col = if (t - 0.5).abs() < 0.24 {
+                    theme.accent
+                } else if i % 2 == 0 {
+                    theme.accent_hover
+                } else {
+                    theme.secondary
+                };
+                let bar_alpha = 0.58 + level * 0.42;
+
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(x), px(baseline_y - up_h)),
+                        size(px(bar_w), px(up_h)),
+                    ),
+                    Corners::all(px(radius)),
+                    with_alpha(base_col, bar_alpha),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    Default::default(),
+                ));
+
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(x), px(baseline_y + 2.0)),
+                        size(px(bar_w), px(down_h)),
+                    ),
+                    Corners::all(px(radius)),
+                    with_alpha(base_col, (0.16 + energy * 0.16 + bass * 0.1).min(0.42)),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    Default::default(),
+                ));
+            }
+        },
+    )
+    .w_full()
+    .h_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +638,19 @@ mod tests {
             let v = hash_unit(seed);
             assert!((0.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn test_interpolate_visualizer_bars_respects_count_and_bounds() {
+        let bands = [1.0, 0.9, 0.8, 0.6, 0.5, 0.4, 0.2, 0.1];
+        let playing = interpolate_visualizer_bars(&bands, 1.5, true, 32);
+        assert_eq!(playing.len(), 32);
+        assert!(playing.iter().all(|v| (0.06..=1.0).contains(v)));
+        assert!(playing[15] > playing[0]);
+
+        let idle = interpolate_visualizer_bars(&bands, 1.5, false, 32);
+        assert_eq!(idle.len(), 32);
+        assert!(idle.iter().all(|v| (0.05..=0.24).contains(v)));
+        assert!(interpolate_visualizer_bars(&bands, 0.0, true, 0).is_empty());
     }
 }

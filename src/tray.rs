@@ -23,10 +23,14 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE,
-        HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+        HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, POINT, RECT, SYSTEMTIME, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -37,13 +41,19 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, CreateProcessW, WaitForSingleObject, PROCESS_INFORMATION, STARTUPINFOW,
     };
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, INPUT,
         INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, VK_F11, VK_MEDIA_NEXT_TRACK,
         VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
     };
     use windows_sys::Win32::UI::Shell::{
-        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+        SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, Shell_NotifyIconW,
+        BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
         NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1760,6 +1770,132 @@ mod imp {
             thread,
         }
     }
+
+    fn resolve_initial_directory(raw: Option<&str>) -> Option<PathBuf> {
+        let trimmed = raw?.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_path_buf())
+        }
+    }
+
+    unsafe extern "system" fn browse_folder_callback(
+        hwnd: HWND,
+        msg: u32,
+        _lp: LPARAM,
+        data: LPARAM,
+    ) -> i32 {
+        if msg == BFFM_INITIALIZED && data != 0 {
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, data);
+        }
+        0
+    }
+
+    pub fn pick_spotify_export_file(initial_path: Option<&str>) -> Option<String> {
+        unsafe {
+            let co_hr = CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            );
+            let mut file_buf = vec![0u16; 32_768];
+            let filter: Vec<u16> =
+                "Spotify Export (*.csv;*.json)\0*.csv;*.json\0CSV Files (*.csv)\0*.csv\0JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+                    .encode_utf16()
+                    .collect();
+            let title = to_wide("Select Spotify Export File (.csv or .json)");
+            let init_dir_wide = resolve_initial_directory(initial_path)
+                .map(|p| to_wide(&p.to_string_lossy()));
+
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = null_mut();
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.lpstrInitialDir = init_dir_wide
+                .as_ref()
+                .map(|w| w.as_ptr())
+                .unwrap_or(null());
+            ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            let ok = GetOpenFileNameW(&mut ofn) != 0;
+            if co_hr >= 0 {
+                CoUninitialize();
+            }
+            if !ok {
+                return None;
+            }
+            let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            let selected = String::from_utf16_lossy(&file_buf[..len]).trim().to_string();
+            if selected.is_empty() {
+                None
+            } else {
+                Some(selected)
+            }
+        }
+    }
+
+    pub fn pick_local_music_folder(initial_dir: Option<&str>) -> Option<String> {
+        unsafe {
+            let co_hr = CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            );
+            let title = to_wide("Select your local music folder");
+            let mut display_name = vec![0u16; MAX_PATH as usize];
+            let init_dir_wide =
+                resolve_initial_directory(initial_dir).map(|p| to_wide(&p.to_string_lossy()));
+
+            let mut bi: BROWSEINFOW = std::mem::zeroed();
+            bi.hwndOwner = null_mut();
+            bi.pszDisplayName = display_name.as_mut_ptr();
+            bi.lpszTitle = title.as_ptr();
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+            if let Some(ref wide) = init_dir_wide {
+                bi.lpfn = Some(browse_folder_callback);
+                bi.lParam = wide.as_ptr() as LPARAM;
+            }
+
+            let pidl = SHBrowseForFolderW(&mut bi);
+            let result = if !pidl.is_null() {
+                let mut path_buf = vec![0u16; 32_768];
+                let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0;
+                CoTaskMemFree(pidl as *const _);
+                if ok {
+                    let len = path_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(path_buf.len());
+                    let selected = String::from_utf16_lossy(&path_buf[..len])
+                        .trim()
+                        .to_string();
+                    if selected.is_empty() {
+                        None
+                    } else {
+                        Some(selected)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if co_hr >= 0 {
+                CoUninitialize();
+            }
+            result
+        }
+    }
 }
 
 pub fn validate_external_oauth_url(raw: &str) -> Result<String, String> {
@@ -1775,8 +1911,9 @@ pub fn validate_external_oauth_url(raw: &str) -> Result<String, String> {
 
 #[cfg(windows)]
 pub use imp::{
-    acquire_single_instance, local_hour, open_external_url, run_desktop_host, show_error_box,
-    start_gpui_tray, SingleInstanceGuard,
+    acquire_single_instance, local_hour, open_external_url, pick_local_music_folder,
+    pick_spotify_export_file, run_desktop_host, show_error_box, start_gpui_tray,
+    SingleInstanceGuard,
 };
 
 #[cfg(not(windows))]
@@ -1816,6 +1953,16 @@ pub fn start_gpui_tray(
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let _ = validate_external_oauth_url(url)?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn pick_spotify_export_file(_initial_path: Option<&str>) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_local_music_folder(_initial_dir: Option<&str>) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

@@ -1,11 +1,14 @@
 use crate::library_ops;
-use crate::models::{AlbumSummary, Artist, MixCard, StationCard, Track};
+use crate::models::{
+    AlbumSummary, Artist, MixCard, Playlist, SearchResponse, ShowcaseCard, StationCard, Track,
+};
 use crate::native_audio::PlaybackState;
 use crate::tray;
 use crate::ui::app::{HomeFilter, PulsePlayApp, SettingsTab, ViewRoute};
 use crate::ui::theme::{all_themes, hex_color_or, ThemePalette};
 use gpui::{
-    div, img, prelude::*, px, Context, Div, FontWeight, Hsla, IntoElement, MouseButton, ObjectFit,
+    div, img, prelude::*, px, rgba, Context, Div, FontWeight, Hsla, IntoElement, MouseButton,
+    ObjectFit,
 };
 
 pub fn format_duration(ms: u64) -> String {
@@ -399,6 +402,27 @@ fn render_home(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
             .child(render_track_card_grid(app, &feed.recommended_today, 10, cx));
     }
 
+    if matches!(
+        app.home_filter,
+        HomeFilter::All | HomeFilter::Mixes | HomeFilter::Arab | HomeFilter::Global
+    ) && !feed.made_for_you.is_empty()
+    {
+        let items: Vec<&ShowcaseCard> = feed
+            .made_for_you
+            .iter()
+            .filter(|m| showcase_matches_filter(app.home_filter, &m.region))
+            .collect();
+        if !items.is_empty() {
+            root = root
+                .child(section_header(
+                    "Made for you",
+                    Some("Curated mixes & radio"),
+                    theme,
+                ))
+                .child(render_showcase_grid(app, &items, cx));
+        }
+    }
+
     if (show_all || app.home_filter == HomeFilter::Global) && !feed.global_tracks.is_empty() {
         root = root
             .child(section_header("Global Trending", Some("Top charts"), theme))
@@ -409,6 +433,17 @@ fn render_home(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
         root = root
             .child(section_header("Popular albums", None, theme))
             .child(render_album_grid(app, &feed.global_albums, 10, cx));
+    }
+
+    if show_all && !app.library.playlists.is_empty() {
+        let pl_count = app.library.playlists.len();
+        let sub = format!(
+            "{pl_count} {}",
+            if pl_count == 1 { "playlist" } else { "playlists" }
+        );
+        root = root
+            .child(section_header("Your imported playlists", Some(&sub), theme))
+            .child(render_playlist_card_grid(app, &app.library.playlists, cx));
     }
 
     root
@@ -558,7 +593,13 @@ fn render_quick_grid(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div 
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.open_station(artist_id.clone(), artist_name.clone(), "mix", cx);
+                            this.open_station(
+                                artist_id.clone(),
+                                artist_name.clone(),
+                                "mix",
+                                false,
+                                cx,
+                            );
                         }),
                     )
                     .child(render_cover(
@@ -623,7 +664,13 @@ fn render_mix_grid(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.open_station(artist_id.clone(), artist_name.clone(), "mix", cx);
+                        this.open_station(
+                            artist_id.clone(),
+                            artist_name.clone(),
+                            "mix",
+                            false,
+                            cx,
+                        );
                     }),
                 )
                 .child(
@@ -671,6 +718,23 @@ fn render_mix_grid(
     row
 }
 
+pub fn showcase_matches_filter(filter: HomeFilter, region: &str) -> bool {
+    match filter {
+        HomeFilter::All | HomeFilter::Mixes => true,
+        HomeFilter::Arab => {
+            region.is_empty()
+                || region.eq_ignore_ascii_case("all")
+                || region.eq_ignore_ascii_case("arab")
+        }
+        HomeFilter::Global => {
+            region.is_empty()
+                || region.eq_ignore_ascii_case("all")
+                || region.eq_ignore_ascii_case("global")
+        }
+        HomeFilter::Stations | HomeFilter::Artists => false,
+    }
+}
+
 fn render_station_grid(
     app: &PulsePlayApp,
     stations: &[StationCard],
@@ -682,6 +746,73 @@ fn render_station_grid(
         let pastel = hex_color_or(&st.bg_color, theme.secondary);
         let artist_id = st.artist_id.clone();
         let artist_name = st.artist_name.clone();
+        let play_artist_id = st.artist_id.clone();
+        let play_artist_name = st.artist_name.clone();
+
+        let mut trio = div()
+            .relative()
+            .w(px(136.0))
+            .h(px(76.0))
+            .flex()
+            .items_center()
+            .justify_center();
+
+        if !st.left_image.is_empty() {
+            trio = trio.child(
+                div()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(12.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(pastel)
+                    .child(render_cover(
+                        app,
+                        &st.left_image,
+                        50.0,
+                        25.0,
+                        &st.artist_name,
+                        Some(theme.bg_elevated),
+                    )),
+            );
+        }
+
+        if !st.right_image.is_empty() {
+            trio = trio.child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .top(px(12.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(pastel)
+                    .child(render_cover(
+                        app,
+                        &st.right_image,
+                        50.0,
+                        25.0,
+                        &st.artist_name,
+                        Some(theme.bg_elevated),
+                    )),
+            );
+        }
+
+        trio = trio.child(
+            div()
+                .relative()
+                .rounded_full()
+                .border_2()
+                .border_color(pastel)
+                .child(render_cover(
+                    app,
+                    &st.center_image,
+                    72.0,
+                    36.0,
+                    &st.artist_name,
+                    Some(theme.bg_elevated),
+                )),
+        );
+
         row = row.child(
             div()
                 .w(px(172.0))
@@ -698,38 +829,104 @@ fn render_station_grid(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.open_station(artist_id.clone(), artist_name.clone(), "radio", cx);
+                        this.open_station(
+                            artist_id.clone(),
+                            artist_name.clone(),
+                            "radio",
+                            false,
+                            cx,
+                        );
                     }),
                 )
                 .child(
                     div()
+                        .relative()
                         .w(px(148.0))
                         .h(px(148.0))
+                        .p(px(8.0))
                         .rounded(px(8.0))
                         .bg(pastel)
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .justify_between()
                         .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(render_cover(
-                            app,
-                            &st.center_image,
-                            84.0,
-                            42.0,
-                            &st.artist_name,
-                            Some(theme.bg_elevated),
-                        ))
                         .child(
                             div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(theme.bg_outer)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.text_primary)
-                                .child("RADIO"),
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(theme.bg_outer),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme.bg_outer)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("RADIO"),
+                                ),
+                        )
+                        .child(trio)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0x090a0fb0))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text_primary)
+                                        .truncate()
+                                        .child(st.artist_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_fg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .hover(move |s| s.bg(theme.accent_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_station(
+                                                    play_artist_id.clone(),
+                                                    play_artist_name.clone(),
+                                                    "radio",
+                                                    true,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("▶"),
+                                ),
                         ),
                 )
                 .child(
@@ -750,6 +947,267 @@ fn render_station_grid(
         );
     }
     row
+}
+
+fn render_showcase_grid(
+    app: &PulsePlayApp,
+    items: &[&ShowcaseCard],
+    cx: &mut Context<PulsePlayApp>,
+) -> Div {
+    let theme = app.theme;
+    let mut grid = div().flex().flex_wrap().gap(px(14.0));
+    for item in items.iter().take(6) {
+        let accent = hex_color_or(&item.accent_color, theme.accent);
+        let artist_id = item.artist_id.clone();
+        let title_open = item.title.clone();
+        let kind_open: &'static str = if item.kind == "mix" { "mix" } else { "radio" };
+        let artist_id_play = item.artist_id.clone();
+        let title_play = item.title.clone();
+
+        let mut card = div()
+            .relative()
+            .w(px(286.0))
+            .h(px(174.0))
+            .rounded(px(14.0))
+            .bg(theme.bg_card)
+            .border_1()
+            .border_color(theme.stroke)
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(theme.stroke_strong))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_station(
+                        artist_id.clone(),
+                        title_open.clone(),
+                        kind_open,
+                        false,
+                        cx,
+                    );
+                }),
+            );
+
+        if let Some(bg_img) = app.cover_image(&item.image) {
+            card = card.child(
+                img(bg_img)
+                    .absolute()
+                    .inset_0()
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        }
+
+        card = card
+            .child(div().absolute().inset_0().bg(rgba(0x080a12c8)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(4.0))
+                    .bg(accent),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(render_cover(
+                                app,
+                                &item.image,
+                                50.0,
+                                8.0,
+                                &item.title,
+                                Some(accent),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent)
+                                            .truncate()
+                                            .child(item.kicker.to_uppercase()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_primary)
+                                            .truncate()
+                                            .child(item.title.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .truncate()
+                                    .child(item.subtitle.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(38.0))
+                                    .h(px(38.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_station(
+                                                artist_id_play.clone(),
+                                                title_play.clone(),
+                                                kind_open,
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("▶"),
+                            ),
+                    ),
+            );
+
+        grid = grid.child(card);
+    }
+    grid
+}
+
+fn render_playlist_card_grid(
+    app: &PulsePlayApp,
+    playlists: &[Playlist],
+    cx: &mut Context<PulsePlayApp>,
+) -> Div {
+    let theme = app.theme;
+    let mut grid = div().flex().flex_wrap().gap(px(14.0));
+    for pl in playlists.iter().take(12) {
+        let pid = pl.id.clone();
+        let cover_url = if !pl.image.is_empty() {
+            pl.image.clone()
+        } else {
+            pl.tracks
+                .first()
+                .map(|t| t.image.clone())
+                .unwrap_or_default()
+        };
+        let count = pl.tracks.len();
+        let tracks_play = pl.tracks.clone();
+
+        grid = grid.child(
+            div()
+                .w(px(172.0))
+                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(theme.bg_card)
+                .border_1()
+                .border_color(theme.stroke)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover).border_color(theme.stroke_strong))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_playlist(pid.clone(), cx);
+                    }),
+                )
+                .child(render_cover(app, &cover_url, 148.0, 8.0, &pl.name, None))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .truncate()
+                                        .child(pl.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(format!(
+                                            "{count} {}",
+                                            if count == 1 { "song" } else { "songs" }
+                                        )),
+                                ),
+                        )
+                        .when(!tracks_play.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.play_from_list(tracks_play.clone(), 0, cx);
+                                        }),
+                                    )
+                                    .child("▶"),
+                            )
+                        }),
+                ),
+        );
+    }
+    grid
 }
 
 fn render_track_card_grid(
@@ -1201,6 +1659,28 @@ pub fn render_track_table(
     table
 }
 
+#[derive(Debug, Clone)]
+pub enum SearchTopResult {
+    Artist(Artist),
+    Track(Track),
+}
+
+pub fn extract_top_result(res: &SearchResponse) -> Option<SearchTopResult> {
+    if let Some(tr) = &res.top_result {
+        if tr.kind.eq_ignore_ascii_case("artist") {
+            if let Ok(artist) = serde_json::from_value::<Artist>(tr.item.clone()) {
+                return Some(SearchTopResult::Artist(artist));
+            }
+        } else if let Ok(track) = serde_json::from_value::<Track>(tr.item.clone()) {
+            return Some(SearchTopResult::Track(track));
+        }
+    }
+    if let Some(track) = res.tracks.first() {
+        return Some(SearchTopResult::Track(track.clone()));
+    }
+    res.artists.first().cloned().map(SearchTopResult::Artist)
+}
+
 fn render_search(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     let theme = app.theme;
     let mut root = div().flex().flex_col().w_full().p(px(22.0));
@@ -1260,82 +1740,243 @@ fn render_search(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
             .child(format!("Results for \"{}\"", app.search_query)),
     );
 
-    if let Some(top_track) = res.tracks.first() {
-        let top_tracks_preview: Vec<Track> = res.tracks.iter().take(4).cloned().collect();
-        let play_all = res.tracks.clone();
-        let top_title = top_track.title.clone();
-        let top_artist = top_track.artist.clone();
-        let top_image = top_track.image.clone();
+    let top_res = extract_top_result(res);
+    if top_res.is_some() || !res.tracks.is_empty() {
+        let mut top_split = div().flex().gap(px(16.0)).w_full();
 
-        let top_card = div()
-            .w(px(300.0))
-            .flex_none()
-            .p(px(18.0))
-            .rounded(px(14.0))
-            .bg(theme.bg_card)
-            .border_1()
-            .border_color(theme.stroke)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(theme.bg_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.play_from_list(play_all.clone(), 0, cx);
-                }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.accent)
-                    .child("TOP RESULT"),
-            )
-            .child(render_cover(app, &top_image, 96.0, 10.0, &top_title, None))
-            .child(
-                div()
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.text_primary)
-                    .truncate()
-                    .child(top_title),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme.text_secondary)
-                    .truncate()
-                    .child(format!("Song · {top_artist}")),
-            )
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .rounded_full()
-                    .bg(theme.accent)
-                    .text_color(theme.accent_fg)
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(96.0))
-                    .flex()
-                    .justify_center()
-                    .child("▶ Play"),
-            );
+        if let Some(top) = top_res {
+            let top_card = match top {
+                SearchTopResult::Artist(artist) => {
+                    let open_id = artist.id.clone();
+                    let open_name = artist.name.clone();
+                    let play_id = artist.id.clone();
+                    let play_name = artist.name.clone();
+                    div()
+                        .w(px(300.0))
+                        .flex_none()
+                        .p(px(18.0))
+                        .rounded(px(14.0))
+                        .bg(theme.bg_card)
+                        .border_1()
+                        .border_color(theme.stroke)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover).border_color(theme.stroke_strong))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_artist(open_id.clone(), open_name.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent)
+                                .child("TOP RESULT"),
+                        )
+                        .child(render_cover(
+                            app,
+                            &artist.image,
+                            96.0,
+                            48.0,
+                            &artist.name,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .child(artist.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.accent_tint)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.accent)
+                                        .child("Artist"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_secondary)
+                                        .truncate()
+                                        .child(format_fans(artist.fans)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(16.0))
+                                        .py(px(8.0))
+                                        .rounded_full()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_fg)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .hover(move |s| s.bg(theme.accent_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.play_artist_top_tracks(
+                                                    play_id.clone(),
+                                                    play_name.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("▶ Play"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded_full()
+                                        .bg(theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(theme.stroke)
+                                        .text_color(theme.text_secondary)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Open Artist"),
+                                ),
+                        )
+                }
+                SearchTopResult::Track(top_track) => {
+                    let play_all = if res.tracks.is_empty() {
+                        vec![top_track.clone()]
+                    } else {
+                        res.tracks.clone()
+                    };
+                    let start_idx = play_all
+                        .iter()
+                        .position(|t| t.id == top_track.id)
+                        .unwrap_or(0);
+                    let top_title = top_track.title.clone();
+                    let top_artist = top_track.artist.clone();
+                    let top_image = top_track.image.clone();
+                    let artist_id = top_track.artist_id.clone();
+                    let artist_name = top_track.artist.clone();
 
-        let top_split = div()
-            .flex()
-            .gap(px(16.0))
-            .w_full()
-            .child(top_card)
-            .child(
+                    div()
+                        .w(px(300.0))
+                        .flex_none()
+                        .p(px(18.0))
+                        .rounded(px(14.0))
+                        .bg(theme.bg_card)
+                        .border_1()
+                        .border_color(theme.stroke)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover).border_color(theme.stroke_strong))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.play_from_list(play_all.clone(), start_idx, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent)
+                                .child("TOP RESULT"),
+                        )
+                        .child(render_cover(app, &top_image, 96.0, 10.0, &top_title, None))
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .child(top_title),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.bg_elevated)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text_secondary)
+                                        .child("Song"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text_secondary)
+                                        .truncate()
+                                        .hover(move |s| s.text_color(theme.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_artist(
+                                                    artist_id.clone(),
+                                                    artist_name.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(top_artist),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_fg)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .w(px(96.0))
+                                .flex()
+                                .justify_center()
+                                .child("▶ Play"),
+                        )
+                }
+            };
+            top_split = top_split.child(top_card);
+        }
+
+        if !res.tracks.is_empty() {
+            let top_tracks_preview: Vec<Track> = res.tracks.iter().take(4).cloned().collect();
+            top_split = top_split.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(render_track_table(app, &top_tracks_preview, None, cx)),
             );
+        }
 
         root = root.child(top_split);
     }
@@ -1956,7 +2597,7 @@ fn render_artist(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
             "Start Artist Radio",
             theme,
             move |this, cx| {
-                this.open_station(radio_id.clone(), radio_name.clone(), "radio", cx);
+                this.open_station(radio_id.clone(), radio_name.clone(), "radio", true, cx);
             },
             cx,
         ));
@@ -2393,6 +3034,16 @@ fn render_spotify_import_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
                 .items_center()
                 .gap(px(10.0))
                 .child(div().flex_1().child(app.spotify_file_input.clone()))
+                .child(secondary_action_btn(
+                    if app.dialog_open {
+                        "Opening..."
+                    } else {
+                        "Browse..."
+                    },
+                    theme,
+                    |this, cx| this.browse_spotify_export_file(cx),
+                    cx,
+                ))
                 .child(primary_action_btn(
                     if busy { "Importing..." } else { "Import File" },
                     theme,
@@ -2639,6 +3290,16 @@ fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
                 .items_center()
                 .gap(px(10.0))
                 .child(div().flex_1().child(app.local_dir_input.clone()))
+                .child(secondary_action_btn(
+                    if app.dialog_open {
+                        "Opening..."
+                    } else {
+                        "Browse..."
+                    },
+                    theme,
+                    |this, cx| this.browse_local_music_folder(cx),
+                    cx,
+                ))
                 .child(primary_action_btn(
                     "Save & Scan Folder",
                     theme,
@@ -2720,8 +3381,10 @@ fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
         ("M", "Mute / Unmute"),
         ("S / R", "Shuffle / Repeat mode"),
         ("L", "Like / Unlike playing track"),
+        ("F", "Toggle Full-Screen Pulse View"),
         ("Q", "Toggle Queue panel"),
         ("/ or Ctrl+K", "Focus Search"),
+        ("Esc", "Close modal or Pulse View"),
         ("Media Keys", "Global Play, Next, Prev, Stop"),
     ];
 
@@ -2904,4 +3567,84 @@ fn render_settings(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     }
 
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::TopResult;
+
+    #[test]
+    fn test_showcase_matches_filter_respects_regions() {
+        assert!(showcase_matches_filter(HomeFilter::All, "arab"));
+        assert!(showcase_matches_filter(HomeFilter::Mixes, "global"));
+        assert!(showcase_matches_filter(HomeFilter::Arab, "arab"));
+        assert!(showcase_matches_filter(HomeFilter::Arab, "all"));
+        assert!(!showcase_matches_filter(HomeFilter::Arab, "global"));
+        assert!(showcase_matches_filter(HomeFilter::Global, "global"));
+        assert!(!showcase_matches_filter(HomeFilter::Global, "arab"));
+        assert!(!showcase_matches_filter(HomeFilter::Stations, "all"));
+    }
+
+    #[test]
+    fn test_extract_top_result_handles_artist_and_track_and_fallback() {
+        let artist = Artist {
+            id: "27".to_string(),
+            name: "Daft Punk".to_string(),
+            image: "https://e-cdns-images.dzcdn.net/images/artist/abc/500x500.jpg".to_string(),
+            fans: 4_200_000,
+            album_count: 18,
+        };
+        let track = Track {
+            id: "dz_1".to_string(),
+            title: "Get Lucky".to_string(),
+            artist: "Daft Punk".to_string(),
+            ..Track::default()
+        };
+
+        let artist_resp = SearchResponse {
+            source: "catalog".to_string(),
+            top_result: Some(TopResult {
+                kind: "artist".to_string(),
+                item: serde_json::to_value(&artist).unwrap(),
+            }),
+            tracks: vec![track.clone()],
+            artists: vec![artist.clone()],
+            albums: Vec::new(),
+        };
+        match extract_top_result(&artist_resp) {
+            Some(SearchTopResult::Artist(a)) => {
+                assert_eq!(a.id, "27");
+                assert_eq!(a.name, "Daft Punk");
+            }
+            other => panic!("expected artist top result, got {other:?}"),
+        }
+
+        let track_resp = SearchResponse {
+            source: "catalog".to_string(),
+            top_result: Some(TopResult {
+                kind: "track".to_string(),
+                item: serde_json::to_value(&track).unwrap(),
+            }),
+            tracks: vec![track.clone()],
+            artists: vec![artist],
+            albums: Vec::new(),
+        };
+        match extract_top_result(&track_resp) {
+            Some(SearchTopResult::Track(t)) => assert_eq!(t.title, "Get Lucky"),
+            other => panic!("expected track top result, got {other:?}"),
+        }
+
+        let fallback_resp = SearchResponse {
+            source: "catalog".to_string(),
+            top_result: None,
+            tracks: vec![track],
+            artists: Vec::new(),
+            albums: Vec::new(),
+        };
+        assert!(matches!(
+            extract_top_result(&fallback_resp),
+            Some(SearchTopResult::Track(_))
+        ));
+    }
 }

@@ -9,18 +9,22 @@ use crate::server::AppState;
 use crate::spotify::parse_spotify_url;
 use crate::tray::{self, MediaCommand};
 use crate::ui::covers::CoverCache;
-use crate::ui::pulse_canvas::render_live_backdrop;
+use crate::ui::pulse_canvas::{
+    render_live_backdrop, render_pulse_ambient_glow, render_pulse_visualizer,
+};
 use crate::ui::slider::horizontal_slider;
 use crate::ui::text_input::{bind_text_input_keys, TextInput, TextInputEvent};
 use crate::ui::theme::{theme_by_id, ThemePalette};
-use crate::ui::views::{format_duration, render_cover, render_main_view};
+use crate::ui::views::{format_duration, format_fans, render_cover, render_main_view};
 use gpui::{
-    actions, div, prelude::*, px, rgba, size, App, Application, Bounds, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Render,
-    RenderImage, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, img, prelude::*, px, rgba, size, App, Application, Bounds, ClipboardItem,
+    Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, ObjectFit,
+    Pixels, Render, RenderImage, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use rand::Rng;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -43,6 +47,7 @@ actions!(
         CycleRepeat,
         ToggleQueuePanel,
         ToggleLikeCurrent,
+        TogglePulseView,
         FocusSearch,
         CloseModal,
         QuitApp,
@@ -135,6 +140,35 @@ pub enum ModalState {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct NowPlayingArtistInfo {
+    pub key: String,
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub fans: u64,
+    pub album_count: u64,
+    pub loading: bool,
+}
+
+pub fn primary_artist_name(raw: &str) -> String {
+    raw.split(',').next().unwrap_or("").trim().to_string()
+}
+
+pub fn artist_cache_key(artist_id: &str, artist_name: &str) -> Option<(String, String)> {
+    let primary = primary_artist_name(artist_name);
+    let trimmed_id = artist_id.trim();
+    if primary.is_empty() && trimmed_id.is_empty() {
+        return None;
+    }
+    let key = if !trimmed_id.is_empty() {
+        format!("id:{trimmed_id}")
+    } else {
+        format!("name:{}", primary.to_lowercase())
+    };
+    Some((key, primary))
+}
+
 struct ToastMessage {
     text: String,
     is_error: bool,
@@ -159,8 +193,20 @@ enum AppEvent {
     },
     StationLoaded {
         seq: u64,
+        auto_play: bool,
         result: Result<StationDetails, String>,
     },
+    NowPlayingArtistLoaded {
+        key: String,
+        result: Result<ArtistProfile, String>,
+    },
+    ArtistTopTracksLoaded {
+        artist_id: String,
+        artist_name: String,
+        result: Result<ArtistProfile, String>,
+    },
+    SpotifyFilePicked(Option<String>),
+    LocalMusicDirPicked(Option<String>),
     LibraryUpdated {
         library: Library,
         toast: Option<String>,
@@ -226,6 +272,9 @@ pub struct PulsePlayApp {
     pub spotify_busy: Option<String>,
     pub spotify_status: Option<(String, bool)>,
     pub playlist_filter_query: String,
+    pub pulse_view_open: bool,
+    pub np_artist: Option<NowPlayingArtistInfo>,
+    pub dialog_open: bool,
     pub modal: Option<ModalState>,
     toast: Option<ToastMessage>,
     pub search_input: Entity<TextInput>,
@@ -242,6 +291,7 @@ pub struct PulsePlayApp {
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
     media_rx: Receiver<MediaCommand>,
+    np_artist_cache: HashMap<String, NowPlayingArtistInfo>,
     search_seq: u64,
     detail_seq: u64,
     pending_search: Option<(String, Instant)>,
@@ -253,6 +303,8 @@ pub struct PulsePlayApp {
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     seek_dragging: Rc<Cell<bool>>,
     volume_dragging: Rc<Cell<bool>>,
+    pulse_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pulse_seek_dragging: Rc<Cell<bool>>,
     started_at: Instant,
     _subscriptions: Vec<Subscription>,
 }
@@ -543,6 +595,9 @@ impl PulsePlayApp {
             spotify_busy: None,
             spotify_status: None,
             playlist_filter_query: String::new(),
+            pulse_view_open: false,
+            np_artist: None,
+            dialog_open: false,
             modal: initial_modal,
             toast: None,
             search_input,
@@ -559,6 +614,7 @@ impl PulsePlayApp {
             event_tx,
             event_rx,
             media_rx,
+            np_artist_cache: HashMap::new(),
             search_seq: 0,
             detail_seq: 0,
             pending_search: None,
@@ -570,6 +626,8 @@ impl PulsePlayApp {
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_dragging: Rc::new(Cell::new(false)),
             volume_dragging: Rc::new(Cell::new(false)),
+            pulse_seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            pulse_seek_dragging: Rc::new(Cell::new(false)),
             started_at: Instant::now(),
             _subscriptions: subscriptions,
         };
@@ -658,16 +716,101 @@ impl PulsePlayApp {
                         }
                     }
                 }
-                AppEvent::StationLoaded { seq, result } => {
+                AppEvent::StationLoaded {
+                    seq,
+                    auto_play,
+                    result,
+                } => {
                     if seq == self.detail_seq {
                         self.detail_loading = false;
                         match result {
                             Ok(station) => {
+                                let tracks_to_play = if auto_play && !station.tracks.is_empty() {
+                                    Some(station.tracks.clone())
+                                } else {
+                                    None
+                                };
                                 self.active_station = Some(station);
                                 self.detail_error = None;
+                                if let Some(tracks) = tracks_to_play {
+                                    self.play_from_list(tracks, 0, cx);
+                                }
                             }
                             Err(e) => self.detail_error = Some(e),
                         }
+                    }
+                }
+                AppEvent::NowPlayingArtistLoaded { key, result } => match result {
+                    Ok(profile) => {
+                        let fallback_img = self
+                            .np_artist
+                            .as_ref()
+                            .filter(|a| a.key == key)
+                            .map(|a| a.image.clone())
+                            .unwrap_or_default();
+                        let info = NowPlayingArtistInfo {
+                            key: key.clone(),
+                            id: profile.id,
+                            name: profile.name,
+                            image: if profile.image.is_empty() {
+                                fallback_img
+                            } else {
+                                profile.image
+                            },
+                            fans: profile.fans,
+                            album_count: profile.album_count,
+                            loading: false,
+                        };
+                        if self.np_artist_cache.len() >= 64 {
+                            self.np_artist_cache.clear();
+                        }
+                        self.np_artist_cache.insert(key.clone(), info.clone());
+                        if self.np_artist.as_ref().map(|a| a.key.as_str()) == Some(key.as_str()) {
+                            self.np_artist = Some(info);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(cur) = self.np_artist.as_mut() {
+                            if cur.key == key {
+                                cur.loading = false;
+                            }
+                        }
+                    }
+                },
+                AppEvent::ArtistTopTracksLoaded {
+                    artist_id,
+                    artist_name,
+                    result,
+                } => match result {
+                    Ok(profile) if !profile.top_tracks.is_empty() => {
+                        self.play_from_list(profile.top_tracks, 0, cx);
+                    }
+                    Ok(_) => {
+                        self.open_artist(artist_id, artist_name, cx);
+                    }
+                    Err(e) => {
+                        self.show_toast(e, true);
+                    }
+                },
+                AppEvent::SpotifyFilePicked(picked) => {
+                    self.dialog_open = false;
+                    if let Some(path) = picked {
+                        self.spotify_file_input
+                            .update(cx, |i, cx| i.set_text(path, cx));
+                        self.spotify_status = None;
+                        self.show_toast(
+                            "Selected Spotify export file. Click Import File to import."
+                                .to_string(),
+                            false,
+                        );
+                    }
+                }
+                AppEvent::LocalMusicDirPicked(picked) => {
+                    self.dialog_open = false;
+                    if let Some(dir) = picked {
+                        self.local_dir_input
+                            .update(cx, |i, cx| i.set_text(dir, cx));
+                        self.save_local_music_folder(cx);
                     }
                 }
                 AppEvent::LibraryUpdated {
@@ -844,8 +987,12 @@ impl PulsePlayApp {
             }
         }
 
-        let animate_fast = self.theme.live || self.audio_snap.state == PlaybackState::Playing;
-        if self.theme.live {
+        let animate_fast = self.theme.live
+            || self.pulse_view_open
+            || self.audio_snap.state == PlaybackState::Playing;
+        if self.theme.live
+            || (self.pulse_view_open && self.audio_snap.state == PlaybackState::Playing)
+        {
             dirty = true;
         }
 
@@ -1020,6 +1167,7 @@ impl PulsePlayApp {
         artist_id: String,
         artist_name: String,
         kind: &'static str,
+        auto_play: bool,
         cx: &mut Context<Self>,
     ) {
         self.detail_seq += 1;
@@ -1037,7 +1185,111 @@ impl PulsePlayApp {
                 .catalog
                 .get_artist_radio(&artist_id, &artist_name, kind)
                 .await;
-            let _ = tx.send(AppEvent::StationLoaded { seq, result });
+            let _ = tx.send(AppEvent::StationLoaded {
+                seq,
+                auto_play,
+                result,
+            });
+        });
+    }
+
+    pub fn play_artist_top_tracks(
+        &mut self,
+        artist_id: String,
+        artist_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if artist_id.trim().is_empty() && artist_name.trim().is_empty() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        let id = artist_id.clone();
+        let name = artist_name.clone();
+        self.rt.spawn(async move {
+            let result = state.catalog.get_artist_profile(&id, &name).await;
+            let _ = tx.send(AppEvent::ArtistTopTracksLoaded {
+                artist_id: id,
+                artist_name: name,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_pulse_view(&mut self, open: Option<bool>, cx: &mut Context<Self>) {
+        self.pulse_view_open = open.unwrap_or(!self.pulse_view_open);
+        cx.notify();
+    }
+
+    pub fn browse_spotify_export_file(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open || self.spotify_busy.is_some() {
+            return;
+        }
+        self.dialog_open = true;
+        let initial = self.spotify_file_input.read(cx).text();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let picked = tray::pick_spotify_export_file(if initial.trim().is_empty() {
+                None
+            } else {
+                Some(initial.as_str())
+            });
+            let _ = tx.send(AppEvent::SpotifyFilePicked(picked));
+        });
+        cx.notify();
+    }
+
+    pub fn browse_local_music_folder(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        let initial = self.local_dir_input.read(cx).text();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let picked = tray::pick_local_music_folder(if initial.trim().is_empty() {
+                None
+            } else {
+                Some(initial.as_str())
+            });
+            let _ = tx.send(AppEvent::LocalMusicDirPicked(picked));
+        });
+        cx.notify();
+    }
+
+    fn refresh_now_playing_artist(&mut self, track: &Track) {
+        let Some((key, primary_name)) = artist_cache_key(&track.artist_id, &track.artist) else {
+            self.np_artist = None;
+            return;
+        };
+        if self.np_artist.as_ref().map(|a| a.key.as_str()) == Some(key.as_str()) {
+            return;
+        }
+        if let Some(cached) = self.np_artist_cache.get(&key) {
+            self.np_artist = Some(cached.clone());
+            return;
+        }
+
+        self.np_artist = Some(NowPlayingArtistInfo {
+            key: key.clone(),
+            id: track.artist_id.clone(),
+            name: primary_name.clone(),
+            image: track.artist_image.clone(),
+            fans: 0,
+            album_count: 0,
+            loading: true,
+        });
+
+        let state = Arc::clone(&self.state);
+        let tx = self.event_tx.clone();
+        let artist_id = track.artist_id.clone();
+        self.rt.spawn(async move {
+            let result = state
+                .catalog
+                .get_artist_profile(&artist_id, &primary_name)
+                .await;
+            let _ = tx.send(AppEvent::NowPlayingArtistLoaded { key, result });
         });
     }
 
@@ -1109,6 +1361,7 @@ impl PulsePlayApp {
         }
         self.queue.clear();
         self.queue_index = None;
+        self.np_artist = None;
         self.engine.stop();
         self.audio_snap = self.engine.snapshot();
         self.show_toast("Cleared queue.".to_string(), false);
@@ -1407,8 +1660,10 @@ impl PulsePlayApp {
 
     fn start_current_track(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current_track().cloned() else {
+            self.np_artist = None;
             return;
         };
+        self.refresh_now_playing_artist(&track);
         let request_id = self.engine.begin_loading(track.duration_ms, "Resolving");
         self.audio_snap = self.engine.snapshot();
         cx.notify();
@@ -2124,6 +2379,15 @@ impl PulsePlayApp {
         }
     }
 
+    fn on_action_toggle_pulse_view(
+        &mut self,
+        _: &TogglePulseView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_pulse_view(None, cx);
+    }
+
     fn on_action_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.search_input.focus_handle(cx));
     }
@@ -2133,6 +2397,9 @@ impl PulsePlayApp {
             self.close_onboarding(true, cx);
         } else if self.modal.is_some() {
             self.modal = None;
+            cx.notify();
+        } else if self.pulse_view_open {
+            self.pulse_view_open = false;
             cx.notify();
         }
     }
@@ -2776,14 +3043,24 @@ impl PulsePlayApp {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(render_cover(
-                        self,
-                        &track.image,
-                        258.0,
-                        12.0,
-                        &track.title,
-                        None,
-                    ))
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_pulse_view(Some(true), cx);
+                                }),
+                            )
+                            .child(render_cover(
+                                self,
+                                &track.image,
+                                258.0,
+                                12.0,
+                                &track.title,
+                                None,
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2929,6 +3206,141 @@ impl PulsePlayApp {
                                 "Audio Source: {}",
                                 self.audio_snap.source_label
                             )),
+                    );
+                }
+
+                if let Some(info) = &self.np_artist {
+                    let about_id = info.id.clone();
+                    let about_name = info.name.clone();
+                    let meta_text = if info.loading {
+                        "Loading artist details...".to_string()
+                    } else if info.album_count > 0 {
+                        format!(
+                            "{} · {} {}",
+                            format_fans(info.fans),
+                            info.album_count,
+                            if info.album_count == 1 {
+                                "album"
+                            } else {
+                                "albums"
+                            }
+                        )
+                    } else {
+                        format_fans(info.fans)
+                    };
+
+                    let mut photo_banner = div()
+                        .relative()
+                        .w_full()
+                        .h(px(136.0))
+                        .bg(theme.bg_elevated)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center();
+
+                    if let Some(portrait) = self.cover_image(&info.image) {
+                        photo_banner = photo_banner.child(
+                            img(portrait)
+                                .w_full()
+                                .h(px(136.0))
+                                .object_fit(ObjectFit::Cover),
+                        );
+                    } else {
+                        let initial = info
+                            .name
+                            .trim()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "♪".to_string());
+                        photo_banner = photo_banner.child(
+                            div()
+                                .text_size(px(40.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_muted)
+                                .child(initial),
+                        );
+                    }
+
+                    photo_banner = photo_banner.child(
+                        div()
+                            .absolute()
+                            .top(px(10.0))
+                            .left(px(10.0))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(rgba(0x0000009e))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_primary)
+                            .child("About the artist"),
+                    );
+
+                    np = np.child(
+                        div()
+                            .rounded(px(12.0))
+                            .bg(theme.bg_card)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(photo_banner)
+                            .child(
+                                div()
+                                    .p(px(12.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_primary)
+                                            .truncate()
+                                            .child(info.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(meta_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(4.0))
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.bg_elevated)
+                                            .border_1()
+                                            .border_color(theme.stroke)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(theme.bg_hover)
+                                                    .border_color(theme.stroke_strong)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_artist(
+                                                        about_id.clone(),
+                                                        about_name.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("View Artist Page"),
+                                    ),
+                            ),
                     );
                 }
 
@@ -3397,7 +3809,17 @@ impl PulsePlayApp {
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(render_cover(self, &track.image, 52.0, 8.0, &track.title, None))
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_pulse_view(Some(true), cx);
+                            }),
+                        )
+                        .child(render_cover(self, &track.image, 52.0, 8.0, &track.title, None)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -3665,12 +4087,12 @@ impl PulsePlayApp {
             );
 
         let right_zone = div()
-            .w(px(230.0))
+            .w(px(276.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .when(!self.audio_snap.source_label.is_empty(), |el| {
                 el.child(
                     div()
@@ -3702,7 +4124,42 @@ impl PulsePlayApp {
                     )
                     .child(if self.audio_snap.muted { "Mute" } else { "Vol" }),
             )
-            .child(div().w(px(96.0)).child(vol_slider));
+            .child(div().w(px(90.0)).child(vol_slider))
+            .child(
+                div()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded_full()
+                    .bg(if self.pulse_view_open {
+                        theme.accent_tint
+                    } else {
+                        theme.bg_elevated
+                    })
+                    .border_1()
+                    .border_color(if self.pulse_view_open {
+                        theme.accent
+                    } else {
+                        theme.stroke
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(if self.pulse_view_open {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_pulse_view(None, cx);
+                        }),
+                    )
+                    .child("⤢"),
+            );
 
         div()
             .h(px(82.0))
@@ -4672,6 +5129,567 @@ impl PulsePlayApp {
                 .child(card),
         )
     }
+
+    fn render_pulse_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.pulse_view_open {
+            return None;
+        }
+        let theme = self.theme;
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let bass = self.audio_snap.bass.clamp(0.0, 1.0);
+        let energy = self.audio_snap.energy.clamp(0.0, 1.0);
+        let is_playing = self.audio_snap.state == PlaybackState::Playing;
+        let current = self.current_track().cloned();
+        let is_liked = current
+            .as_ref()
+            .map(|t| self.is_liked(&t.id))
+            .unwrap_or(false);
+
+        let play_icon = match self.audio_snap.state {
+            PlaybackState::Playing => "⏸",
+            PlaybackState::Loading => "…",
+            _ => "▶",
+        };
+
+        let progress_ratio = if self.audio_snap.duration_ms > 0 {
+            (self.audio_snap.position_ms as f32 / self.audio_snap.duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let entity_seek = cx.entity().clone();
+        let seek_slider = horizontal_slider(
+            "pulse-view-seek-slider",
+            progress_ratio,
+            theme.bg_elevated,
+            theme.accent,
+            theme.text_primary,
+            Rc::clone(&self.pulse_seek_bounds),
+            Rc::clone(&self.pulse_seek_dragging),
+            move |ratio, _window, cx| {
+                entity_seek.update(cx, |this, cx| this.seek_to_ratio(ratio, cx));
+            },
+        );
+
+        let cover_box = {
+            let glow_pad = 6.0 + bass * 8.0;
+            let cover_inner = if let Some(ref tr) = current {
+                render_cover(self, &tr.image, 304.0, 18.0, &tr.title, None)
+            } else {
+                render_cover(self, "", 304.0, 18.0, "♪", Some(theme.bg_elevated))
+            };
+            div()
+                .w(px(332.0))
+                .h(px(332.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .p(px(glow_pad))
+                        .rounded(px(24.0))
+                        .bg(if is_playing && bass > 0.16 {
+                            theme.accent_tint
+                        } else {
+                            theme.bg_card
+                        })
+                        .border_2()
+                        .border_color(if is_playing && bass > 0.24 {
+                            theme.accent
+                        } else {
+                            theme.stroke_strong
+                        })
+                        .child(cover_inner),
+                )
+        };
+
+        let title_text = current
+            .as_ref()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Nothing playing".to_string());
+
+        let artist_row = if let Some(ref tr) = current {
+            let artist_id = tr.artist_id.clone();
+            let artist_name = tr.artist.clone();
+            div()
+                .text_size(px(17.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .truncate()
+                .cursor_pointer()
+                .hover(move |s| s.text_color(theme.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.pulse_view_open = false;
+                        this.open_artist(artist_id.clone(), artist_name.clone(), cx);
+                    }),
+                )
+                .child(tr.artist.clone())
+        } else {
+            div()
+                .text_size(px(15.0))
+                .text_color(theme.text_muted)
+                .child("Pick any track or press Play to start listening")
+        };
+
+        let meta_line = current.as_ref().and_then(|tr| {
+            let mut parts = Vec::new();
+            if !tr.album.trim().is_empty() {
+                parts.push(tr.album.clone());
+            }
+            if !self.audio_snap.source_label.is_empty() {
+                parts.push(self.audio_snap.source_label.clone());
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            }
+        });
+
+        let pulse_play_size = 58.0 + bass * 6.0;
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded_full()
+                            .bg(if self.shuffle_enabled {
+                                theme.accent_tint
+                            } else {
+                                theme.bg_elevated
+                            })
+                            .border_1()
+                            .border_color(if self.shuffle_enabled {
+                                theme.accent
+                            } else {
+                                theme.stroke
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.0))
+                            .text_color(if self.shuffle_enabled {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_shuffle(cx)),
+                            )
+                            .child("⇄"),
+                    )
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(18.0))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.play_prev(cx)),
+                            )
+                            .child("⏮"),
+                    )
+                    .child(
+                        div()
+                            .w(px(66.0))
+                            .h(px(66.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(pulse_play_size))
+                                    .h(px(pulse_play_size))
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .border_2()
+                                    .border_color(if bass > 0.25 {
+                                        theme.secondary
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(theme.accent_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(22.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.toggle_play_pause(cx)),
+                                    )
+                                    .child(play_icon),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(18.0))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.play_next(true, cx)),
+                            )
+                            .child("⏭"),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded_full()
+                            .bg(if self.repeat_mode != RepeatMode::Off {
+                                theme.accent_tint
+                            } else {
+                                theme.bg_elevated
+                            })
+                            .border_1()
+                            .border_color(if self.repeat_mode != RepeatMode::Off {
+                                theme.accent
+                            } else {
+                                theme.stroke
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .text_color(if self.repeat_mode != RepeatMode::Off {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.cycle_repeat(cx)),
+                            )
+                            .child(self.repeat_mode.label()),
+                    ),
+            );
+
+        if let Some(track) = current {
+            let track_like = track.clone();
+            let track_add = track;
+            controls = controls.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .rounded_full()
+                            .bg(if is_liked {
+                                theme.accent_tint
+                            } else {
+                                theme.bg_elevated
+                            })
+                            .border_1()
+                            .border_color(if is_liked {
+                                theme.accent
+                            } else {
+                                theme.stroke
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(18.0))
+                            .text_color(if is_liked {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_like(track_like.clone(), cx);
+                                }),
+                            )
+                            .child(if is_liked { "♥" } else { "♡" }),
+                    )
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .rounded_full()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.stroke)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(19.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_add_to_playlist_modal(track_add.clone(), window, cx);
+                                }),
+                            )
+                            .child("+"),
+                    ),
+            );
+        }
+
+        let mut info_col = div()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(500.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(32.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.text_primary)
+                    .truncate()
+                    .child(title_text),
+            )
+            .child(artist_row);
+
+        if let Some(meta) = meta_line {
+            info_col = info_col.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .child(meta),
+            );
+        }
+
+        info_col = info_col
+            .child(
+                div()
+                    .w_full()
+                    .h(px(96.0))
+                    .mt(px(4.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_card)
+                    .border_1()
+                    .border_color(theme.stroke)
+                    .child(render_pulse_visualizer(
+                        theme,
+                        self.audio_snap.bands,
+                        energy,
+                        bass,
+                        elapsed,
+                        is_playing,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .flex()
+                            .justify_end()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(format_duration(self.audio_snap.position_ms)),
+                    )
+                    .child(div().flex_1().child(seek_slider))
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(format_duration(self.audio_snap.duration_ms)),
+                    ),
+            )
+            .child(controls);
+
+        let mut overlay = div()
+            .absolute()
+            .inset_0()
+            .bg(theme.bg_outer)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p(px(28.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(backdrop) = render_live_backdrop(theme, elapsed, energy, bass) {
+            overlay = overlay.child(backdrop);
+        }
+        overlay = overlay.child(render_pulse_ambient_glow(theme, elapsed, energy, bass));
+
+        overlay = overlay
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.accent_tint)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .w(px(8.0 + bass * 3.0))
+                                            .h(px(8.0 + bass * 3.0))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.accent)
+                                            .child("LIVE PULSE VIEW"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_card)
+                                    .border_1()
+                                    .border_color(theme.stroke)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(theme.name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_card)
+                                    .border_1()
+                                    .border_color(theme.stroke)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Esc to close"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_elevated)
+                                    .border_1()
+                                    .border_color(theme.stroke_strong)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(18.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_pulse_view(Some(false), cx);
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(920.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(52.0))
+                            .child(cover_box)
+                            .child(info_col),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("Space: Play/Pause · N/P: Track · ←/→: Seek · L: Like · F or Esc: Close"),
+            );
+
+        Some(overlay)
+    }
 }
 
 impl Drop for PulsePlayApp {
@@ -4738,6 +5756,7 @@ impl Render for PulsePlayApp {
             .on_action(cx.listener(Self::on_action_cycle_repeat))
             .on_action(cx.listener(Self::on_action_toggle_queue_panel))
             .on_action(cx.listener(Self::on_action_toggle_like_current))
+            .on_action(cx.listener(Self::on_action_toggle_pulse_view))
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_close_modal));
 
@@ -4754,6 +5773,10 @@ impl Render for PulsePlayApp {
             .child(self.render_topbar(cx))
             .child(workspace)
             .child(self.render_player_bar(cx));
+
+        if let Some(pulse_overlay) = self.render_pulse_overlay(cx) {
+            root = root.child(pulse_overlay);
+        }
 
         if let Some(modal) = self.render_modal(cx) {
             root = root.child(modal);
@@ -4808,6 +5831,7 @@ pub fn launch_gpui_desktop(
             KeyBinding::new("r", CycleRepeat, shell_only),
             KeyBinding::new("q", ToggleQueuePanel, shell_only),
             KeyBinding::new("l", ToggleLikeCurrent, shell_only),
+            KeyBinding::new("f", TogglePulseView, shell_only),
             KeyBinding::new("/", FocusSearch, shell_only),
             KeyBinding::new("ctrl-k", FocusSearch, Some("PulsePlayShell")),
             KeyBinding::new("cmd-k", FocusSearch, Some("PulsePlayShell")),
@@ -4849,4 +5873,29 @@ pub fn launch_gpui_desktop(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_primary_artist_name_splits_collaborations() {
+        assert_eq!(primary_artist_name("Amr Diab, Irene Papadopoulou"), "Amr Diab");
+        assert_eq!(primary_artist_name("  Daft Punk  "), "Daft Punk");
+        assert_eq!(primary_artist_name("  "), "");
+    }
+
+    #[test]
+    fn test_artist_cache_key_prefers_id_else_lowercase_primary_name() {
+        assert_eq!(
+            artist_cache_key("27", "Daft Punk, Pharrell"),
+            Some(("id:27".to_string(), "Daft Punk".to_string()))
+        );
+        assert_eq!(
+            artist_cache_key("", "Fairuz, Rahbani"),
+            Some(("name:fairuz".to_string(), "Fairuz".to_string()))
+        );
+        assert_eq!(artist_cache_key("", "   "), None);
+    }
 }
