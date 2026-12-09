@@ -258,6 +258,13 @@ export class PulseStore {
     this._save(STORAGE_KEYS.audioCache, this.audioCache);
   }
 
+  invalidateCachedStream(videoId) {
+    if (!videoId || !this.audioCache.streams[videoId]) return false;
+    delete this.audioCache.streams[videoId];
+    this._save(STORAGE_KEYS.audioCache, this.audioCache);
+    return true;
+  }
+
   cacheStats(nowMs = Date.now()) {
     const mappedVideos = Object.keys(this.audioCache.ytMap || {}).length;
     const liveStreams = Object.values(this.audioCache.streams || {}).filter(

@@ -1,4 +1,4 @@
-const CACHE_NAME = "pulseplay-pwa-v3";
+const CACHE_NAME = "pulseplay-pwa-v4";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -45,6 +45,10 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match("./index.html")))
+      .catch(() => caches.match(req).then((cached) => {
+        if (cached) return cached;
+        if (req.mode === "navigate") return caches.match("./index.html");
+        return new Response("", { status: 503, statusText: "Offline" });
+      }))
   );
 });

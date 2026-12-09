@@ -15,6 +15,16 @@ const SEED_PIPED_MIRRORS = [
 const SILENT_WAV_DATA_URI =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
+export function createTimeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+  return controller.signal;
+}
+
 export function normalizeQueryToken(raw) {
   return String(raw || "")
     .toLowerCase()
@@ -118,7 +128,7 @@ export class StandaloneAudioResolver {
     this.mirrorsLoaded = true;
     try {
       const res = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
-        signal: AbortSignal.timeout(5000)
+        signal: createTimeoutSignal(5000)
       });
       if (!res.ok) return;
       const list = await res.json();
@@ -144,7 +154,7 @@ export class StandaloneAudioResolver {
     for (const base of invOrder) {
       try {
         const r = await fetch(`${base}/api/v1/search?q=${q}&type=video`, {
-          signal: AbortSignal.timeout(5500)
+          signal: createTimeoutSignal(5500)
         });
         if (!r.ok) continue;
         const arr = await r.json();
@@ -166,7 +176,7 @@ export class StandaloneAudioResolver {
     for (const base of this.pipedMirrors) {
       try {
         const r = await fetch(`${base}/search?q=${q}&filter=music_songs`, {
-          signal: AbortSignal.timeout(5500)
+          signal: createTimeoutSignal(5500)
         });
         if (!r.ok) continue;
         const data = await r.json();
@@ -218,7 +228,7 @@ export class StandaloneAudioResolver {
     for (const base of invOrder) {
       try {
         const r = await fetch(`${base}/api/v1/videos/${videoId}?fields=adaptiveFormats,formatStreams,lengthSeconds`, {
-          signal: AbortSignal.timeout(6500)
+          signal: createTimeoutSignal(6500)
         });
         if (!r.ok) continue;
         const data = await r.json();
@@ -327,24 +337,27 @@ export class StandaloneAudioResolver {
 }
 
 export class PlaybackController {
-  constructor(store, resolver) {
+  constructor(store, resolver, audioElement = null) {
     this.store = store;
     this.resolver = resolver;
     this.listeners = new Set();
 
-    this.audio = typeof Audio !== "undefined" ? new Audio() : null;
+    this.audio = audioElement || (typeof Audio !== "undefined" ? new Audio() : null);
     if (this.audio) {
       this.audio.preload = "auto";
       this.audio.playsInline = true;
-      this.audio.setAttribute("playsinline", "");
-      this.audio.setAttribute("webkit-playsinline", "");
+      if (typeof this.audio.setAttribute === "function") {
+        this.audio.setAttribute("playsinline", "");
+        this.audio.setAttribute("webkit-playsinline", "");
+      }
     }
 
     this.ytPlayer = null;
     this.ytReadyPromise = null;
-    this.activeMode = "audio"; // "audio" | "youtube-iframe" | "preview"
+    this.activeMode = "audio";
     this.activeVideoId = null;
     this.audioUnlocked = false;
+    this._unlockingAudio = false;
 
     this.state = {
       currentTrack: null,
@@ -387,39 +400,47 @@ export class PlaybackController {
     this._emit();
   }
 
-  // Call synchronously inside user tap handler to unlock iOS Safari audio!
+  _isSilentUnlockActive() {
+    return this._unlockingAudio || this.audio?.src === SILENT_WAV_DATA_URI;
+  }
+
   unlockAudioOnGesture() {
     if (!this.audio || this.audioUnlocked) return;
     try {
+      this._unlockingAudio = true;
       this.audio.src = SILENT_WAV_DATA_URI;
       const p = this.audio.play();
       if (p && typeof p.then === "function") {
         p.then(() => {
           this.audioUnlocked = true;
-        }).catch(() => {});
+        }).catch(() => {
+          this._unlockingAudio = false;
+        });
       }
-    } catch {}
+    } catch {
+      this._unlockingAudio = false;
+    }
   }
 
   _bindAudioEvents() {
     if (!this.audio) return;
     this.audio.addEventListener("playing", () => {
-      if (this.activeMode === "youtube-iframe") return;
+      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
       this._setState({ isPlaying: true, isLoading: false, error: null });
       this._startBeatLoop();
       this._updateMediaSessionPosition();
     });
     this.audio.addEventListener("pause", () => {
-      if (this.activeMode === "youtube-iframe") return;
+      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
       this._setState({ isPlaying: false });
       this._stopBeatLoop();
     });
     this.audio.addEventListener("waiting", () => {
-      if (this.activeMode === "youtube-iframe") return;
+      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
       this._setState({ isLoading: true });
     });
     this.audio.addEventListener("timeupdate", () => {
-      if (this.activeMode === "youtube-iframe") return;
+      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
       const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
       const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0
         ? this.audio.duration
@@ -428,13 +449,21 @@ export class PlaybackController {
       this._updateMediaSessionPosition();
     });
     this.audio.addEventListener("ended", () => {
+      if (this._isSilentUnlockActive()) {
+        this._unlockingAudio = false;
+        return;
+      }
       if (this.activeMode === "youtube-iframe") return;
       this._handleTrackEnded();
     });
     this.audio.addEventListener("error", () => {
+      if (this._isSilentUnlockActive()) {
+        this._unlockingAudio = false;
+        return;
+      }
       if (this.activeMode !== "audio" || !this.state.currentTrack) return;
-      // Seamless cascade: direct M4A failed -> try YouTube IFrame, then Deezer preview
       if (this.activeVideoId) {
+        this.store.invalidateCachedStream?.(this.activeVideoId);
         this._playViaYouTubeIframe(this.activeVideoId, this._playToken).catch(() => {
           this._fallbackToPreview();
         });
@@ -565,6 +594,7 @@ export class PlaybackController {
           streamBadge: `HD M4A · ${resolved.bitrateKbps || 128}k`,
           durationSec: resolved.durationSec || (track.durationMs || 0) / 1000
         });
+        this._unlockingAudio = false;
         this.audio.src = resolved.url;
         this.audio.currentTime = 0;
         try {
@@ -574,6 +604,7 @@ export class PlaybackController {
           if (err?.name === "NotAllowedError") {
             this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
           } else if (this.activeVideoId) {
+            this.store.invalidateCachedStream?.(this.activeVideoId);
             await this._playViaYouTubeIframe(this.activeVideoId, token);
           } else {
             this._fallbackToPreview();
@@ -608,6 +639,7 @@ export class PlaybackController {
       return;
     }
     this.activeMode = "preview";
+    this._unlockingAudio = false;
     this._setState({ streamBadge: "Deezer Preview", error: null });
     this.audio.src = url;
     this.audio.currentTime = 0;
@@ -653,6 +685,12 @@ export class PlaybackController {
     }
 
     await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       this.ytPlayer = new window.YT.Player(host, {
         height: "1",
         width: "1",
@@ -666,9 +704,14 @@ export class PlaybackController {
         },
         events: {
           onReady: (e) => {
+            if (token !== this._playToken || this.activeMode !== "youtube-iframe") {
+              try { e.target.stopVideo?.(); } catch {}
+              finish();
+              return;
+            }
             e.target.playVideo();
             this._startYtPolling();
-            resolve();
+            finish();
           },
           onStateChange: (e) => {
             if (this.activeMode !== "youtube-iframe") return;
@@ -684,9 +727,10 @@ export class PlaybackController {
             }
           },
           onError: () => {
-            if (this.activeMode === "youtube-iframe") {
+            if (token === this._playToken && this.activeMode === "youtube-iframe") {
               this._fallbackToPreview();
             }
+            finish();
           }
         }
       });

@@ -28,7 +28,9 @@ import {
   makeLookupKey,
   extractVideoId,
   parseStreamExpiryMs,
-  scoreCandidate
+  scoreCandidate,
+  createTimeoutSignal,
+  PlaybackController
 } from "../js/audio.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -227,4 +229,97 @@ test("DeezerCatalogClient validates IDs, ranks top artists, and builds HomeFeed"
   assert.ok(feed.mixes.length > 0);
   assert.ok(feed.stations.length > 0);
   assert.ok(feed.trending.length > 0);
+});
+
+function makeMockAudio() {
+  const listeners = new Map();
+  return {
+    src: "",
+    currentTime: 0,
+    duration: 200,
+    preload: "",
+    playsInline: false,
+    playCalls: [],
+    setAttribute() {},
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    },
+    dispatch(name) {
+      for (const fn of listeners.get(name) || []) fn();
+    },
+    pause() {},
+    play() {
+      this.playCalls.push(this.src);
+      return Promise.resolve();
+    }
+  };
+}
+
+test("PlaybackController ignores silent WAV unlock playing and ended events while resolving track 0", async () => {
+  const store = new PulseStore(makeMemoryStorage());
+  const mockAudio = makeMockAudio();
+  let finishResolve;
+  const resolver = {
+    prefetchTracks() {},
+    resolveTrack() {
+      return new Promise((resolve) => {
+        finishResolve = resolve;
+      });
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const track0 = { id: "dz_1", title: "Track Zero", artist: "Artist A", durationMs: 180000 };
+  const track1 = { id: "dz_2", title: "Track One", artist: "Artist B", durationMs: 200000 };
+
+  const playPromise = controller.playTrack(track0, [track0, track1]);
+  mockAudio.dispatch("playing");
+  mockAudio.dispatch("ended");
+
+  assert.equal(controller.state.currentIndex, 0);
+  assert.equal(controller.state.currentTrack.id, "dz_1");
+  assert.equal(controller.state.isLoading, true);
+
+  finishResolve({ mode: "audio", videoId: "abc12345678", url: "https://example.com/t0.m4a", bitrateKbps: 128, durationSec: 180 });
+  await playPromise;
+
+  mockAudio.dispatch("playing");
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.isLoading, false);
+  assert.equal(controller.state.currentIndex, 0);
+  controller._stopBeatLoop();
+});
+
+test("PlaybackController evicts broken cached stream URL on audio error and falls back to preview", async () => {
+  const store = new PulseStore(makeMemoryStorage());
+  store.setCachedStream("vid12345678", { url: "https://expired.example/a.m4a", expiresAtMs: Date.now() + 60_000 });
+  const mockAudio = makeMockAudio();
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack() {
+      return { mode: "audio", videoId: "vid12345678", url: "https://expired.example/a.m4a", bitrateKbps: 128, durationSec: 180 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  controller._playViaYouTubeIframe = () => Promise.reject(new Error("no iframe in test"));
+
+  const track = { id: "dz_9", title: "Broken Stream", artist: "Artist", durationMs: 180000, previewUrl: "https://preview.example/p.mp3" };
+  await controller.playTrack(track, [track]);
+  assert.ok(store.getCachedStream("vid12345678"));
+
+  mockAudio.dispatch("error");
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(store.getCachedStream("vid12345678"), null);
+  assert.equal(controller.activeMode, "preview");
+  assert.equal(mockAudio.src, "https://preview.example/p.mp3");
+});
+
+test("createTimeoutSignal returns an AbortSignal and sw.js only falls back to index.html for navigations", () => {
+  const sig = createTimeoutSignal(2500);
+  assert.ok(sig && typeof sig.aborted === "boolean");
+
+  const swSrc = fs.readFileSync(path.join(pwaRoot, "sw.js"), "utf8");
+  assert.ok(swSrc.includes('req.mode === "navigate"'));
+  assert.ok(swSrc.includes("status: 503"));
 });
