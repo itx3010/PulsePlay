@@ -312,7 +312,7 @@ pub struct StationDetails {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HomeFeed {
     pub top_mixes: Vec<MixCard>,

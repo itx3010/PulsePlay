@@ -12,7 +12,9 @@ use crate::ui::covers::CoverCache;
 use crate::ui::pulse_canvas::{
     render_live_backdrop, render_pulse_ambient_glow, render_pulse_visualizer,
 };
-use crate::ui::slider::horizontal_slider;
+use crate::ui::slider::{
+    generate_heartbeat_profile, horizontal_slider, waveform_slider, WAVEFORM_BAR_COUNT,
+};
 use crate::ui::text_input::{bind_text_input_keys, TextInput, TextInputEvent};
 use crate::ui::theme::{theme_by_id, ThemePalette};
 use crate::ui::views::{format_duration, format_fans, render_cover, render_main_view};
@@ -24,7 +26,7 @@ use gpui::{
 };
 use rand::Rng;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -305,8 +307,149 @@ pub struct PulsePlayApp {
     volume_dragging: Rc<Cell<bool>>,
     pulse_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     pulse_seek_dragging: Rc<Cell<bool>>,
+    waveform_profile: Rc<Vec<f32>>,
     started_at: Instant,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSuggestionKind {
+    Mix,
+    Artist,
+    Radio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarSuggestion {
+    pub kind: SidebarSuggestionKind,
+    pub artist_id: String,
+    pub artist_name: String,
+    pub title: String,
+    pub subtitle: &'static str,
+    pub image: String,
+    pub circle: bool,
+}
+
+pub fn sidebar_suggestion_limit(playlist_count: usize) -> usize {
+    6usize.saturating_sub(playlist_count).min(5)
+}
+
+pub fn build_sidebar_suggestion_pool(
+    library: &Library,
+    home: &HomeFeed,
+    max_items: usize,
+) -> Vec<SidebarSuggestion> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let owned_names: HashSet<String> = library
+        .playlists
+        .iter()
+        .map(|p| p.name.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    let mut pool: Vec<SidebarSuggestion> = Vec::with_capacity(max_items);
+
+    let mut push_unique = |artist_key: &str, item: SidebarSuggestion| -> bool {
+        if pool.len() >= max_items {
+            return true;
+        }
+        let title_key = item.title.trim().to_lowercase();
+        if title_key.is_empty() || owned_names.contains(&title_key) {
+            return false;
+        }
+        let norm_artist = artist_key.trim().to_lowercase();
+        if !norm_artist.is_empty() && !seen_artists.insert(norm_artist) {
+            return false;
+        }
+        pool.push(item);
+        pool.len() >= max_items
+    };
+
+    let max_len = home
+        .top_mixes
+        .len()
+        .max(home.favorite_artists.len())
+        .max(home.stations.len());
+
+    for i in 0..max_len {
+        let mut full = false;
+        if let Some(m) = home.top_mixes.get(i) {
+            if !m.artist_name.trim().is_empty() {
+                let key = if m.artist_id.trim().is_empty() {
+                    m.artist_name.as_str()
+                } else {
+                    m.artist_id.as_str()
+                };
+                full = push_unique(
+                    key,
+                    SidebarSuggestion {
+                        kind: SidebarSuggestionKind::Mix,
+                        artist_id: m.artist_id.clone(),
+                        artist_name: m.artist_name.clone(),
+                        title: m.title.clone(),
+                        subtitle: "Mix · For you",
+                        image: m.image.clone(),
+                        circle: false,
+                    },
+                );
+            }
+        }
+        if full {
+            break;
+        }
+        if let Some(a) = home.favorite_artists.get(i) {
+            if !a.name.trim().is_empty() {
+                let key = if a.id.trim().is_empty() {
+                    a.name.as_str()
+                } else {
+                    a.id.as_str()
+                };
+                full = push_unique(
+                    key,
+                    SidebarSuggestion {
+                        kind: SidebarSuggestionKind::Artist,
+                        artist_id: a.id.clone(),
+                        artist_name: a.name.clone(),
+                        title: a.name.clone(),
+                        subtitle: "Artist · Recommended",
+                        image: a.image.clone(),
+                        circle: true,
+                    },
+                );
+            }
+        }
+        if full {
+            break;
+        }
+        if let Some(s) = home.stations.get(i) {
+            if !s.artist_name.trim().is_empty() {
+                let key = if s.artist_id.trim().is_empty() {
+                    s.artist_name.as_str()
+                } else {
+                    s.artist_id.as_str()
+                };
+                full = push_unique(
+                    key,
+                    SidebarSuggestion {
+                        kind: SidebarSuggestionKind::Radio,
+                        artist_id: s.artist_id.clone(),
+                        artist_name: s.artist_name.clone(),
+                        title: format!("{} Radio", s.artist_name),
+                        subtitle: "Radio · Non-stop",
+                        image: s.center_image.clone(),
+                        circle: true,
+                    },
+                );
+            }
+        }
+        if full {
+            break;
+        }
+    }
+
+    pool
 }
 
 impl PulsePlayApp {
@@ -628,6 +771,7 @@ impl PulsePlayApp {
             volume_dragging: Rc::new(Cell::new(false)),
             pulse_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             pulse_seek_dragging: Rc::new(Cell::new(false)),
+            waveform_profile: Rc::new(generate_heartbeat_profile("pulseplay", WAVEFORM_BAR_COUNT)),
             started_at: Instant::now(),
             _subscriptions: subscriptions,
         };
@@ -1658,11 +1802,26 @@ impl PulsePlayApp {
         });
     }
 
+    fn dynamic_theme(&self) -> ThemePalette {
+        if let Some(track) = self.current_track() {
+            if let Some(accent) = self.covers.accent_for(&track.image) {
+                return self.theme.with_dynamic_accent(accent);
+            }
+        }
+        self.theme
+    }
+
     fn start_current_track(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current_track().cloned() else {
             self.np_artist = None;
             return;
         };
+        let seed = if track.id.trim().is_empty() {
+            format!("{}|{}", track.title, track.artist)
+        } else {
+            track.id.clone()
+        };
+        self.waveform_profile = Rc::new(generate_heartbeat_profile(&seed, WAVEFORM_BAR_COUNT));
         self.refresh_now_playing_artist(&track);
         let request_id = self.engine.begin_loading(track.duration_ms, "Resolving");
         self.audio_snap = self.engine.snapshot();
@@ -2880,6 +3039,194 @@ impl PulsePlayApp {
             }
         }
 
+        let max_suggestions = sidebar_suggestion_limit(self.library.playlists.len());
+        if max_suggestions > 0 {
+            if let Some(ref feed) = self.home_feed {
+                let suggestions =
+                    build_sidebar_suggestion_pool(&self.library, feed, max_suggestions);
+                if !suggestions.is_empty() {
+                    list = list.child(
+                        div()
+                            .mt(px(12.0))
+                            .pt(px(10.0))
+                            .px(px(6.0))
+                            .pb(px(4.0))
+                            .border_t_1()
+                            .border_color(theme.stroke)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_muted)
+                                    .child("MADE FOR YOU"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(theme.bg_elevated)
+                                    .border_1()
+                                    .border_color(theme.stroke)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(theme.bg_hover).text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_onboarding_modal(cx);
+                                        }),
+                                    )
+                                    .child("Tune"),
+                            ),
+                    );
+
+                    for item in suggestions {
+                        let open_kind = item.kind;
+                        let open_aid = item.artist_id.clone();
+                        let open_aname = item.artist_name.clone();
+                        let play_kind = item.kind;
+                        let play_aid = item.artist_id.clone();
+                        let play_aname = item.artist_name.clone();
+                        let radius = if item.circle { 20.0 } else { 8.0 };
+
+                        list = list.child(
+                            div()
+                                .p(px(7.0))
+                                .rounded(px(10.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(9.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| match open_kind {
+                                        SidebarSuggestionKind::Artist => {
+                                            this.open_artist(
+                                                open_aid.clone(),
+                                                open_aname.clone(),
+                                                cx,
+                                            );
+                                        }
+                                        SidebarSuggestionKind::Mix => {
+                                            this.open_station(
+                                                open_aid.clone(),
+                                                open_aname.clone(),
+                                                "mix",
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarSuggestionKind::Radio => {
+                                            this.open_station(
+                                                open_aid.clone(),
+                                                open_aname.clone(),
+                                                "radio",
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .child(render_cover(
+                                    self,
+                                    &item.image,
+                                    38.0,
+                                    radius,
+                                    &item.title,
+                                    None,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(item.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .truncate()
+                                                .child(item.subtitle),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(theme.stroke)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(theme.accent)
+                                                .border_color(theme.accent)
+                                                .text_color(theme.accent_fg)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                match play_kind {
+                                                    SidebarSuggestionKind::Artist => {
+                                                        this.play_artist_top_tracks(
+                                                            play_aid.clone(),
+                                                            play_aname.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    SidebarSuggestionKind::Mix => {
+                                                        this.open_station(
+                                                            play_aid.clone(),
+                                                            play_aname.clone(),
+                                                            "mix",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    SidebarSuggestionKind::Radio => {
+                                                        this.open_station(
+                                                            play_aid.clone(),
+                                                            play_aname.clone(),
+                                                            "radio",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                        )
+                                        .child("▶"),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
         let footer_sub = if self.yt_dlp_status.available {
             format!(
                 "Stream ready · {} local",
@@ -3747,6 +4094,7 @@ impl PulsePlayApp {
 
     fn render_player_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let dyn_theme = self.dynamic_theme();
         let current = self.current_track().cloned();
         let is_liked = current
             .as_ref()
@@ -3771,12 +4119,14 @@ impl PulsePlayApp {
         };
 
         let entity_seek = cx.entity().clone();
-        let seek_slider = horizontal_slider(
+        let seek_slider = waveform_slider(
             "player-seek-slider",
             progress_ratio,
-            theme.bg_elevated,
-            theme.accent,
-            theme.text_primary,
+            Rc::clone(&self.waveform_profile),
+            self.audio_snap.energy,
+            dyn_theme.accent,
+            theme.secondary,
+            theme.stroke_strong,
             Rc::clone(&self.seek_bounds),
             Rc::clone(&self.seek_dragging),
             move |ratio, _window, cx| {
@@ -4162,7 +4512,7 @@ impl PulsePlayApp {
             );
 
         div()
-            .h(px(82.0))
+            .h(px(86.0))
             .flex_none()
             .mx(px(10.0))
             .mb(px(8.0))
@@ -4170,7 +4520,11 @@ impl PulsePlayApp {
             .rounded(px(16.0))
             .bg(theme.bg_panel)
             .border_1()
-            .border_color(theme.stroke)
+            .border_color(if self.audio_snap.state == PlaybackState::Playing {
+                dyn_theme.accent_tint
+            } else {
+                theme.stroke
+            })
             .flex()
             .items_center()
             .justify_between()
@@ -5134,7 +5488,7 @@ impl PulsePlayApp {
         if !self.pulse_view_open {
             return None;
         }
-        let theme = self.theme;
+        let theme = self.dynamic_theme();
         let elapsed = self.started_at.elapsed().as_secs_f32();
         let bass = self.audio_snap.bass.clamp(0.0, 1.0);
         let energy = self.audio_snap.energy.clamp(0.0, 1.0);
@@ -5158,12 +5512,14 @@ impl PulsePlayApp {
         };
 
         let entity_seek = cx.entity().clone();
-        let seek_slider = horizontal_slider(
+        let seek_slider = waveform_slider(
             "pulse-view-seek-slider",
             progress_ratio,
-            theme.bg_elevated,
+            Rc::clone(&self.waveform_profile),
+            energy,
             theme.accent,
-            theme.text_primary,
+            theme.secondary,
+            theme.stroke_strong,
             Rc::clone(&self.pulse_seek_bounds),
             Rc::clone(&self.pulse_seek_dragging),
             move |ratio, _window, cx| {
@@ -5897,5 +6253,91 @@ mod tests {
             Some(("name:fairuz".to_string(), "Fairuz".to_string()))
         );
         assert_eq!(artist_cache_key("", "   "), None);
+    }
+
+    #[test]
+    fn test_sidebar_suggestion_limit_scales_down_as_playlists_grow() {
+        assert_eq!(sidebar_suggestion_limit(0), 5);
+        assert_eq!(sidebar_suggestion_limit(1), 5);
+        assert_eq!(sidebar_suggestion_limit(3), 3);
+        assert_eq!(sidebar_suggestion_limit(5), 1);
+        assert_eq!(sidebar_suggestion_limit(6), 0);
+        assert_eq!(sidebar_suggestion_limit(12), 0);
+    }
+
+    #[test]
+    fn test_build_sidebar_suggestion_pool_dedups_and_skips_owned_playlists() {
+        use crate::models::{Artist, MixCard, Playlist, StationCard};
+
+        let mut library = Library::default();
+        library.playlists.push(Playlist {
+            id: "pl-1".to_string(),
+            name: "Daft Punk Mix".to_string(),
+            ..Playlist::default()
+        });
+
+        let home = HomeFeed {
+            top_mixes: vec![
+                MixCard {
+                    id: "m1".to_string(),
+                    artist_id: "27".to_string(),
+                    artist_name: "Daft Punk".to_string(),
+                    title: "Daft Punk Mix".to_string(),
+                    subtitle: "Mix".to_string(),
+                    image: String::new(),
+                    accent_color: String::new(),
+                    region: "global".to_string(),
+                },
+                MixCard {
+                    id: "m2".to_string(),
+                    artist_id: "42".to_string(),
+                    artist_name: "Fairuz".to_string(),
+                    title: "Fairuz Mix".to_string(),
+                    subtitle: "Mix".to_string(),
+                    image: String::new(),
+                    accent_color: String::new(),
+                    region: "arab".to_string(),
+                },
+            ],
+            favorite_artists: vec![
+                Artist {
+                    id: "42".to_string(),
+                    name: "Fairuz".to_string(),
+                    image: String::new(),
+                    fans: 1000,
+                    album_count: 10,
+                },
+                Artist {
+                    id: "99".to_string(),
+                    name: "Amr Diab".to_string(),
+                    image: String::new(),
+                    fans: 2000,
+                    album_count: 20,
+                },
+            ],
+            stations: vec![StationCard {
+                id: "s1".to_string(),
+                artist_id: "77".to_string(),
+                artist_name: "The Weeknd".to_string(),
+                title: "The Weeknd Radio".to_string(),
+                subtitle: "Radio".to_string(),
+                center_image: String::new(),
+                left_image: String::new(),
+                right_image: String::new(),
+                bg_color: String::new(),
+                region: "global".to_string(),
+            }],
+            ..HomeFeed::default()
+        };
+
+        let items = build_sidebar_suggestion_pool(&library, &home, 5);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind, SidebarSuggestionKind::Artist);
+        assert_eq!(items[0].artist_name, "Fairuz");
+        assert_eq!(items[1].kind, SidebarSuggestionKind::Radio);
+        assert_eq!(items[1].title, "The Weeknd Radio");
+        assert_eq!(items[2].kind, SidebarSuggestionKind::Artist);
+        assert_eq!(items[2].artist_name, "Amr Diab");
+        assert!(build_sidebar_suggestion_pool(&library, &home, 0).is_empty());
     }
 }
