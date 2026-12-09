@@ -87,6 +87,13 @@ xcodebuild test -project PulsePlay.xcodeproj -scheme PulsePlay -destination 'pla
 
 A GitHub Actions macOS workflow (`.github/workflows/ios-ipa.yml`) runs `XCTest` and packages `PulsePlay-iOS.ipa` automatically.
 
+## iPhone Safari Web App / PWA (`pwa/`) — Zero PC, Zero Sideloading
+
+Open **[https://itx3010.github.io/PulsePlay/](https://itx3010.github.io/PulsePlay/)** in Safari on your iPhone, tap **Share (↑)** → **Add to Home Screen**, and launch **PulsePlay** full-screen with zero PC, zero sideloading, and zero 7-day expiration:
+
+- **100% Standalone in Safari:** Deezer catalog discovery (Arab + Global Home Feed, Search, Artist Profiles with *Fans Also Like*, Albums, Artist Radio), full-length native `<audio>` M4A streaming with iOS Lock Screen & Control Center (`MediaSession`), automatic YouTube IFrame + Deezer Preview fallback, all 12 themes (6 Live GPU Canvas + 6 Static), 72-bar heartbeat waveform scrubber, 48-bar beat visualizer, and local Spotify import (Exportify `.csv`, Spotify GDPR `.json`, Bulk Track Links).
+- Deployed automatically to GitHub Pages via `.github/workflows/pages-pwa.yml`.
+
 ## Privacy & Local Data
 
 All user settings, imported playlists, listening history, caches, and OAuth tokens are stored strictly locally in `data/` (excluded via `.gitignore`) and never leave your machine.

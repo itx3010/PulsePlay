@@ -1,0 +1,208 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { PulseStore } from "../js/store.js";
+import {
+  PULSE_THEMES,
+  LIVE_THEMES,
+  STATIC_THEMES,
+  getThemeById,
+  generateHeartbeatWaveform
+} from "../js/themes.js";
+import {
+  isValidDeezerId,
+  extractUserTopArtists,
+  normalizeDeezerTrack,
+  DeezerCatalogClient
+} from "../js/deezer.js";
+import {
+  parseSpotifyUrl,
+  extractBulkTrackIds,
+  importExportifyCsv,
+  importSpotifyGdprJson
+} from "../js/spotify.js";
+import {
+  makeLookupKey,
+  extractVideoId,
+  parseStreamExpiryMs,
+  scoreCandidate
+} from "../js/audio.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pwaRoot = path.resolve(__dirname, "..");
+
+function makeMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k)
+  };
+}
+
+test("manifest.webmanifest is valid JSON and references existing icons", () => {
+  const manifestPath = path.join(pwaRoot, "manifest.webmanifest");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.display, "standalone");
+  assert.equal(manifest.start_url, "./");
+  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
+  for (const icon of manifest.icons) {
+    const resolved = path.join(pwaRoot, icon.src.replace(/^\.\//, ""));
+    assert.ok(fs.existsSync(resolved), `Missing icon: ${resolved}`);
+  }
+  assert.ok(fs.existsSync(path.join(pwaRoot, "icons/apple-touch-icon-180.png")));
+});
+
+test("PulseStore persists likes, playlists, history, and TTL audio cache", () => {
+  const storage = makeMemoryStorage();
+  const store = new PulseStore(storage);
+  const track = { id: "dz_101", title: "Tamally Maak", artist: "Amr Diab", durationMs: 268000 };
+
+  assert.equal(store.toggleLike(track), true);
+  assert.equal(store.isLiked("dz_101"), true);
+  store.recordPlay(track);
+  assert.equal(store.history.recentTracks.length, 1);
+
+  const pl = store.createPlaylist("Night Drive", [track]);
+  assert.equal(pl.tracks.length, 1);
+  assert.equal(store.library.playlists.length, 1);
+
+  store.setMappedVideoId("amr diab::tamally maak", "EgmXTmj62ic");
+  store.setCachedStream("EgmXTmj62ic", { url: "https://example.com/a.m4a", expiresAtMs: Date.now() + 60_000 });
+  assert.equal(store.getMappedVideoId("amr diab::tamally maak"), "EgmXTmj62ic");
+  assert.equal(store.cacheStats().mappedVideos, 1);
+  assert.equal(store.cacheStats().liveStreams, 1);
+
+  // Reload from same storage verifies persistence
+  const reloaded = new PulseStore(storage);
+  assert.equal(reloaded.isLiked("dz_101"), true);
+  assert.equal(reloaded.library.playlists[0].name, "Night Drive");
+});
+
+test("Theme registry has 6 live + 6 static unique themes and deterministic waveform", () => {
+  assert.equal(LIVE_THEMES.length, 6);
+  assert.equal(STATIC_THEMES.length, 6);
+  assert.equal(PULSE_THEMES.length, 12);
+  assert.equal(new Set(PULSE_THEMES.map((t) => t.id)).size, 12);
+  assert.equal(getThemeById("nonexistent").id, "cosmic-drift");
+
+  const w1 = generateHeartbeatWaveform("dz_12345", 72);
+  const w2 = generateHeartbeatWaveform("dz_12345", 72);
+  const w3 = generateHeartbeatWaveform("dz_99999", 72);
+  assert.equal(w1.length, 72);
+  assert.deepEqual(w1, w2);
+  assert.notDeepEqual(w1, w3);
+  assert.ok(w1.every((v) => v >= 0.16 && v <= 1.0));
+});
+
+test("SpotifyImporter parses URLs, bulk links, Exportify CSV, and GDPR JSON", () => {
+  assert.deepEqual(
+    parseSpotifyUrl("https://open.spotify.com/intl-ar/playlist/37i9dQZF1DXcBWIGoYBM5M?si=1"),
+    { kind: "playlist", id: "37i9dQZF1DXcBWIGoYBM5M" }
+  );
+  assert.deepEqual(
+    parseSpotifyUrl("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"),
+    { kind: "track", id: "0VjIjW4GlUZAMYd2vXMi3b" }
+  );
+  assert.equal(parseSpotifyUrl("https://example.com/foo"), null);
+
+  const ids = extractBulkTrackIds(
+    "https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b\n" +
+    "spotify:track:7MXVkk9YMctZqd1Srtv4MB\n" +
+    "https://open.spotify.com/embed/track/0VjIjW4GlUZAMYd2vXMi3b"
+  );
+  assert.deepEqual(ids, ["0VjIjW4GlUZAMYd2vXMi3b", "7MXVkk9YMctZqd1Srtv4MB"]);
+
+  const csv =
+    '\uFEFFTrack Name,Artist Name(s),Album Name,Duration (ms),Track URI\r\n' +
+    '"Blinding Lights, Live","The Weeknd; Metro Boomin","After Hours",200040,spotify:track:0VjIjW4GlUZAMYd2vXMi3b\r\n' +
+    '"Sabra","AL SHAMI","Single",210000,spotify:track:1234567890abcd\r\n';
+  const pl = importExportifyCsv("My_Mix.csv", csv);
+  assert.equal(pl.name, "My Mix");
+  assert.equal(pl.tracks.length, 2);
+  assert.equal(pl.tracks[0].title, "Blinding Lights, Live");
+  assert.equal(pl.tracks[0].artist, "The Weeknd, Metro Boomin");
+  assert.equal(pl.tracks[0].durationMs, 200040);
+
+  const gdpr = importSpotifyGdprJson(
+    "Playlist1.json",
+    JSON.stringify({
+      playlists: [
+        { name: "Late Night", items: [{ track: { trackName: "Starboy", artistName: "The Weeknd", albumName: "Starboy" } }] }
+      ],
+      tracks: [{ track: "Tamally Maak", artist: "Amr Diab", album: "Tamally Maak" }]
+    })
+  );
+  assert.equal(gdpr.length, 2);
+  assert.equal(gdpr[0].name, "Late Night");
+  assert.equal(gdpr[1].tracks[0].artist, "Amr Diab");
+});
+
+test("Audio resolver helpers extract IDs, score candidates accurately, and parse expiry", () => {
+  assert.equal(extractVideoId("EgmXTmj62ic"), "EgmXTmj62ic");
+  assert.equal(extractVideoId("https://youtu.be/EgmXTmj62ic?t=5"), "EgmXTmj62ic");
+  assert.equal(extractVideoId("https://www.youtube.com/watch?v=34Na4j8AVgA&list=RD"), "34Na4j8AVgA");
+  assert.equal(makeLookupKey("The Weeknd, Daft Punk", "Starboy (Official Video)"), "the weeknd::starboy");
+
+  const good = scoreCandidate({
+    candidateTitle: "The Weeknd - Blinding Lights (Official Audio)",
+    candidateUploader: "The Weeknd - Topic",
+    candidateDurationSec: 200,
+    targetArtist: "The Weeknd",
+    targetTitle: "Blinding Lights",
+    targetDurationMs: 200_000
+  });
+  const bad = scoreCandidate({
+    candidateTitle: "Blinding Lights Karaoke Slowed #shorts",
+    candidateUploader: "Random Channel",
+    candidateDurationSec: 28,
+    targetArtist: "The Weeknd",
+    targetTitle: "Blinding Lights",
+    targetDurationMs: 200_000
+  });
+  assert.ok(good > bad + 60, `Expected good (${good}) > bad + 60 (${bad + 60})`);
+
+  const expireSec = 1700010000;
+  const parsed = parseStreamExpiryMs(`https://rr1.googlevideo.com/videoplayback?itag=140&expire=${expireSec}`, 1700000000000);
+  assert.equal(parsed, expireSec * 1000 - 5 * 60 * 1000);
+});
+
+test("DeezerCatalogClient validates IDs, ranks top artists, and builds HomeFeed", async () => {
+  assert.equal(isValidDeezerId("4050205"), true);
+  assert.equal(isValidDeezerId("abc"), false);
+
+  const ranked = extractUserTopArtists({
+    favoriteArtists: ["Siilawy"],
+    history: { recentTracks: [{ artist: "AL SHAMI feat. X" }, { artist: "AL SHAMI" }] },
+    library: { likedTracks: [{ artist: "Amr Diab" }], playlists: [] }
+  });
+  assert.deepEqual(ranked.slice(0, 3), ["Siilawy", "AL SHAMI", "Amr Diab"]);
+
+  const norm = normalizeDeezerTrack({
+    id: 123,
+    title: "Starboy",
+    duration: 230,
+    artist: { id: 4050205, name: "The Weeknd" },
+    album: { id: 99, title: "Starboy", cover_big: "https://img/cover.jpg" },
+    preview: "https://preview.mp3"
+  });
+  assert.equal(norm.id, "dz_123");
+  assert.equal(norm.durationMs, 230000);
+
+  const mockFetcher = async (p) => {
+    if (p.startsWith("/chart/")) return { data: [{ id: 1, title: "Hit 1", duration: 180, artist: { id: 10, name: "The Weeknd" }, album: { id: 20, title: "A" } }] };
+    if (p.startsWith("/search/artist")) return { data: [{ id: 10, name: "Amr Diab", picture_big: "https://img/a.jpg", nb_fan: 5000 }] };
+    if (p.includes("/top")) return { data: [{ id: 2, title: "Tamally Maak", duration: 240, artist: { id: 10, name: "Amr Diab" }, album: { id: 21, title: "TM" } }] };
+    return { data: [] };
+  };
+  const client = new DeezerCatalogClient(mockFetcher);
+  const feed = await client.buildHomeFeed({ favoriteArtists: ["Amr Diab"] });
+  assert.ok(feed.artists.length > 0);
+  assert.ok(feed.quickPicks.length > 0);
+  assert.ok(feed.mixes.length > 0);
+  assert.ok(feed.stations.length > 0);
+  assert.ok(feed.trending.length > 0);
+});

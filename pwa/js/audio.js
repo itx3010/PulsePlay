@@ -1,0 +1,846 @@
+const SEED_INVIDIOUS_MIRRORS = [
+  "https://yt.chocolatemoo53.com",
+  "https://inv.nadeko.net",
+  "https://invidious.nerdvpn.de",
+  "https://yewtu.be",
+  "https://inv.perditum.com"
+];
+
+const SEED_PIPED_MIRRORS = [
+  "https://api.piped.private.coffee",
+  "https://pipedapi.kavin.rocks",
+  "https://pipedapi.darkness.services"
+];
+
+const SILENT_WAV_DATA_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+export function normalizeQueryToken(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\b(official|video|audio|lyric|lyrics|hd|4k|hq|visualizer|mv|remastered|feat\.?|ft\.?)\b/g, " ")
+    .replace(/[^a-z0-9\u0600-\u06FF\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function makeLookupKey(artist, title) {
+  let primaryArtist = String(artist || "");
+  for (const sep of [",", "&", "feat.", "ft.", " x "]) {
+    const idx = primaryArtist.toLowerCase().indexOf(sep);
+    if (idx > 0) primaryArtist = primaryArtist.slice(0, idx);
+  }
+  return `${normalizeQueryToken(primaryArtist)}::${normalizeQueryToken(title)}`;
+}
+
+export function extractVideoId(input) {
+  const s = String(input || "").trim();
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  const m = s.match(/(?:v=|youtu\.be\/|\/embed\/|\/shorts\/)([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
+export function parseStreamExpiryMs(streamUrl, nowMs = Date.now()) {
+  const m = String(streamUrl || "").match(/[?&]expire=(\d{9,12})/);
+  if (m) {
+    const expSec = parseInt(m[1], 10);
+    if (Number.isFinite(expSec)) {
+      return expSec * 1000 - 5 * 60 * 1000;
+    }
+  }
+  return nowMs + 2 * 60 * 60 * 1000;
+}
+
+export function scoreCandidate({
+  candidateTitle,
+  candidateUploader,
+  candidateDurationSec,
+  targetArtist,
+  targetTitle,
+  targetDurationMs
+}) {
+  const cTitle = String(candidateTitle || "").toLowerCase();
+  const cUploader = String(candidateUploader || "").toLowerCase();
+  const tTitle = normalizeQueryToken(targetTitle);
+  const tArtist = normalizeQueryToken(targetArtist);
+
+  let score = 0;
+  if (tTitle && cTitle.includes(tTitle)) score += 45;
+  else if (tTitle) {
+    const words = tTitle.split(" ").filter((w) => w.length > 2);
+    const hits = words.filter((w) => cTitle.includes(w)).length;
+    if (words.length > 0) score += Math.round((hits / words.length) * 34);
+  }
+
+  if (tArtist && (cTitle.includes(tArtist) || cUploader.includes(tArtist))) score += 28;
+  if (cUploader.includes("- topic")) score += 24;
+  if (cTitle.includes("official audio") || cTitle.includes("audio")) score += 16;
+  if (cTitle.includes("official music video") || cTitle.includes("official video")) score += 8;
+
+  const penalties = [
+    ["karaoke", -60], ["instrumental", -45], ["slowed", -45], ["reverb", -35],
+    ["nightcore", -45], ["8d audio", -40], ["8d", -28], ["cover", -35],
+    ["remix", -20], ["#shorts", -55], ["shorts", -35], ["reaction", -55],
+    ["tutorial", -55], ["piano", -30], ["live at", -18], ["1 hour", -55]
+  ];
+  for (const [kw, pen] of penalties) {
+    if (cTitle.includes(kw) && !String(targetTitle || "").toLowerCase().includes(kw)) {
+      score += pen;
+    }
+  }
+
+  if (candidateDurationSec > 0) {
+    if (candidateDurationSec < 45 || candidateDurationSec > 900) score -= 45;
+    if (targetDurationMs > 20_000) {
+      const diff = Math.abs(candidateDurationSec - Math.round(targetDurationMs / 1000));
+      if (diff <= 6) score += 24;
+      else if (diff <= 15) score += 12;
+      else if (diff > 45) score -= 28;
+    }
+  }
+  return score;
+}
+
+export class StandaloneAudioResolver {
+  constructor(store) {
+    this.store = store;
+    this.invidiousMirrors = [...SEED_INVIDIOUS_MIRRORS];
+    this.pipedMirrors = [...SEED_PIPED_MIRRORS];
+    this.preferredInvidious = SEED_INVIDIOUS_MIRRORS[0];
+    this.inflight = new Map();
+    this.mirrorsLoaded = false;
+  }
+
+  async discoverMirrors() {
+    if (this.mirrorsLoaded) return;
+    this.mirrorsLoaded = true;
+    try {
+      const res = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!res.ok) return;
+      const list = await res.json();
+      const fresh = list
+        .filter(([, info]) => info?.type === "https" && info?.api === true)
+        .map(([, info]) => info.uri)
+        .filter((u) => typeof u === "string" && u.startsWith("https://"));
+      const merged = [...new Set([...SEED_INVIDIOUS_MIRRORS, ...fresh])];
+      this.invidiousMirrors = merged.slice(0, 10);
+    } catch {}
+  }
+
+  async searchYouTubeCandidates(query) {
+    await this.discoverMirrors();
+    const q = encodeURIComponent(query);
+
+    // Try preferred Invidious first, then rest of Invidious mirrors
+    const invOrder = [
+      this.preferredInvidious,
+      ...this.invidiousMirrors.filter((m) => m !== this.preferredInvidious)
+    ];
+
+    for (const base of invOrder) {
+      try {
+        const r = await fetch(`${base}/api/v1/search?q=${q}&type=video`, {
+          signal: AbortSignal.timeout(5500)
+        });
+        if (!r.ok) continue;
+        const arr = await r.json();
+        if (Array.isArray(arr) && arr.length > 0) {
+          this.preferredInvidious = base;
+          return arr.slice(0, 8).map((v) => ({
+            videoId: v.videoId,
+            title: v.title || "",
+            uploader: v.author || "",
+            durationSec: Number(v.lengthSeconds) || 0,
+            thumbnail: v.videoThumbnails?.[0]?.url || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+            mirror: base
+          })).filter((c) => Boolean(c.videoId));
+        }
+      } catch {}
+    }
+
+    // Fallback: Piped search mirrors
+    for (const base of this.pipedMirrors) {
+      try {
+        const r = await fetch(`${base}/search?q=${q}&filter=music_songs`, {
+          signal: AbortSignal.timeout(5500)
+        });
+        if (!r.ok) continue;
+        const data = await r.json();
+        const items = data?.items || [];
+        if (items.length > 0) {
+          return items.slice(0, 8).map((v) => {
+            const vid = extractVideoId(v.url || "");
+            return {
+              videoId: vid,
+              title: v.title || "",
+              uploader: v.uploaderName || "",
+              durationSec: Number(v.duration) || 0,
+              thumbnail: v.thumbnail || (vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : ""),
+              mirror: null
+            };
+          }).filter((c) => Boolean(c.videoId));
+        }
+      } catch {}
+    }
+
+    return [];
+  }
+
+  async searchTracksFallback(query) {
+    const candidates = await this.searchYouTubeCandidates(query);
+    return candidates.slice(0, 10).map((c) => ({
+      id: `yt_${c.videoId}`,
+      videoId: c.videoId,
+      title: c.title,
+      artist: c.uploader.replace(/\s*-\s*Topic$/i, "").trim() || "YouTube",
+      album: "YouTube Audio",
+      durationMs: c.durationSec * 1000,
+      image: c.thumbnail,
+      previewUrl: "",
+      source: "youtube"
+    }));
+  }
+
+  async resolveDirectAudioForVideo(videoId) {
+    const cached = this.store.getCachedStream(videoId);
+    if (cached && cached.url) return cached;
+
+    await this.discoverMirrors();
+    const invOrder = [
+      this.preferredInvidious,
+      ...this.invidiousMirrors.filter((m) => m !== this.preferredInvidious)
+    ];
+
+    for (const base of invOrder) {
+      try {
+        const r = await fetch(`${base}/api/v1/videos/${videoId}?fields=adaptiveFormats,formatStreams,lengthSeconds`, {
+          signal: AbortSignal.timeout(6500)
+        });
+        if (!r.ok) continue;
+        const data = await r.json();
+        const adaptive = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
+        const formats = Array.isArray(data?.formatStreams) ? data.formatStreams : [];
+
+        // Prefer itag 140 (m4a AAC-LC 128kbps — native iOS Safari <audio>)
+        const m4a =
+          adaptive.find((f) => String(f.itag) === "140" && f.url) ||
+          adaptive
+            .filter((f) => String(f.type || "").includes("audio/mp4") && f.url)
+            .sort((a, b) => (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0))[0] ||
+          formats.find((f) => String(f.itag) === "18" && f.url);
+
+        if (m4a?.url) {
+          this.preferredInvidious = base;
+          const resolved = {
+            videoId,
+            url: m4a.url,
+            mimeType: m4a.type || "audio/mp4",
+            bitrateKbps: Math.round((parseInt(m4a.bitrate, 10) || 128000) / 1000),
+            durationSec: Number(data.lengthSeconds) || 0,
+            expiresAtMs: parseStreamExpiryMs(m4a.url),
+            mode: "audio"
+          };
+          this.store.setCachedStream(videoId, resolved);
+          return resolved;
+        }
+      } catch {}
+    }
+
+    return null;
+  }
+
+  async resolveTrack(track) {
+    if (!track) throw new Error("No track provided");
+    const key = track.videoId ? `vid:${track.videoId}` : makeLookupKey(track.artist, track.title);
+    if (this.inflight.has(key)) return this.inflight.get(key);
+
+    const promise = this._resolveTrackInner(track, key).finally(() => {
+      this.inflight.delete(key);
+    });
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
+  async _resolveTrackInner(track, key) {
+    let videoId = track.videoId || extractVideoId(track.id?.replace(/^yt_/, "")) || this.store.getMappedVideoId(key);
+
+    if (!videoId) {
+      const query = `${track.artist} ${track.title} official audio`.trim();
+      const candidates = await this.searchYouTubeCandidates(query);
+      if (candidates.length > 0) {
+        candidates.sort((a, b) =>
+          scoreCandidate({
+            candidateTitle: b.title,
+            candidateUploader: b.uploader,
+            candidateDurationSec: b.durationSec,
+            targetArtist: track.artist,
+            targetTitle: track.title,
+            targetDurationMs: track.durationMs
+          }) -
+          scoreCandidate({
+            candidateTitle: a.title,
+            candidateUploader: a.uploader,
+            candidateDurationSec: a.durationSec,
+            targetArtist: track.artist,
+            targetTitle: track.title,
+            targetDurationMs: track.durationMs
+          })
+        );
+        videoId = candidates[0].videoId;
+        this.store.setMappedVideoId(key, videoId);
+      }
+    }
+
+    if (videoId) {
+      const direct = await this.resolveDirectAudioForVideo(videoId);
+      if (direct) return direct;
+      // Direct stream unavailable -> return YouTube IFrame full-song fallback!
+      return {
+        videoId,
+        url: "",
+        bitrateKbps: 128,
+        mode: "youtube-iframe"
+      };
+    }
+
+    if (track.previewUrl) {
+      return {
+        videoId: null,
+        url: track.previewUrl,
+        bitrateKbps: 128,
+        mode: "preview"
+      };
+    }
+
+    throw new Error("Could not resolve audio stream right now — tap Retry");
+  }
+
+  prefetchTracks(tracks) {
+    for (const t of (tracks || []).slice(0, 2)) {
+      this.resolveTrack(t).catch(() => {});
+    }
+  }
+}
+
+export class PlaybackController {
+  constructor(store, resolver) {
+    this.store = store;
+    this.resolver = resolver;
+    this.listeners = new Set();
+
+    this.audio = typeof Audio !== "undefined" ? new Audio() : null;
+    if (this.audio) {
+      this.audio.preload = "auto";
+      this.audio.playsInline = true;
+      this.audio.setAttribute("playsinline", "");
+      this.audio.setAttribute("webkit-playsinline", "");
+    }
+
+    this.ytPlayer = null;
+    this.ytReadyPromise = null;
+    this.activeMode = "audio"; // "audio" | "youtube-iframe" | "preview"
+    this.activeVideoId = null;
+    this.audioUnlocked = false;
+
+    this.state = {
+      currentTrack: null,
+      queue: [],
+      currentIndex: -1,
+      isPlaying: false,
+      isLoading: false,
+      positionSec: 0,
+      durationSec: 0,
+      shuffle: false,
+      repeatMode: "off", // "off" | "all" | "one"
+      streamBadge: "",
+      error: null,
+      beatEnergy: 0,
+      spectrum: new Array(48).fill(0)
+    };
+
+    this._playToken = 0;
+    this._beatInterval = null;
+    this._ytPollInterval = null;
+    this._beatPhase = 0;
+
+    this._bindAudioEvents();
+    this._bindMediaSession();
+  }
+
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  _emit() {
+    for (const fn of this.listeners) {
+      try { fn(this.state); } catch {}
+    }
+  }
+
+  _setState(patch) {
+    Object.assign(this.state, patch);
+    this._emit();
+  }
+
+  // Call synchronously inside user tap handler to unlock iOS Safari audio!
+  unlockAudioOnGesture() {
+    if (!this.audio || this.audioUnlocked) return;
+    try {
+      this.audio.src = SILENT_WAV_DATA_URI;
+      const p = this.audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          this.audioUnlocked = true;
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  _bindAudioEvents() {
+    if (!this.audio) return;
+    this.audio.addEventListener("playing", () => {
+      if (this.activeMode === "youtube-iframe") return;
+      this._setState({ isPlaying: true, isLoading: false, error: null });
+      this._startBeatLoop();
+      this._updateMediaSessionPosition();
+    });
+    this.audio.addEventListener("pause", () => {
+      if (this.activeMode === "youtube-iframe") return;
+      this._setState({ isPlaying: false });
+      this._stopBeatLoop();
+    });
+    this.audio.addEventListener("waiting", () => {
+      if (this.activeMode === "youtube-iframe") return;
+      this._setState({ isLoading: true });
+    });
+    this.audio.addEventListener("timeupdate", () => {
+      if (this.activeMode === "youtube-iframe") return;
+      const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+      const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0
+        ? this.audio.duration
+        : (this.state.currentTrack?.durationMs || 0) / 1000;
+      this._setState({ positionSec: pos, durationSec: dur });
+      this._updateMediaSessionPosition();
+    });
+    this.audio.addEventListener("ended", () => {
+      if (this.activeMode === "youtube-iframe") return;
+      this._handleTrackEnded();
+    });
+    this.audio.addEventListener("error", () => {
+      if (this.activeMode !== "audio" || !this.state.currentTrack) return;
+      // Seamless cascade: direct M4A failed -> try YouTube IFrame, then Deezer preview
+      if (this.activeVideoId) {
+        this._playViaYouTubeIframe(this.activeVideoId, this._playToken).catch(() => {
+          this._fallbackToPreview();
+        });
+      } else {
+        this._fallbackToPreview();
+      }
+    });
+  }
+
+  _bindMediaSession() {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.setActionHandler("play", () => this.resume());
+      ms.setActionHandler("pause", () => this.pause());
+      ms.setActionHandler("previoustrack", () => this.previous());
+      ms.setActionHandler("nexttrack", () => this.next());
+      ms.setActionHandler("seekto", (d) => {
+        if (typeof d.seekTime === "number") this.seek(d.seekTime);
+      });
+    } catch {}
+  }
+
+  _updateMediaSessionMeta(track) {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !track) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || "PulsePlay",
+        artist: track.artist || "PulsePlay",
+        album: track.album || "PulsePlay",
+        artwork: track.image
+          ? [
+              { src: track.image, sizes: "256x256", type: "image/jpeg" },
+              { src: track.image, sizes: "512x512", type: "image/jpeg" }
+            ]
+          : [{ src: "./icons/icon-512.png", sizes: "512x512", type: "image/png" }]
+      });
+    } catch {}
+  }
+
+  _updateMediaSessionPosition() {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    try {
+      const dur = this.state.durationSec;
+      const pos = Math.min(this.state.positionSec, dur || 0);
+      if (dur > 0 && typeof navigator.mediaSession.setPositionState === "function") {
+        navigator.mediaSession.setPositionState({
+          duration: dur,
+          playbackRate: 1,
+          position: Math.max(0, pos)
+        });
+      }
+    } catch {}
+  }
+
+  async playTrack(track, queue = null) {
+    if (!track) return;
+    this.unlockAudioOnGesture();
+    const nextQueue = Array.isArray(queue) && queue.length > 0 ? queue : [track];
+    let idx = nextQueue.findIndex((t) => t.id === track.id);
+    if (idx < 0) {
+      nextQueue.unshift(track);
+      idx = 0;
+    }
+    this._setState({
+      queue: nextQueue,
+      currentIndex: idx,
+      currentTrack: track,
+      isLoading: true,
+      isPlaying: false,
+      positionSec: 0,
+      durationSec: (track.durationMs || 0) / 1000,
+      error: null,
+      streamBadge: "Resolving..."
+    });
+    await this._loadCurrentTrack();
+  }
+
+  async playQueueAt(index) {
+    if (index < 0 || index >= this.state.queue.length) return;
+    this.unlockAudioOnGesture();
+    const track = this.state.queue[index];
+    this._setState({
+      currentIndex: index,
+      currentTrack: track,
+      isLoading: true,
+      isPlaying: false,
+      positionSec: 0,
+      durationSec: (track.durationMs || 0) / 1000,
+      error: null,
+      streamBadge: "Resolving..."
+    });
+    await this._loadCurrentTrack();
+  }
+
+  addToQueue(track) {
+    if (!track) return;
+    const queue = [...this.state.queue, track];
+    this._setState({ queue });
+  }
+
+  async _loadCurrentTrack() {
+    const token = ++this._playToken;
+    const track = this.state.currentTrack;
+    if (!track) return;
+
+    this._stopYouTube();
+    if (this.audio) {
+      try { this.audio.pause(); } catch {}
+    }
+
+    this.store.recordPlay(track);
+    this._updateMediaSessionMeta(track);
+
+    // Prefetch next 2 tracks in queue
+    const upcoming = this.state.queue.slice(this.state.currentIndex + 1, this.state.currentIndex + 3);
+    if (upcoming.length > 0) this.resolver.prefetchTracks(upcoming);
+
+    try {
+      const resolved = await this.resolver.resolveTrack(track);
+      if (token !== this._playToken) return;
+
+      this.activeVideoId = resolved.videoId || null;
+
+      if (resolved.mode === "audio" && resolved.url && this.audio) {
+        this.activeMode = "audio";
+        this._setState({
+          streamBadge: `HD M4A · ${resolved.bitrateKbps || 128}k`,
+          durationSec: resolved.durationSec || (track.durationMs || 0) / 1000
+        });
+        this.audio.src = resolved.url;
+        this.audio.currentTime = 0;
+        try {
+          await this.audio.play();
+        } catch (err) {
+          if (token !== this._playToken) return;
+          if (err?.name === "NotAllowedError") {
+            this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
+          } else if (this.activeVideoId) {
+            await this._playViaYouTubeIframe(this.activeVideoId, token);
+          } else {
+            this._fallbackToPreview();
+          }
+        }
+      } else if (resolved.mode === "youtube-iframe" && resolved.videoId) {
+        await this._playViaYouTubeIframe(resolved.videoId, token);
+      } else if (resolved.url && this.audio) {
+        this._fallbackToPreview(resolved.url);
+      } else {
+        throw new Error("No playable stream found");
+      }
+    } catch (err) {
+      if (token !== this._playToken) return;
+      if (track.previewUrl && this.audio) {
+        this._fallbackToPreview(track.previewUrl);
+      } else {
+        this._setState({
+          isLoading: false,
+          isPlaying: false,
+          streamBadge: "Error",
+          error: err?.message || "Playback failed"
+        });
+      }
+    }
+  }
+
+  _fallbackToPreview(urlOverride = null) {
+    const url = urlOverride || this.state.currentTrack?.previewUrl;
+    if (!url || !this.audio) {
+      this._setState({ isLoading: false, isPlaying: false, error: "Stream unavailable — try another track" });
+      return;
+    }
+    this.activeMode = "preview";
+    this._setState({ streamBadge: "Deezer Preview", error: null });
+    this.audio.src = url;
+    this.audio.currentTime = 0;
+    this.audio.play().catch(() => {
+      this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
+    });
+  }
+
+  _ensureYouTubeApi() {
+    if (typeof window === "undefined") return Promise.reject(new Error("No window"));
+    if (window.YT && window.YT.Player) return Promise.resolve();
+    if (this.ytReadyPromise) return this.ytReadyPromise;
+
+    this.ytReadyPromise = new Promise((resolve, reject) => {
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        if (typeof prev === "function") prev();
+        resolve();
+      };
+      const s = document.createElement("script");
+      s.src = "https://www.youtube.com/iframe_api";
+      s.async = true;
+      s.onerror = () => reject(new Error("YouTube API unavailable"));
+      document.head.appendChild(s);
+    });
+    return this.ytReadyPromise;
+  }
+
+  async _playViaYouTubeIframe(videoId, token) {
+    this.activeMode = "youtube-iframe";
+    this._setState({ streamBadge: "YouTube Full", isLoading: true, error: null });
+    await this._ensureYouTubeApi();
+    if (token !== this._playToken) return;
+
+    const host = document.getElementById("yt-fallback-host");
+    if (!host) throw new Error("Missing YouTube host");
+
+    if (this.ytPlayer && typeof this.ytPlayer.loadVideoById === "function") {
+      this.ytPlayer.loadVideoById(videoId);
+      this.ytPlayer.playVideo();
+      this._startYtPolling();
+      return;
+    }
+
+    await new Promise((resolve) => {
+      this.ytPlayer = new window.YT.Player(host, {
+        height: "1",
+        width: "1",
+        videoId,
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          playsinline: 1,
+          rel: 0,
+          modestbranding: 1
+        },
+        events: {
+          onReady: (e) => {
+            e.target.playVideo();
+            this._startYtPolling();
+            resolve();
+          },
+          onStateChange: (e) => {
+            if (this.activeMode !== "youtube-iframe") return;
+            const YTState = window.YT?.PlayerState;
+            if (e.data === YTState?.PLAYING) {
+              this._setState({ isPlaying: true, isLoading: false, error: null });
+              this._startBeatLoop();
+            } else if (e.data === YTState?.PAUSED) {
+              this._setState({ isPlaying: false });
+              this._stopBeatLoop();
+            } else if (e.data === YTState?.ENDED) {
+              this._handleTrackEnded();
+            }
+          },
+          onError: () => {
+            if (this.activeMode === "youtube-iframe") {
+              this._fallbackToPreview();
+            }
+          }
+        }
+      });
+    });
+  }
+
+  _startYtPolling() {
+    this._stopYtPolling();
+    this._ytPollInterval = setInterval(() => {
+      if (this.activeMode !== "youtube-iframe" || !this.ytPlayer) return;
+      try {
+        const pos = Number(this.ytPlayer.getCurrentTime?.() || 0);
+        const dur = Number(this.ytPlayer.getDuration?.() || 0);
+        this._setState({ positionSec: pos, durationSec: dur || this.state.durationSec });
+      } catch {}
+    }, 350);
+  }
+
+  _stopYtPolling() {
+    if (this._ytPollInterval) {
+      clearInterval(this._ytPollInterval);
+      this._ytPollInterval = null;
+    }
+  }
+
+  _stopYouTube() {
+    this._stopYtPolling();
+    if (this.ytPlayer && typeof this.ytPlayer.pauseVideo === "function") {
+      try { this.ytPlayer.pauseVideo(); } catch {}
+    }
+  }
+
+  togglePlayPause() {
+    if (!this.state.currentTrack) return;
+    if (this.state.isPlaying) this.pause();
+    else this.resume();
+  }
+
+  pause() {
+    if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
+      try { this.ytPlayer.pauseVideo(); } catch {}
+      this._setState({ isPlaying: false });
+      this._stopBeatLoop();
+      return;
+    }
+    if (this.audio) this.audio.pause();
+  }
+
+  resume() {
+    if (!this.state.currentTrack) return;
+    if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
+      try { this.ytPlayer.playVideo(); } catch {}
+      return;
+    }
+    if (this.audio && this.audio.src) {
+      this.audio.play().catch(() => {});
+    } else {
+      this._loadCurrentTrack();
+    }
+  }
+
+  seek(seconds) {
+    const target = Math.max(0, Math.min(seconds, this.state.durationSec || seconds));
+    if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
+      try { this.ytPlayer.seekTo(target, true); } catch {}
+      this._setState({ positionSec: target });
+      return;
+    }
+    if (this.audio && Number.isFinite(target)) {
+      try { this.audio.currentTime = target; } catch {}
+      this._setState({ positionSec: target });
+      this._updateMediaSessionPosition();
+    }
+  }
+
+  next() {
+    const q = this.state.queue;
+    if (q.length === 0) return;
+    if (this.state.shuffle && q.length > 1) {
+      let rand = Math.floor(Math.random() * q.length);
+      if (rand === this.state.currentIndex) rand = (rand + 1) % q.length;
+      this.playQueueAt(rand);
+      return;
+    }
+    const nextIdx = this.state.currentIndex + 1;
+    if (nextIdx < q.length) {
+      this.playQueueAt(nextIdx);
+    } else if (this.state.repeatMode === "all") {
+      this.playQueueAt(0);
+    } else {
+      this.pause();
+    }
+  }
+
+  previous() {
+    if (this.state.positionSec > 3.5) {
+      this.seek(0);
+      return;
+    }
+    const prevIdx = this.state.currentIndex - 1;
+    if (prevIdx >= 0) {
+      this.playQueueAt(prevIdx);
+    } else if (this.state.repeatMode === "all" && this.state.queue.length > 0) {
+      this.playQueueAt(this.state.queue.length - 1);
+    } else {
+      this.seek(0);
+    }
+  }
+
+  toggleShuffle() {
+    this._setState({ shuffle: !this.state.shuffle });
+  }
+
+  cycleRepeat() {
+    const order = ["off", "all", "one"];
+    const next = order[(order.indexOf(this.state.repeatMode) + 1) % order.length];
+    this._setState({ repeatMode: next });
+  }
+
+  _handleTrackEnded() {
+    if (this.state.repeatMode === "one") {
+      this.seek(0);
+      this.resume();
+    } else {
+      this.next();
+    }
+  }
+
+  _startBeatLoop() {
+    if (this._beatInterval) return;
+    this._beatInterval = setInterval(() => {
+      if (!this.state.isPlaying) return;
+      this._beatPhase += 0.22;
+      const t = this._beatPhase;
+      const kick = Math.pow(0.5 + 0.5 * Math.sin(t * 2.1), 3);
+      const snare = Math.pow(0.5 + 0.5 * Math.cos(t * 1.05), 4) * 0.5;
+      const energy = Math.min(1, kick * 0.8 + snare);
+      const spectrum = new Array(48);
+      for (let i = 0; i < 48; i++) {
+        const band = i / 47;
+        const bass = (1 - band) * kick;
+        const mid = Math.sin(band * Math.PI) * (0.45 + 0.45 * Math.sin(t * 1.7 + i * 0.35));
+        const treb = band * (0.3 + 0.5 * Math.abs(Math.sin(t * 3.2 + i * 0.7)));
+        spectrum[i] = Math.max(0.08, Math.min(1, bass * 0.75 + mid * 0.55 + treb * 0.35));
+      }
+      this._setState({ beatEnergy: energy, spectrum });
+    }, 50);
+  }
+
+  _stopBeatLoop() {
+    if (this._beatInterval) {
+      clearInterval(this._beatInterval);
+      this._beatInterval = null;
+    }
+    this._setState({ beatEnergy: 0, spectrum: new Array(48).fill(0) });
+  }
+}

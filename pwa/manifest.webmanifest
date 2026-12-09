@@ -1,0 +1,26 @@
+{
+  "name": "PulsePlay",
+  "short_name": "PulsePlay",
+  "description": "Standalone beat-reactive music player for iPhone Safari — zero ads, zero sideloading, 12 themes.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#03050d",
+  "theme_color": "#03050d",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
