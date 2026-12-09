@@ -1203,6 +1203,7 @@ mod imp {
         minimize_to_tray: Arc<AtomicBool>,
         shutting_down: Arc<AtomicBool>,
         hidden_in_tray: Cell<bool>,
+        restoring_until: Cell<Option<Instant>>,
         seen_app_window: Cell<bool>,
         shown_tray_hint: Cell<bool>,
         in_menu: Cell<bool>,
@@ -1332,6 +1333,7 @@ mod imp {
             if app.is_null() || IsWindow(app) == 0 {
                 return;
             }
+            self.restoring_until.set(None);
             ShowWindowAsync(app, SW_HIDE);
             self.hidden_in_tray.set(true);
             if from_minimize {
@@ -1345,8 +1347,10 @@ mod imp {
                 return;
             }
             self.hidden_in_tray.set(false);
-            ShowWindowAsync(app, SW_SHOW);
+            self.restoring_until
+                .set(Some(Instant::now() + Duration::from_millis(800)));
             ShowWindowAsync(app, SW_RESTORE);
+            ShowWindowAsync(app, SW_SHOW);
             SetForegroundWindow(app);
         }
 
@@ -1462,8 +1466,18 @@ mod imp {
             let app = self.ensure_app_window();
             let app_alive = !app.is_null() && IsWindow(app) != 0;
 
+            if app_alive && IsIconic(app) == 0 {
+                self.restoring_until.set(None);
+            }
+
+            let restoring = self
+                .restoring_until
+                .get()
+                .is_some_and(|deadline| Instant::now() < deadline);
+
             if self.minimize_to_tray.load(Ordering::Relaxed)
                 && !self.hidden_in_tray.get()
+                && !restoring
                 && app_alive
                 && IsIconic(app) != 0
             {
@@ -1710,6 +1724,7 @@ mod imp {
                     minimize_to_tray,
                     shutting_down: Arc::clone(&stop_bg),
                     hidden_in_tray: Cell::new(false),
+                    restoring_until: Cell::new(None),
                     seen_app_window: Cell::new(false),
                     shown_tray_hint: Cell::new(false),
                     in_menu: Cell::new(false),

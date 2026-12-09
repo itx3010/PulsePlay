@@ -322,6 +322,31 @@ pub fn hex_color_or(raw: &str, fallback: Hsla) -> Hsla {
     fallback
 }
 
+impl ThemePalette {
+    pub fn with_dynamic_accent(mut self, accent: Hsla) -> Self {
+        let vivid = Hsla {
+            a: 1.0,
+            ..accent
+        };
+        self.accent = vivid;
+        self.accent_hover = Hsla {
+            l: (vivid.l + 0.08).min(0.88),
+            a: 1.0,
+            ..vivid
+        };
+        self.accent_tint = Hsla {
+            a: 0.22,
+            ..vivid
+        };
+        self.accent_fg = if vivid.l > 0.62 {
+            c(0x06080dff)
+        } else {
+            c(0xffffffff)
+        };
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +359,17 @@ mod tests {
         assert_eq!(themes.iter().filter(|t| !t.live).count(), 6);
         assert_eq!(theme_by_id("unknown-theme").id, "pulse-coral");
         assert_eq!(theme_by_id("cyber-rain").name, "Cyber Rain");
+    }
+
+    #[test]
+    fn test_with_dynamic_accent_preserves_surface_and_updates_tint() {
+        let base = theme_by_id("pulse-coral");
+        let teal = c(0x14d8c8ff);
+        let adapted = base.with_dynamic_accent(teal);
+        assert_eq!(adapted.bg_panel, base.bg_panel);
+        assert_eq!(adapted.text_primary, base.text_primary);
+        assert_eq!(adapted.accent.h, teal.h);
+        assert!((adapted.accent_tint.a - 0.22).abs() < 0.01);
+        assert!(adapted.accent_hover.l >= adapted.accent.l);
     }
 }

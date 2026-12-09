@@ -72,12 +72,30 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
    `RenderImage` expects premultiplied BGRA pixels; and `Application::run` must register
    `cx.on_window_closed` to call `cx.quit()` when `cx.windows().is_empty()` or closing the window
    leaves the process holding the single-instance mutex.
+7. **`ShowWindowAsync` restore race in GPUI Win32 tray** — `GpuiTrayState::restore_app_window`
+   calls `ShowWindowAsync(SW_RESTORE)` from the tray thread while the GPUI window lives on the
+   main thread. Clearing `hidden_in_tray` immediately lets the 150ms `on_tick` timer observe
+   `IsIconic(app) != 0` before GPUI processes `SW_RESTORE` and immediately re-hide the window.
+   Keep the `restoring_until` grace window (`800ms`, cleared as soon as `IsIconic(app) == 0`).
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — GPUI Phase 5 visual parity & tray restore race fix: added adaptive album-art
+  accent extraction (`extract_album_accent` + `CoverCache::accent_for` in `src/ui/covers.rs`,
+  `ThemePalette::with_dynamic_accent` in `src/ui/theme.rs`) driving the Player Bar waveform/border
+  and full-screen Pulse View ambient glow/visualizer/halo; replaced plain seek bars with a 72-bar
+  GPU-painted deterministic heartbeat waveform scrubber (`generate_heartbeat_profile` +
+  `waveform_slider` in `src/ui/slider.rs`) with live beat boost around the playhead; added
+  space-aware `"Made for you"` sidebar recommendations (`build_sidebar_suggestion_pool` +
+  `sidebar_suggestion_limit` in `src/ui/app.rs`) with `"Tune"` CTA and inline quick-play; and fixed
+  the `ShowWindowAsync` tray restore race in `src/tray.rs` (`restoring_until` guard). Verified
+  `cargo test -j 4` (31/31, 0 Rust warnings), `node --test pwa/tests/pwa.test.mjs` (7/7),
+  `cargo build --release -j 4` (18.45 MB / 17.59 MiB stripped `PulsePlay.exe`), live visual
+  screenshot QA of Home + Live Pulse View, and 3x back-to-back minimize-to-tray + single-instance
+  restore + `WM_CLOSE` exit 0 stress check.
 - **2026-12-10** — GPUI Phase 4 Pulse View, Home/Search parity, About Artist, and Win32 pickers:
   added immersive full-screen Pulse View (`TogglePulseView` via `F` scoped to
   `PulsePlayShell && !PulseTextInput`, cover click in Player Bar and Right Panel, expand button,
