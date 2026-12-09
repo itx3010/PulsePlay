@@ -171,9 +171,34 @@ pub struct RecentTrack {
     #[serde(default)]
     pub artist_id: String,
     #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
     pub image: String,
     #[serde(default)]
+    pub youtube_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
     pub played_at: String,
+}
+
+impl RecentTrack {
+    pub fn to_track(&self) -> Track {
+        Track {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            artist_id: self.artist_id.clone(),
+            album: self.album.clone(),
+            duration_ms: self.duration_ms,
+            image: self.image.clone(),
+            youtube_id: self.youtube_id.clone(),
+            source: self.source.clone(),
+            ..Track::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

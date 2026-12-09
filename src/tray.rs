@@ -1,5 +1,14 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::MediaCommand;
     use std::cell::Cell;
     use std::collections::HashSet;
     use std::ffi::OsStr;
@@ -14,7 +23,7 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE,
-        HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -24,12 +33,14 @@ mod imp {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, CreateProcessW, WaitForSingleObject, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, VK_F11,
+        GetAsyncKeyState, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, INPUT,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, VK_F11, VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
@@ -44,16 +55,15 @@ mod imp {
         PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
         SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, ShowWindowAsync, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-        CREATESTRUCTW,
-        CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GW_OWNER, HICON, HWND_TOP,
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        CREATESTRUCTW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GW_OWNER, HICON,
+        HWND_TOP, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
         SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
         SW_SHOW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
-        WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETICON, WM_TIMER,
-        WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_OVERLAPPED, WS_THICKFRAME,
+        WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETICON,
+        WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_THICKFRAME,
     };
 
     const IDI_PULSEPLAY_ICON: usize = 101;
@@ -67,8 +77,23 @@ mod imp {
     const CMD_TOGGLE_MIN_TO_TRAY: u32 = 1002;
     const CMD_TOGGLE_FS_ON_MAX: u32 = 1004;
     const CMD_EXIT: u32 = 1003;
+    const CMD_MEDIA_PLAY_PAUSE: u32 = 1010;
+    const CMD_MEDIA_NEXT: u32 = 1011;
+    const CMD_MEDIA_PREV: u32 = 1012;
+    const HOTKEY_MEDIA_PLAY_PAUSE: i32 = 1;
+    const HOTKEY_MEDIA_NEXT: i32 = 2;
+    const HOTKEY_MEDIA_PREV: i32 = 3;
+    const HOTKEY_MEDIA_STOP: i32 = 4;
     const WAIT_OBJECT_0: u32 = 0;
     const STARTUP_GRACE: Duration = Duration::from_secs(10);
+
+    pub fn local_hour() -> u32 {
+        unsafe {
+            let mut st: SYSTEMTIME = std::mem::zeroed();
+            GetLocalTime(&mut st);
+            u32::from(st.wHour)
+        }
+    }
 
     unsafe fn is_borderless_fullscreen(hwnd: HWND) -> bool {
         // A maximized window (IsZoomed != 0) still shows the Windows caption bar and overhangs
@@ -1171,9 +1196,51 @@ mod imp {
         seen_app_window: Cell<bool>,
         shown_tray_hint: Cell<bool>,
         in_menu: Cell<bool>,
+        media_tx: mpsc::Sender<MediaCommand>,
     }
 
     impl GpuiTrayState {
+        unsafe fn register_media_hotkeys(&self) {
+            let hwnd = self.tray_hwnd.get();
+            if hwnd.is_null() {
+                return;
+            }
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_MEDIA_PLAY_PAUSE,
+                MOD_NOREPEAT,
+                u32::from(VK_MEDIA_PLAY_PAUSE),
+            );
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_MEDIA_NEXT,
+                MOD_NOREPEAT,
+                u32::from(VK_MEDIA_NEXT_TRACK),
+            );
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_MEDIA_PREV,
+                MOD_NOREPEAT,
+                u32::from(VK_MEDIA_PREV_TRACK),
+            );
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_MEDIA_STOP,
+                MOD_NOREPEAT,
+                u32::from(VK_MEDIA_STOP),
+            );
+        }
+
+        unsafe fn unregister_media_hotkeys(&self) {
+            let hwnd = self.tray_hwnd.get();
+            if hwnd.is_null() {
+                return;
+            }
+            let _ = UnregisterHotKey(hwnd, HOTKEY_MEDIA_PLAY_PAUSE);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_MEDIA_NEXT);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_MEDIA_PREV);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_MEDIA_STOP);
+        }
         unsafe fn add_tray_icon(&self) {
             let hwnd = self.tray_hwnd.get();
             if hwnd.is_null() {
@@ -1309,11 +1376,19 @@ mod imp {
             } else {
                 "Hide to Tray"
             });
+            let label_play = to_wide("Play / Pause");
+            let label_next = to_wide("Next Track");
+            let label_prev = to_wide("Previous Track");
             let label_min = to_wide("Minimize to Tray");
             let label_exit = to_wide("Exit Pulse Play");
 
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SHOW as usize, label_toggle.as_ptr());
             SetMenuDefaultItem(menu, CMD_TOGGLE_SHOW, 0);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CMD_MEDIA_PLAY_PAUSE as usize, label_play.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_MEDIA_NEXT as usize, label_next.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_MEDIA_PREV as usize, label_prev.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(
                 menu,
                 MF_STRING | if min_enabled { MF_CHECKED } else { MF_UNCHECKED },
@@ -1342,6 +1417,15 @@ mod imp {
 
             match cmd {
                 CMD_TOGGLE_SHOW => self.toggle_app_visibility(),
+                CMD_MEDIA_PLAY_PAUSE => {
+                    let _ = self.media_tx.send(MediaCommand::PlayPause);
+                }
+                CMD_MEDIA_NEXT => {
+                    let _ = self.media_tx.send(MediaCommand::Next);
+                }
+                CMD_MEDIA_PREV => {
+                    let _ = self.media_tx.send(MediaCommand::Prev);
+                }
                 CMD_TOGGLE_MIN_TO_TRAY => {
                     let next = !self.minimize_to_tray.load(Ordering::Relaxed);
                     self.minimize_to_tray.store(next, Ordering::Relaxed);
@@ -1390,6 +1474,7 @@ mod imp {
             if !hwnd.is_null() {
                 KillTimer(hwnd, TIMER_POLL_ID);
             }
+            self.unregister_media_hotkeys();
             self.remove_tray_icon();
 
             if !self.shutting_down.load(Ordering::SeqCst) {
@@ -1413,6 +1498,19 @@ mod imp {
             }
 
             match msg {
+                WM_HOTKEY => {
+                    let cmd = match wp as i32 {
+                        HOTKEY_MEDIA_PLAY_PAUSE => Some(MediaCommand::PlayPause),
+                        HOTKEY_MEDIA_NEXT => Some(MediaCommand::Next),
+                        HOTKEY_MEDIA_PREV => Some(MediaCommand::Prev),
+                        HOTKEY_MEDIA_STOP => Some(MediaCommand::Stop),
+                        _ => None,
+                    };
+                    if let Some(c) = cmd {
+                        let _ = self.media_tx.send(c);
+                    }
+                    0
+                }
                 WM_TIMER if wp == TIMER_POLL_ID => {
                     self.on_tick();
                     0
@@ -1442,6 +1540,7 @@ mod imp {
                     0
                 }
                 WM_DESTROY => {
+                    self.unregister_media_hotkeys();
                     self.remove_tray_icon();
                     self.tray_hwnd.set(null_mut());
                     PostQuitMessage(0);
@@ -1532,7 +1631,10 @@ mod imp {
         }
     }
 
-    pub fn start_gpui_tray(minimize_to_tray: Arc<AtomicBool>) -> GpuiTrayHandle {
+    pub fn start_gpui_tray(
+        minimize_to_tray: Arc<AtomicBool>,
+        media_tx: mpsc::Sender<MediaCommand>,
+    ) -> GpuiTrayHandle {
         let tray_hwnd_slot = Arc::new(AtomicIsize::new(0));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -1601,6 +1703,7 @@ mod imp {
                     seen_app_window: Cell::new(false),
                     shown_tray_hint: Cell::new(false),
                     in_menu: Cell::new(false),
+                    media_tx,
                 });
 
                 let title = to_wide("Pulse Play Tray");
@@ -1635,6 +1738,7 @@ mod imp {
                 }
 
                 state.add_tray_icon();
+                state.register_media_hotkeys();
                 SetTimer(tray_hwnd, TIMER_POLL_ID, 150, None);
 
                 let mut msg: MSG = std::mem::zeroed();
@@ -1671,8 +1775,8 @@ pub fn validate_external_oauth_url(raw: &str) -> Result<String, String> {
 
 #[cfg(windows)]
 pub use imp::{
-    acquire_single_instance, open_external_url, run_desktop_host, show_error_box, start_gpui_tray,
-    SingleInstanceGuard,
+    acquire_single_instance, local_hour, open_external_url, run_desktop_host, show_error_box,
+    start_gpui_tray, SingleInstanceGuard,
 };
 
 #[cfg(not(windows))]
@@ -1692,7 +1796,19 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 #[cfg(not(windows))]
-pub fn start_gpui_tray(_minimize_to_tray: std::sync::Arc<std::sync::atomic::AtomicBool>) -> GpuiTrayHandle {
+pub fn local_hour() -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 3600) % 24) as u32
+}
+
+#[cfg(not(windows))]
+pub fn start_gpui_tray(
+    _minimize_to_tray: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _media_tx: std::sync::mpsc::Sender<MediaCommand>,
+) -> GpuiTrayHandle {
     GpuiTrayHandle
 }
 

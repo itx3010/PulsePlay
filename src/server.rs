@@ -925,7 +925,11 @@ async fn handle_history_record(
                     title: track.title,
                     artist: track.artist,
                     artist_id: track.artist_id,
+                    album: track.album,
+                    duration_ms: track.duration_ms,
                     image: track.image,
+                    youtube_id: track.youtube_id,
+                    source: track.source,
                     played_at: iso_now(),
                 },
             );
