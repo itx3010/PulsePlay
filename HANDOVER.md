@@ -14,12 +14,14 @@ Four self-contained clients share the same product concept and 12 themes (6 live
 static) while storing all personal user data locally:
 
 - **Windows desktop (`src/`, `web/`, `build.rs`, `Cargo.toml`)** — single native Rust binary
-  (`PulsePlay.exe`) using `axum` + `tokio` + `reqwest` + `windows-sys`. Serves `web/` on loopback
-  (`127.0.0.1:43821`, override via `PULSEPLAY_PORT`), launches a Chromium `--app` window with Win32
-  single-instance mutex and Minimize-to-Tray (`src/tray.rs`), resolves audio from a local folder or
-  InnerTube/`yt-dlp` (`src/audio.rs`), queries Deezer catalog (`src/catalog.rs`), imports Spotify
-  links/CSV/GDPR JSON/PKCE OAuth (`src/spotify.rs`), and persists settings/playlists/caches in
-  gitignored `data/` (`src/store.rs`).
+  (`PulsePlay.exe`) using `gpui 0.2.2` + `rodio 0.23.0` + `axum` + `tokio` + `reqwest` + `windows-sys`.
+  Launches a native GPU-accelerated GPUI desktop window (`src/ui/`) backed by native Rust audio
+  playback (`src/native_audio.rs`) while keeping the loopback Axum server (`127.0.0.1:43821`,
+  override via `PULSEPLAY_PORT`) active for Spotify OAuth `/callback`, `--server-only`, and legacy
+  Chromium `--web` mode (`src/tray.rs`). Resolves audio from a local folder or InnerTube/`yt-dlp`
+  (`src/audio.rs`), queries Deezer catalog (`src/catalog.rs`), imports Spotify links/CSV/GDPR
+  JSON/PKCE OAuth (`src/spotify.rs`), and persists settings/playlists/caches in gitignored `data/`
+  (`src/store.rs`, `src/library_ops.rs`).
 - **Safari PWA (`pwa/`)** — zero-server static web app deployed to GitHub Pages
   (`.github/workflows/pages-pwa.yml`). Modular ES modules in `pwa/js/` (`app.js`, `audio.js`,
   `deezer.js`, `spotify.js`, `store.js`, `themes.js`), tested with Node's built-in test runner
@@ -42,6 +44,9 @@ Each of these was a choice. Read the reason before reversing one. Add the date a
 2. **2026-12-09 (Alex)** — Installed `groundwork` v0.19.0 for repo rules, Claude Code hooks,
    `.githooks/`, worktree scaffolding, UI/security/performance rules, and `relay-handoff`.
    Kept existing `.github/workflows/` untouched (GitHub-hosted runners on `itx3010/PulsePlay`).
+3. **2026-12-09 (Alex)** — Migrated Windows desktop UI from Chromium `--app` web shell to a native
+   GPU-rendered GPUI (`gpui 0.2.2`) app with native Rust audio (`rodio 0.23.0`), phased 1:1 with
+   the existing web layout while keeping `web/`, `--server-only`, and `--web` intact.
 
 ## 4. Traps
 
@@ -60,12 +65,24 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 5. **No self-hosted `active-server` runner on `itx3010/PulsePlay`** — Existing workflows target
    GitHub-hosted runners (`ubuntu-latest` / `macos-latest`). Do not add `groundwork --ops`
    workflows pointing at `active-server` unless a self-hosted runner is registered on the repo.
+6. **GPUI 0.2.2 on Windows traps** — Disable `gpui`'s default `windows-manifest` feature in
+   `Cargo.toml` so it does not clash with `winresource` in `build.rs`, AND embed the PerMonitorV2 +
+   `Microsoft.Windows.Common-Controls` 6.0.0.0 manifest via `res.set_manifest(...)` in `build.rs`
+   (otherwise `comctl32.dll` v5.82 loads without `TaskDialogIndirect` and exits `0xc0000139`);
+   `RenderImage` expects premultiplied BGRA pixels; and `Application::run` must register
+   `cx.on_window_closed` to call `cx.quit()` when `cx.windows().is_empty()` or closing the window
+   leaves the process holding the single-instance mutex.
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-09** — Transferred Windows desktop UI to native GPUI (`gpui 0.2.2`) + native Rust
+  audio (`rodio 0.23.0`) in Phase 1 (`src/native_audio.rs`, `src/library_ops.rs`, `src/ui/*`),
+  keeping `web/`, `--server-only`, and `--web` fallback intact. Includes all 12 theme palettes,
+  Home/Search/Liked/Playlist/Artist/Album/Station/Settings views, playlist & queue CRUD, cover art
+  LRU cache, keyboard shortcuts, and clean `on_window_closed` shutdown.
 - **2026-12-09** — Installed `groundwork` v0.19.0 (`CLAUDE.md`, `AGENTS.md`, `HANDOVER.md`,
   `NEXT_STEPS.md`, `.claude/` hooks/rules/skills, `.githooks/`, `.agents/rules/`,
   `scripts/new-worktree.mjs`, `.gitattributes`), added `relay-handoff` skill and relay rules, and

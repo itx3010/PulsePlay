@@ -2,11 +2,14 @@
 
 mod audio;
 mod catalog;
+mod library_ops;
 mod models;
+mod native_audio;
 mod server;
 mod spotify;
 mod store;
 mod tray;
+mod ui;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -48,6 +51,7 @@ fn resolve_port() -> u16 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let server_only = args.iter().any(|a| a == "--server-only");
+    let web_mode = args.iter().any(|a| a == "--web");
     let port = resolve_port();
     let root_dir = find_root_dir();
 
@@ -99,12 +103,73 @@ fn main() {
         return;
     }
 
-    // Desktop mode: single-instance mutex (second launch restores existing tray window)
     let single_guard = match tray::acquire_single_instance() {
         Some(g) => g,
         None => return,
     };
 
+    if web_mode {
+        run_web_desktop(root_dir, port, single_guard);
+        return;
+    }
+
+    run_gpui_desktop(root_dir, port, single_guard);
+}
+
+fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Arc::new(rt),
+        Err(e) => {
+            drop(single_guard);
+            tray::show_error_box(&format!("Pulse Play failed to start runtime:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let state = match server::AppState::new(&root_dir, port) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(single_guard);
+            tray::show_error_box(&format!("Pulse Play failed to start:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let audio_warm = Arc::clone(&state.audio);
+    rt.spawn(async move {
+        let _ = audio_warm.check_yt_dlp().await;
+    });
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_server = Arc::clone(&state);
+    let server_handle = rt.spawn(async move {
+        let router = server::build_router(state_server);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        }
+    });
+
+    ui::launch_gpui_desktop(state, Arc::clone(&rt));
+
+    let _ = stop_tx.send(());
+    rt.block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    });
+    if let Ok(owned_rt) = Arc::try_unwrap(rt) {
+        owned_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+    drop(single_guard);
+}
+
+fn run_web_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -158,7 +223,6 @@ fn main() {
 
             let _ = shutdown_rx.await;
             let _ = stop_tx.send(());
-            // Bound graceful drain to 2s so open audio streams/keep-alive sockets never hang exit.
             let _ = tokio::time::timeout(Duration::from_secs(2), serve_handle).await;
         });
 

@@ -13,15 +13,23 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+image = { version = "0.25.1", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rodio = "0.23.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+smallvec = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
+unicode-segmentation = "1"
 url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

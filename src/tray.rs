@@ -1071,7 +1071,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{acquire_single_instance, run_desktop_host, show_error_box};
+pub use imp::{acquire_single_instance, run_desktop_host, show_error_box, SingleInstanceGuard};
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
