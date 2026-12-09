@@ -171,6 +171,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/import/url", post(handle_import_url))
         .route("/api/import/tracks", post(handle_import_tracks))
         .route("/api/import/file", post(handle_import_file))
+        .route("/api/playlist/create", post(handle_playlist_create))
+        .route("/api/playlist/add-track", post(handle_playlist_add_track))
+        .route("/api/playlist/remove-track", post(handle_playlist_remove_track))
         .route("/api/playlist/delete", post(handle_playlist_delete))
         .route("/api/discover", get(handle_home_feed))
         .route("/api/home-feed", get(handle_home_feed))
@@ -566,6 +569,183 @@ async fn handle_import_file(
         }
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct CreatePlaylistBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    track: Option<Track>,
+}
+
+async fn handle_playlist_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreatePlaylistBody>,
+) -> Response {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Playlist name is required.");
+    }
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(lib) => lib,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    // If creating while adding a track and a playlist with the same name exists, add to it instead of duplicating.
+    if let Some(track) = body.track.clone() {
+        let lower = name.to_lowercase();
+        if let Some(existing) = library
+            .playlists
+            .iter_mut()
+            .find(|p| p.name.trim().to_lowercase() == lower)
+        {
+            let mut added = false;
+            if !track.id.is_empty() && !existing.tracks.iter().any(|t| t.id == track.id) {
+                if existing.image.is_empty() && !track.image.is_empty() {
+                    existing.image = track.image.clone();
+                }
+                existing.tracks.insert(0, track);
+                added = true;
+            }
+            let pl_clone = existing.clone();
+            if let Err(e) = state.store.write("library.json", &library) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            return json_ok(json!({
+                "ok": true,
+                "created": false,
+                "added": added,
+                "playlist": pl_clone,
+                "library": library
+            }));
+        }
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut tracks = Vec::new();
+    let mut image = String::new();
+    if let Some(track) = body.track {
+        if !track.image.is_empty() {
+            image = track.image.clone();
+        }
+        tracks.push(track);
+    }
+
+    let playlist = Playlist {
+        id: format!("pl_custom_{now_ms}_{}", library.playlists.len()),
+        name,
+        description: body.description.trim().to_string(),
+        owner: "PulsePlay".to_string(),
+        image,
+        origin: "custom".to_string(),
+        tracks,
+    };
+    library.playlists.insert(0, playlist.clone());
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({
+        "ok": true,
+        "created": true,
+        "added": !playlist.tracks.is_empty(),
+        "playlist": playlist,
+        "library": library
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddTrackToPlaylistBody {
+    #[serde(default)]
+    playlist_id: String,
+    track: Track,
+}
+
+async fn handle_playlist_add_track(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AddTrackToPlaylistBody>,
+) -> Response {
+    if body.playlist_id.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "playlistId is required.");
+    }
+    if body.track.title.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Track title is required.");
+    }
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(lib) => lib,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let Some(pl) = library.playlists.iter_mut().find(|p| p.id == body.playlist_id) else {
+        return json_err(StatusCode::NOT_FOUND, "Playlist not found.");
+    };
+
+    let mut track = body.track;
+    if track.id.trim().is_empty() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        track.id = format!("tr_{now_ms}");
+    }
+
+    let already = pl.tracks.iter().any(|t| t.id == track.id);
+    if !already {
+        if pl.image.is_empty() && !track.image.is_empty() {
+            pl.image = track.image.clone();
+        }
+        pl.tracks.insert(0, track);
+    }
+    let pl_clone = pl.clone();
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({
+        "ok": true,
+        "added": !already,
+        "playlist": pl_clone,
+        "library": library
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RemoveTrackFromPlaylistBody {
+    #[serde(default)]
+    playlist_id: String,
+    #[serde(default)]
+    track_id: String,
+}
+
+async fn handle_playlist_remove_track(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RemoveTrackFromPlaylistBody>,
+) -> Response {
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(lib) => lib,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let Some(pl) = library.playlists.iter_mut().find(|p| p.id == body.playlist_id) else {
+        return json_err(StatusCode::NOT_FOUND, "Playlist not found.");
+    };
+    pl.tracks.retain(|t| t.id != body.track_id);
+    let pl_clone = pl.clone();
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({
+        "ok": true,
+        "playlist": pl_clone,
+        "library": library
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1367,5 +1547,26 @@ mod tests {
         assert_eq!(playlists[0].tracks[0].title, "Blinding Lights");
         assert_eq!(playlists[0].tracks[0].artist, "The Weeknd");
         assert_eq!(playlists[0].tracks[0].duration_ms, 200040);
+    }
+
+    #[test]
+    fn test_custom_playlist_prepend_and_dedupe_model() {
+        let mut pl = Playlist {
+            id: "pl_custom_1".to_string(),
+            name: "Night Drive".to_string(),
+            origin: "custom".to_string(),
+            ..Default::default()
+        };
+        let t1 = Track { id: "dz_1".to_string(), title: "First".to_string(), artist: "A".to_string(), ..Default::default() };
+        let t2 = Track { id: "dz_2".to_string(), title: "Second".to_string(), artist: "B".to_string(), ..Default::default() };
+        pl.tracks.insert(0, t1.clone());
+        if !pl.tracks.iter().any(|x| x.id == t2.id) {
+            pl.tracks.insert(0, t2.clone());
+        }
+        assert_eq!(pl.tracks.len(), 2);
+        assert_eq!(pl.tracks[0].id, "dz_2");
+        pl.tracks.retain(|x| x.id != "dz_2");
+        assert_eq!(pl.tracks.len(), 1);
+        assert_eq!(pl.tracks[0].id, "dz_1");
     }
 }

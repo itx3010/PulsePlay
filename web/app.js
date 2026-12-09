@@ -675,6 +675,213 @@ function enqueueTrack(track) {
     toast(`Added "${track.title}" to queue`);
 }
 
+const plModal = document.getElementById('playlist-modal');
+const plModalTitle = document.getElementById('pl-modal-title');
+const plModalBody = document.getElementById('pl-modal-body');
+
+function closePlaylistModal() {
+    plModal?.classList.add('hidden');
+}
+
+function refreshAfterPlaylistChange() {
+    renderSidebar();
+    if (state.view === 'playlist' || state.view === 'home') {
+        renderView();
+    }
+}
+
+function openCreatePlaylistModal() {
+    if (!plModal || !plModalBody) return;
+    plModalTitle.textContent = 'Create Playlist';
+    plModalBody.textContent = '';
+
+    const nameInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: 'Playlist name (e.g. Late Night Drive)',
+        maxlength: '80',
+    });
+    const descInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: 'Description (optional)',
+        maxlength: '160',
+    });
+    const submitBtn = el('button', {
+        className: 'btn primary',
+        type: 'submit',
+        text: 'Create Playlist',
+    });
+    const cancelBtn = el('button', {
+        className: 'btn ghost',
+        type: 'button',
+        text: 'Cancel',
+        onclick: closePlaylistModal,
+    });
+
+    const form = el(
+        'form',
+        {
+            style: 'display:flex;flex-direction:column;gap:10px;',
+            onsubmit: async (ev) => {
+                ev.preventDefault();
+                const name = nameInput.value.trim();
+                if (!name) {
+                    toast('Enter a playlist name.', true);
+                    nameInput.focus();
+                    return;
+                }
+                submitBtn.disabled = true;
+                try {
+                    const res = await api('/api/playlist/create', {
+                        method: 'POST',
+                        body: JSON.stringify({ name, description: descInput.value.trim() }),
+                    });
+                    state.library = res.library;
+                    closePlaylistModal();
+                    renderSidebar();
+                    if (res.playlist?.id) navigate('playlist', res.playlist.id);
+                    toast(`Created "${name}"`);
+                } catch (err) {
+                    toast(err.message || 'Could not create playlist.', true);
+                    submitBtn.disabled = false;
+                }
+            },
+        },
+        nameInput,
+        descInput,
+        el('div', { className: 'row-btns', style: 'justify-content:flex-end;margin-top:4px;' }, cancelBtn, submitBtn)
+    );
+
+    plModalBody.appendChild(form);
+    plModal.classList.remove('hidden');
+    requestAnimationFrame(() => nameInput.focus());
+}
+
+function openAddToPlaylistModal(track) {
+    if (!track || !plModal || !plModalBody) return;
+    plModalTitle.textContent = 'Add to Playlist';
+    plModalBody.textContent = '';
+
+    const thumb = track.image
+        ? el('img', { src: track.image, alt: '' })
+        : el('div', { className: 'pl-track-ph', text: (track.title || '?').slice(0, 2).toUpperCase() });
+
+    const queueActionBtn = el('button', {
+        className: 'btn ghost',
+        type: 'button',
+        style: 'padding:6px 11px;font-size:12px;flex-shrink:0;',
+        text: 'Add to Queue',
+        onclick: () => {
+            enqueueTrack(track);
+            closePlaylistModal();
+        },
+    });
+
+    plModalBody.appendChild(
+        el(
+            'div',
+            { className: 'pl-track-preview' },
+            thumb,
+            el('div', { className: 'pl-track-meta' }, el('strong', { text: track.title || 'Untitled' }), el('span', { text: track.artist || 'Unknown Artist' })),
+            queueActionBtn
+        )
+    );
+
+    const playlists = state.library.playlists || [];
+    if (playlists.length > 0) {
+        plModalBody.appendChild(el('div', { className: 'pl-section-label', text: 'Your Playlists' }));
+        const listEl = el('div', { className: 'pl-list' });
+        for (const pl of playlists) {
+            const alreadyIn = (pl.tracks || []).some((x) => x.id === track.id);
+            const cover = pl.image
+                ? el('img', { src: pl.image, alt: '', style: 'width:34px;height:34px;border-radius:6px;object-fit:cover;flex-shrink:0;' })
+                : el('div', { className: 'pl-track-ph', style: 'width:34px;height:34px;font-size:11px;', text: (pl.name || 'PL').slice(0, 2).toUpperCase() });
+
+            listEl.appendChild(
+                el(
+                    'button',
+                    {
+                        className: `pl-pick-row${alreadyIn ? ' added' : ''}`,
+                        type: 'button',
+                        onclick: async () => {
+                            try {
+                                const res = await api('/api/playlist/add-track', {
+                                    method: 'POST',
+                                    body: JSON.stringify({ playlistId: pl.id, track }),
+                                });
+                                state.library = res.library;
+                                closePlaylistModal();
+                                refreshAfterPlaylistChange();
+                                toast(res.added ? `Added "${track.title}" to "${pl.name}"` : `"${track.title}" is already in "${pl.name}"`);
+                            } catch (err) {
+                                toast(err.message || 'Could not add song to playlist.', true);
+                            }
+                        },
+                    },
+                    cover,
+                    el(
+                        'div',
+                        { className: 'pl-track-meta' },
+                        el('strong', { text: pl.name }),
+                        el('span', { text: `${(pl.tracks || []).length} songs` })
+                    ),
+                    el('span', { className: 'pl-pick-status', text: alreadyIn ? 'Added' : '+ Add' })
+                )
+            );
+        }
+        plModalBody.appendChild(listEl);
+    }
+
+    plModalBody.appendChild(el('div', { className: 'pl-section-label', text: 'Or Create New Playlist' }));
+    const newInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: 'New playlist name...',
+        maxlength: '80',
+    });
+    const createBtn = el('button', {
+        className: 'btn primary',
+        type: 'submit',
+        style: 'white-space:nowrap;',
+        text: 'Create & Add',
+    });
+    const createForm = el(
+        'form',
+        {
+            className: 'pl-create-row',
+            onsubmit: async (ev) => {
+                ev.preventDefault();
+                const name = newInput.value.trim();
+                if (!name) {
+                    toast('Enter a playlist name.', true);
+                    newInput.focus();
+                    return;
+                }
+                createBtn.disabled = true;
+                try {
+                    const res = await api('/api/playlist/create', {
+                        method: 'POST',
+                        body: JSON.stringify({ name, track }),
+                    });
+                    state.library = res.library;
+                    closePlaylistModal();
+                    refreshAfterPlaylistChange();
+                    toast(res.added ? `Added "${track.title}" to "${res.playlist?.name || name}"` : `"${track.title}" is already in "${res.playlist?.name || name}"`);
+                } catch (err) {
+                    toast(err.message || 'Could not create playlist.', true);
+                    createBtn.disabled = false;
+                }
+            },
+        },
+        newInput,
+        createBtn
+    );
+    plModalBody.appendChild(createForm);
+    plModal.classList.remove('hidden');
+    if (playlists.length === 0) requestAnimationFrame(() => newInput.focus());
+}
+
 function playNext() {
     if (state.queue.length === 0) return;
     if (state.repeat) {
@@ -1056,8 +1263,9 @@ function buildAlbumCard(album) {
     );
 }
 
-function buildTrackTable(tracks, compact = false) {
+function buildTrackTable(tracks, compact = false, opts = {}) {
     const activeId = currentTrack()?.id || '';
+    const removePlaylistId = opts.playlistId || '';
     const table = el('table', { className: 'track-table' });
     if (!compact) {
         table.appendChild(
@@ -1099,19 +1307,45 @@ function buildTrackTable(tracks, compact = false) {
             svgHeart(15, liked)
         );
 
-        const queueBtn = el(
+        const addPlBtn = el(
             'button',
             {
                 className: 'icon-btn sm',
                 type: 'button',
-                title: 'Add to Queue',
+                title: 'Add to Playlist',
                 onclick: (ev) => {
                     ev.stopPropagation();
-                    enqueueTrack(t);
+                    openAddToPlaylistModal(t);
                 },
             },
             '+'
         );
+
+        const removeBtn = removePlaylistId
+            ? el(
+                  'button',
+                  {
+                      className: 'icon-btn sm',
+                      type: 'button',
+                      title: 'Remove from Playlist',
+                      onclick: async (ev) => {
+                          ev.stopPropagation();
+                          try {
+                              const res = await api('/api/playlist/remove-track', {
+                                  method: 'POST',
+                                  body: JSON.stringify({ playlistId: removePlaylistId, trackId: t.id }),
+                              });
+                              state.library = res.library;
+                              refreshAfterPlaylistChange();
+                              toast(`Removed "${t.title}" from playlist`);
+                          } catch (err) {
+                              toast(err.message || 'Could not remove track.', true);
+                          }
+                      },
+                  },
+                  '×'
+              )
+            : null;
 
         const artistBtn = el('button', {
             className: 'artist-inline-btn',
@@ -1160,7 +1394,7 @@ function buildTrackTable(tracks, compact = false) {
                 )
             ),
             !compact ? el('td', { className: 'tr-album', title: t.album || '', text: t.album || '—' }) : null,
-            el('td', { className: 'tr-actions' }, heartBtn, queueBtn),
+            el('td', { className: 'tr-actions' }, heartBtn, addPlBtn, removeBtn),
             el('td', { className: 'num', text: t.durationMs ? formatMs(t.durationMs) : '—' })
         );
         tbody.appendChild(row);
@@ -1814,12 +2048,12 @@ function renderPlaylistView(playlist) {
                 'div',
                 { className: 'empty-box' },
                 el('h3', { text: isLiked ? 'No Liked Songs yet' : 'This playlist is empty' }),
-                el('p', { text: isLiked ? 'Heart any song while searching, or open Import Spotify and paste Ctrl+A -> Ctrl+C from your Spotify Liked Songs.' : 'Add tracks via Import Spotify.' })
+                el('p', { text: isLiked ? 'Heart any song while searching, or open Import and paste your Spotify Liked Songs.' : 'Click + on any song to add it to this playlist, or import from Spotify.' })
             )
         );
         return;
     }
-    viewRoot.appendChild(buildTrackTable(tracks));
+    viewRoot.appendChild(buildTrackTable(tracks, false, { playlistId: isLiked ? '' : playlist.id }));
 }
 
 function renderArtistView() {
@@ -2451,9 +2685,18 @@ document.getElementById('btn-brand-home').addEventListener('click', () => naviga
 document.getElementById('btn-home-round').addEventListener('click', () => navigate('home'));
 document.getElementById('btn-nav-liked').addEventListener('click', () => navigate('liked'));
 document.getElementById('btn-topbar-import').addEventListener('click', () => navigate('import'));
-document.getElementById('btn-lib-import').addEventListener('click', () => navigate('import'));
+document.getElementById('btn-lib-create').addEventListener('click', openCreatePlaylistModal);
 document.getElementById('btn-topbar-themes').addEventListener('click', () => navigate('themes'));
 document.getElementById('btn-sync-quick').addEventListener('click', syncSpotifyAccount);
+document.getElementById('btn-pl-modal-close')?.addEventListener('click', closePlaylistModal);
+plModal?.addEventListener('click', (ev) => {
+    if (ev.target === plModal) closePlaylistModal();
+});
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && plModal && !plModal.classList.contains('hidden')) {
+        closePlaylistModal();
+    }
+});
 
 document.getElementById('tab-nowplaying').addEventListener('click', () => setRightPanel(true, 'nowplaying'));
 document.getElementById('tab-queue').addEventListener('click', () => setRightPanel(true, 'queue'));
@@ -2474,6 +2717,10 @@ document.getElementById('np-artist').addEventListener('click', () => {
 document.getElementById('btn-np-like').addEventListener('click', () => {
     const t = currentTrack();
     if (t) toggleLikeTrack(t);
+});
+document.getElementById('btn-np-add-pl')?.addEventListener('click', () => {
+    const t = currentTrack();
+    if (t) openAddToPlaylistModal(t);
 });
 
 let searchDebounce = null;
