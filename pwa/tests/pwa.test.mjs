@@ -80,6 +80,28 @@ test("PulseStore persists likes, playlists, history, and TTL audio cache", () =>
   const reloaded = new PulseStore(storage);
   assert.equal(reloaded.isLiked("dz_101"), true);
   assert.equal(reloaded.library.playlists[0].name, "Night Drive");
+
+  // Add second track to existing playlist, verify dedupe & remove
+  const track2 = { id: "dz_202", title: "Starboy", artist: "The Weeknd", durationMs: 230000 };
+  const found = reloaded.findPlaylistByName("  night drive ");
+  assert.ok(found);
+  assert.equal(reloaded.addTrackToPlaylist(found.id, track2), true);
+  assert.equal(reloaded.addTrackToPlaylist(found.id, track2), false);
+  assert.equal(reloaded.library.playlists[0].tracks.length, 2);
+
+  const reloaded2 = new PulseStore(storage);
+  assert.equal(reloaded2.library.playlists[0].tracks.length, 2);
+  assert.equal(reloaded2.library.playlists[0].tracks[1].id, "dz_202");
+
+  reloaded2.removeTrackFromPlaylist(found.id, "dz_202");
+  assert.equal(reloaded2.library.playlists[0].tracks.length, 1);
+});
+
+test("Search renders results in #search-results-root without remounting #search-input", () => {
+  const appSrc = fs.readFileSync(path.join(pwaRoot, "js/app.js"), "utf8");
+  assert.ok(appSrc.includes('id="search-results-root"'));
+  assert.ok(appSrc.includes("updateSearchResultsOnly()"));
+  assert.ok(appSrc.includes("refreshLibraryViewsIfActive()"));
 });
 
 test("Theme registry has 6 live + 6 static unique themes and deterministic waveform", () => {

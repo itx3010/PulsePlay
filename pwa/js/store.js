@@ -150,12 +150,23 @@ export class PulseStore {
     return normalized;
   }
 
+  findPlaylistByName(name) {
+    const target = String(name || "").trim().toLowerCase();
+    if (!target) return null;
+    return this.library.playlists.find((p) => String(p.name || "").trim().toLowerCase() === target) || null;
+  }
+
   addTrackToPlaylist(playlistId, track) {
     const pl = this.library.playlists.find((p) => p.id === playlistId);
     if (!pl || !track) return false;
-    if (!pl.tracks.some((t) => t.id === track.id)) {
-      pl.tracks.push({ ...track });
-      if (!pl.image && track.image) pl.image = track.image;
+    if (!Array.isArray(pl.tracks)) pl.tracks = [];
+    const normalizedTrack = {
+      ...track,
+      id: track.id || `tr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    };
+    if (!pl.tracks.some((t) => t.id === normalizedTrack.id)) {
+      pl.tracks.push(normalizedTrack);
+      if (!pl.image && normalizedTrack.image) pl.image = normalizedTrack.image;
       this._save(STORAGE_KEYS.library, this.library);
       this._notify();
       return true;

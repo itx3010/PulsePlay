@@ -31,6 +31,8 @@ const state = {
   searchResults: null,
   searchLoading: false,
   searchDebounce: null,
+  searchRequestId: 0,
+  pendingPlaylistTrack: null,
   nowPlayingOpen: false,
   currentWaveformTrackId: null,
   isScrubbing: false
@@ -164,9 +166,10 @@ function registerTracks(listKey, tracks) {
   }
 }
 
-function renderTrackListHtml(tracks, listKey) {
+function renderTrackListHtml(tracks, listKey, opts = {}) {
   registerTracks(listKey, tracks);
   const currentId = playback.state.currentTrack?.id;
+  const removePlId = opts.removePlaylistId || "";
   return `<div class="track-list" data-list-key="${esc(listKey)}">
     ${tracks.map((t) => {
       const liked = store.isLiked(t.id);
@@ -182,7 +185,9 @@ function renderTrackListHtml(tracks, listKey) {
           <div class="track-right">
             <span class="track-dur">${fmtDurationMs(t.durationMs)}</span>
             <button type="button" class="icon-btn sm ${liked ? "liked" : ""}" data-like-track="${esc(t.id)}" aria-label="Like track">${SVG_HEART}</button>
-            <button type="button" class="icon-btn sm" data-add-pl="${esc(t.id)}" aria-label="Add to playlist">${SVG_PLUS}</button>
+            ${removePlId
+              ? `<button type="button" class="icon-btn sm" data-remove-pl-track="${esc(t.id)}" data-remove-pl-id="${esc(removePlId)}" aria-label="Remove from playlist">×</button>`
+              : `<button type="button" class="icon-btn sm" data-add-pl="${esc(t.id)}" aria-label="Add to playlist">${SVG_PLUS}</button>`}
           </div>
         </div>
       `;
@@ -303,14 +308,13 @@ function renderHome() {
   `;
 }
 
-function renderSearch() {
+function buildSearchResultsHtml() {
   const q = state.searchQuery;
   const res = state.searchResults;
-  let body = "";
 
   if (!q.trim()) {
     const suggestions = ["Amr Diab", "AL SHAMI", "The Weeknd", "Siilawy", "Cairokee", "Billie Eilish", "Sherine", "Drake"];
-    body = `
+    return `
       <div class="section-head"><h2>Quick Searches</h2><span>Tap to explore</span></div>
       <div class="chip-row" style="flex-wrap:wrap;overflow:visible;">
         ${suggestions.map((s) => `<button type="button" class="chip" data-quick-search="${esc(s)}">${esc(s)}</button>`).join("")}
@@ -320,71 +324,103 @@ function renderSearch() {
         <p>Find songs, Arab &amp; Global artists, albums — or fallback directly to YouTube Audio.</p>
       </div>
     `;
-  } else if (state.searchLoading) {
-    body = `<div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div>`;
-  } else if (res) {
-    const hasAny = res.tracks.length || res.artists.length || res.albums.length;
-    if (!hasAny) {
-      body = `
-        <div class="empty-state">
-          <strong>No matches for "${esc(q)}"</strong>
-          <p>Try searching YouTube Audio directly.</p>
-          <button type="button" class="pill-btn" id="btn-yt-search-fallback">Search YouTube Audio</button>
-        </div>
-      `;
-    } else {
-      body = `
-        ${res.artists.length ? `
-          <div class="section-head"><h2>Artists</h2></div>
-          <div class="h-rail">
-            ${res.artists.map((a) => `
-              <button type="button" class="artist-card" data-open-artist="${esc(a.id)}" data-artist-name="${esc(a.name)}">
-                <img class="artist-avatar" src="${esc(a.image || "./icons/icon-192.png")}" alt="" loading="lazy" />
-                <div class="card-title">${esc(a.name)}</div>
-              </button>
-            `).join("")}
-          </div>
-        ` : ""}
+  }
+  if (state.searchLoading) {
+    return `<div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div>`;
+  }
+  if (!res) return "";
 
-        ${res.tracks.length ? `
-          <div class="section-head"><h2>Songs</h2><span>${res.source === "youtube" ? "YouTube Audio" : `${res.tracks.length} results`}</span></div>
-          ${renderTrackListHtml(res.tracks, "search_tracks")}
-        ` : ""}
-
-        ${res.albums.length ? `
-          <div class="section-head"><h2>Albums</h2></div>
-          <div class="h-rail">
-            ${res.albums.map((al) => `
-              <button type="button" class="mix-card" data-open-album="${esc(al.id)}" data-album-title="${esc(al.title)}">
-                <div class="mix-cover"><img src="${esc(al.image || "./icons/icon-192.png")}" alt="" loading="lazy" /></div>
-                <div class="card-title">${esc(al.title)}</div>
-                <div class="card-sub">${esc(al.artist)}</div>
-              </button>
-            `).join("")}
-          </div>
-        ` : ""}
-      `;
-    }
+  const hasAny = res.tracks.length || res.artists.length || res.albums.length;
+  if (!hasAny) {
+    return `
+      <div class="empty-state">
+        <strong>No matches for "${esc(q)}"</strong>
+        <p>Try searching YouTube Audio directly.</p>
+        <button type="button" class="pill-btn" id="btn-yt-search-fallback">Search YouTube Audio</button>
+      </div>
+    `;
   }
 
+  return `
+    ${res.artists.length ? `
+      <div class="section-head"><h2>Artists</h2></div>
+      <div class="h-rail">
+        ${res.artists.map((a) => `
+          <button type="button" class="artist-card" data-open-artist="${esc(a.id)}" data-artist-name="${esc(a.name)}">
+            <img class="artist-avatar" src="${esc(a.image || "./icons/icon-192.png")}" alt="" loading="lazy" />
+            <div class="card-title">${esc(a.name)}</div>
+          </button>
+        `).join("")}
+      </div>
+    ` : ""}
+
+    ${res.tracks.length ? `
+      <div class="section-head"><h2>Songs</h2><span>${res.source === "youtube" ? "YouTube Audio" : `${res.tracks.length} results`}</span></div>
+      ${renderTrackListHtml(res.tracks, "search_tracks")}
+    ` : ""}
+
+    ${res.albums.length ? `
+      <div class="section-head"><h2>Albums</h2></div>
+      <div class="h-rail">
+        ${res.albums.map((al) => `
+          <button type="button" class="mix-card" data-open-album="${esc(al.id)}" data-album-title="${esc(al.title)}">
+            <div class="mix-cover"><img src="${esc(al.image || "./icons/icon-192.png")}" alt="" loading="lazy" /></div>
+            <div class="card-title">${esc(al.title)}</div>
+            <div class="card-sub">${esc(al.artist)}</div>
+          </button>
+        `).join("")}
+      </div>
+    ` : ""}
+  `;
+}
+
+function updateSearchResultsOnly() {
+  const resultsRoot = document.getElementById("search-results-root");
+  if (!resultsRoot) {
+    renderSearch();
+    return;
+  }
+  const clearBtn = document.getElementById("btn-clear-search");
+  if (clearBtn) {
+    clearBtn.classList.toggle("hidden", !state.searchQuery);
+  }
+  resultsRoot.innerHTML = buildSearchResultsHtml();
+}
+
+function renderSearch() {
+  const existingRoot = document.getElementById("search-results-root");
+  const existingInput = document.getElementById("search-input");
+  if (existingRoot && existingInput) {
+    if (existingInput.value !== state.searchQuery) {
+      existingInput.value = state.searchQuery;
+    }
+    updateSearchResultsOnly();
+    return;
+  }
+
+  const q = state.searchQuery;
   dom.mainScroll.innerHTML = `
     <h1 class="page-title">Search</h1>
     <form class="search-bar" id="search-form">
       <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="var(--text-muted)" stroke-width="1.9"><circle cx="9" cy="9" r="5.5"/><line x1="13.2" y1="13.2" x2="17" y2="17"/></svg>
-      <input type="search" id="search-input" value="${esc(q)}" placeholder="Songs, artists, albums..." autocomplete="off" />
-      ${q ? `<button type="button" class="icon-btn sm" id="btn-clear-search" aria-label="Clear">×</button>` : ""}
+      <input type="search" id="search-input" value="${esc(q)}" placeholder="Songs, artists, albums..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" />
+      <button type="button" class="icon-btn sm ${q ? "" : "hidden"}" id="btn-clear-search" aria-label="Clear">×</button>
     </form>
-    ${body}
+    <div id="search-results-root">${buildSearchResultsHtml()}</div>
   `;
 
   const input = document.getElementById("search-input");
-  if (input && state.tab === "search" && state.routeStack.length === 0) {
+  if (input) {
     input.addEventListener("input", (e) => {
       state.searchQuery = e.target.value;
       clearTimeout(state.searchDebounce);
+      const clearBtn = document.getElementById("btn-clear-search");
+      if (clearBtn) clearBtn.classList.toggle("hidden", !state.searchQuery);
       if (!state.searchQuery.trim()) {
+        state.searchRequestId++;
+        state.searchLoading = false;
         state.searchResults = null;
-        renderSearch();
+        updateSearchResultsOnly();
         return;
       }
       state.searchDebounce = setTimeout(() => runSearch(state.searchQuery), 360);
@@ -395,37 +431,38 @@ function renderSearch() {
 async function runSearch(query, forceYouTube = false) {
   const clean = String(query || "").trim();
   if (!clean) return;
+  const reqId = ++state.searchRequestId;
   state.searchLoading = true;
-  renderSearch();
+  if (state.tab === "search" && state.routeStack.length === 0) {
+    updateSearchResultsOnly();
+  }
+  let nextResults = { tracks: [], artists: [], albums: [], source: "deezer" };
   try {
     if (forceYouTube) {
       const ytTracks = await resolver.searchTracksFallback(clean);
-      state.searchResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
+      nextResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
     } else {
       const res = await catalog.searchAll(clean);
       if (res.tracks.length === 0 && res.artists.length === 0) {
         const ytTracks = await resolver.searchTracksFallback(clean);
-        state.searchResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
+        nextResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
       } else {
-        state.searchResults = res;
+        nextResults = res;
       }
     }
   } catch {
     try {
       const ytTracks = await resolver.searchTracksFallback(clean);
-      state.searchResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
+      nextResults = { tracks: ytTracks, artists: [], albums: [], source: "youtube" };
     } catch {
-      state.searchResults = { tracks: [], artists: [], albums: [], source: "deezer" };
+      nextResults = { tracks: [], artists: [], albums: [], source: "deezer" };
     }
   }
+  if (reqId !== state.searchRequestId) return;
+  state.searchResults = nextResults;
   state.searchLoading = false;
   if (state.tab === "search" && state.routeStack.length === 0) {
-    renderSearch();
-    const inp = document.getElementById("search-input");
-    if (inp) {
-      inp.focus();
-      inp.setSelectionRange(inp.value.length, inp.value.length);
-    }
+    updateSearchResultsOnly();
   }
 }
 
@@ -607,14 +644,14 @@ async function renderRoute(route) {
         <div class="detail-meta">
           <div class="detail-eyebrow">${esc(pl.origin || "PLAYLIST")}</div>
           <h1 class="detail-title">${esc(pl.name)}</h1>
-          <div class="detail-sub">${pl.tracks.length} tracks</div>
+          <div class="detail-sub">${pl.tracks.length} track${pl.tracks.length === 1 ? "" : "s"}</div>
         </div>
       </div>
       <div class="detail-actions">
-        ${pl.tracks.length ? `<button type="button" class="pill-btn" data-play-list="pl_${esc(pl.id)}">Play All</button>` : ""}
+        ${pl.tracks.length ? `<button type="button" class="pill-btn" data-play-list="pl_${esc(pl.id)}">Play All</button>` : `<button type="button" class="pill-btn" id="btn-pl-go-search">Add Songs</button>`}
         <button type="button" class="pill-btn danger" data-delete-playlist="${esc(pl.id)}">Delete</button>
       </div>
-      ${pl.tracks.length ? renderTrackListHtml(pl.tracks, `pl_${pl.id}`) : `<div class="empty-state"><strong>Empty playlist</strong><p>Tap + on any track to add songs here.</p></div>`}
+      ${pl.tracks.length ? renderTrackListHtml(pl.tracks, `pl_${pl.id}`, { removePlaylistId: pl.id }) : `<div class="empty-state"><strong>Empty playlist</strong><p>Tap + on any track in Home or Search to add songs here.</p></div>`}
     `;
     return;
   }
@@ -908,41 +945,67 @@ function openImportSheet() {
   });
 }
 
+function refreshLibraryViewsIfActive() {
+  const activeRoute = state.routeStack[state.routeStack.length - 1];
+  if (activeRoute && (activeRoute.type === "playlist" || activeRoute.type === "liked" || activeRoute.type === "recent")) {
+    renderRoute(activeRoute);
+    return;
+  }
+  if (!activeRoute && state.tab === "library") {
+    renderLibrary();
+  }
+}
+
 function openAddToPlaylistSheet(track) {
   if (!track) return;
+  state.pendingPlaylistTrack = { ...track };
   const playlists = store.library.playlists;
   openSheet(
     "Add to Playlist",
     `
-      <div style="display:flex;gap:8px;">
+      ${playlists.length ? `
+        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);">Tap a playlist</div>
+        ${playlists.map((pl) => {
+          const alreadyIn = (pl.tracks || []).some((t) => t.id === track.id);
+          return `
+            <button type="button" class="lib-card-row" data-pick-pl="${esc(pl.id)}">
+              <div class="lib-thumb">${pl.image ? `<img src="${esc(pl.image)}" alt="" />` : SVG_PLUS}</div>
+              <div class="track-text">
+                <div class="track-title">${esc(pl.name)}</div>
+                <div class="track-artist">${(pl.tracks || []).length} track${(pl.tracks || []).length === 1 ? "" : "s"}${alreadyIn ? " · Added" : ""}</div>
+              </div>
+              <span style="font-size:12px;font-weight:700;color:${alreadyIn ? "var(--accent)" : "var(--text-muted)"};">${alreadyIn ? "✓" : "+"}</span>
+            </button>
+          `;
+        }).join("")}
+      ` : ""}
+      <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-top:${playlists.length ? "6px" : "0"};">Or create a new playlist</div>
+      <form id="quick-create-pl-form" style="display:flex;gap:8px;">
         <input type="text" class="input-field" id="quick-new-pl-name" placeholder="New playlist name..." />
-        <button type="button" class="pill-btn" id="btn-quick-create-pl">Create</button>
-      </div>
-      ${playlists.map((pl) => `
-        <button type="button" class="lib-card-row" data-pick-pl="${esc(pl.id)}">
-          <div class="lib-thumb">${pl.image ? `<img src="${esc(pl.image)}" alt="" />` : SVG_PLUS}</div>
-          <div class="track-text">
-            <div class="track-title">${esc(pl.name)}</div>
-            <div class="track-artist">${pl.tracks.length} tracks</div>
-          </div>
-        </button>
-      `).join("")}
+        <button type="submit" class="pill-btn" id="btn-quick-create-pl">Create</button>
+      </form>
     `
   );
 
-  document.getElementById("btn-quick-create-pl")?.addEventListener("click", () => {
-    const name = document.getElementById("quick-new-pl-name")?.value || "My Playlist";
-    const pl = store.createPlaylist(name, [track]);
-    closeSheet();
-    showToast(`Added to "${pl.name}"`);
-  });
-
-  dom.sheetBody.querySelectorAll("[data-pick-pl]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const added = store.addTrackToPlaylist(btn.dataset.pickPl, track);
+  document.getElementById("quick-create-pl-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pending = state.pendingPlaylistTrack;
+    if (!pending) return;
+    const rawName = (document.getElementById("quick-new-pl-name")?.value || "").trim() || "My Playlist";
+    const existing = store.findPlaylistByName(rawName);
+    if (existing) {
+      const added = store.addTrackToPlaylist(existing.id, pending);
+      state.pendingPlaylistTrack = null;
       closeSheet();
-      showToast(added ? "Added to playlist" : "Already in playlist");
-    });
+      refreshLibraryViewsIfActive();
+      showToast(added ? `Added to "${existing.name}"` : `Already in "${existing.name}"`);
+      return;
+    }
+    const pl = store.createPlaylist(rawName, [pending]);
+    state.pendingPlaylistTrack = null;
+    closeSheet();
+    refreshLibraryViewsIfActive();
+    showToast(`Added to "${pl.name}"`);
   });
 }
 
@@ -1065,12 +1128,24 @@ dom.spotifyFileInput.addEventListener("change", async (e) => {
   }
 });
 
-// Sheet clicks (queue selection)
+// Sheet clicks (queue selection & add-to-playlist delegation)
 dom.sheetBody.addEventListener("click", (e) => {
   const row = e.target.closest("[data-queue-idx]");
   if (row) {
     playback.playQueueAt(Number(row.dataset.queueIdx));
     closeSheet();
+    return;
+  }
+
+  const pickPl = e.target.closest("[data-pick-pl]");
+  if (pickPl && state.pendingPlaylistTrack) {
+    const plId = pickPl.dataset.pickPl;
+    const pl = store.library.playlists.find((p) => p.id === plId);
+    const added = store.addTrackToPlaylist(plId, state.pendingPlaylistTrack);
+    state.pendingPlaylistTrack = null;
+    closeSheet();
+    refreshLibraryViewsIfActive();
+    showToast(added ? `Added to "${pl?.name || "playlist"}"` : `Already in "${pl?.name || "playlist"}"`);
   }
 });
 
@@ -1093,6 +1168,15 @@ dom.mainScroll.addEventListener("click", (e) => {
     e.stopPropagation();
     const track = trackRegistry.get(addPlBtn.dataset.addPl);
     if (track) openAddToPlaylistSheet(track);
+    return;
+  }
+
+  const removePlBtn = e.target.closest("[data-remove-pl-track]");
+  if (removePlBtn) {
+    e.stopPropagation();
+    store.removeTrackFromPlaylist(removePlBtn.dataset.removePlId, removePlBtn.dataset.removePlTrack);
+    refreshLibraryViewsIfActive();
+    showToast("Removed from playlist");
     return;
   }
 
@@ -1160,6 +1244,8 @@ dom.mainScroll.addEventListener("click", (e) => {
   const quickSearch = e.target.closest("[data-quick-search]");
   if (quickSearch) {
     state.searchQuery = quickSearch.dataset.quickSearch;
+    const inp = document.getElementById("search-input");
+    if (inp) inp.value = state.searchQuery;
     runSearch(state.searchQuery);
     return;
   }
@@ -1174,6 +1260,7 @@ dom.mainScroll.addEventListener("click", (e) => {
   }
 
   if (e.target.closest("#btn-route-back")) { popRoute(); return; }
+  if (e.target.closest("#btn-pl-go-search")) { switchTab("search"); return; }
   if (e.target.closest("#btn-retry-home")) { loadHomeFeed(); return; }
   if (e.target.closest("#btn-home-import") || e.target.closest("#btn-open-import") || e.target.closest("#btn-empty-import")) {
     openImportSheet();
@@ -1181,9 +1268,17 @@ dom.mainScroll.addEventListener("click", (e) => {
   }
   if (e.target.closest("#btn-new-playlist")) { openCreatePlaylistSheet(); return; }
   if (e.target.closest("#btn-clear-search")) {
+    clearTimeout(state.searchDebounce);
+    state.searchRequestId++;
     state.searchQuery = "";
+    state.searchLoading = false;
     state.searchResults = null;
-    renderSearch();
+    const inp = document.getElementById("search-input");
+    if (inp) {
+      inp.value = "";
+      inp.focus();
+    }
+    updateSearchResultsOnly();
     return;
   }
   if (e.target.closest("#btn-yt-search-fallback")) { runSearch(state.searchQuery, true); return; }
@@ -1208,6 +1303,12 @@ dom.mainScroll.addEventListener("click", (e) => {
 dom.mainScroll.addEventListener("submit", (e) => {
   if (e.target.id === "search-form") {
     e.preventDefault();
+    clearTimeout(state.searchDebounce);
+    const inp = document.getElementById("search-input");
+    if (inp) {
+      state.searchQuery = inp.value;
+      inp.blur();
+    }
     runSearch(state.searchQuery);
   }
 });
@@ -1224,6 +1325,7 @@ playback.subscribe((ps) => {
 
 store.subscribe(() => {
   renderPlaybackUi(playback.state);
+  refreshLibraryViewsIfActive();
 });
 
 async function loadHomeFeed() {
