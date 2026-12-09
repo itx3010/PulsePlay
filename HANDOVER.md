@@ -78,6 +78,10 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-09** — GPUI Phase 2A: added lock-free `BeatTapSource` PCM beat/8-band spectrum tap in
+  `src/native_audio.rs`, GPU-rendered beat-reactive canvas scenes for all 6 live themes in
+  `src/ui/pulse_canvas.rs`, adaptive 30fps/8fps ticker, continuous drag-to-seek/scrub sliders in
+  `src/ui/slider.rs`, live 8-band spectrum strip in Now Playing, and beat-pulsing transport button.
 - **2026-12-09** — Transferred Windows desktop UI to native GPUI (`gpui 0.2.2`) + native Rust
   audio (`rodio 0.23.0`) in Phase 1 (`src/native_audio.rs`, `src/library_ops.rs`, `src/ui/*`),
   keeping `web/`, `--server-only`, and `--web` fallback intact. Includes all 12 theme palettes,

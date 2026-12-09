@@ -6,6 +6,7 @@ use crate::models::{
 use crate::native_audio::{resolve_and_load_track, AudioEngine, AudioSnapshot, PlaybackState};
 use crate::server::AppState;
 use crate::ui::covers::CoverCache;
+use crate::ui::pulse_canvas::render_live_backdrop;
 use crate::ui::slider::horizontal_slider;
 use crate::ui::text_input::{bind_text_input_keys, TextInput, TextInputEvent};
 use crate::ui::theme::{theme_by_id, ThemePalette};
@@ -186,6 +187,9 @@ pub struct PulsePlayApp {
     handled_error_request: u64,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
+    seek_dragging: Rc<Cell<bool>>,
+    volume_dragging: Rc<Cell<bool>>,
+    started_at: Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -351,6 +355,9 @@ impl PulsePlayApp {
             handled_error_request: 0,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
+            seek_dragging: Rc::new(Cell::new(false)),
+            volume_dragging: Rc::new(Cell::new(false)),
+            started_at: Instant::now(),
             _subscriptions: subscriptions,
         };
 
@@ -365,20 +372,20 @@ impl PulsePlayApp {
         let weak = cx.entity().downgrade();
         cx.foreground_executor()
             .spawn(async move {
+                let mut interval = Duration::from_millis(33);
                 loop {
-                    gpui::Timer::after(Duration::from_millis(120)).await;
-                    let keep_going = weak
-                        .update(&mut async_cx, |view, cx| view.on_tick(cx))
-                        .is_ok();
-                    if !keep_going {
-                        break;
+                    gpui::Timer::after(interval).await;
+                    let next = weak.update(&mut async_cx, |view, cx| view.on_tick(cx));
+                    match next {
+                        Ok(ms) => interval = Duration::from_millis(ms),
+                        Err(_) => break,
                     }
                 }
             })
             .detach();
     }
 
-    fn on_tick(&mut self, cx: &mut Context<Self>) {
+    fn on_tick(&mut self, cx: &mut Context<Self>) -> u64 {
         let mut dirty = false;
 
         while let Ok(ev) = self.event_rx.try_recv() {
@@ -496,12 +503,14 @@ impl PulsePlayApp {
 
         let snap = self.engine.snapshot();
         let snap_changed = snap.state != self.audio_snap.state
-            || snap.position_ms / 250 != self.audio_snap.position_ms / 250
+            || snap.position_ms / 200 != self.audio_snap.position_ms / 200
             || snap.duration_ms != self.audio_snap.duration_ms
             || (snap.volume - self.audio_snap.volume).abs() > 0.005
             || snap.muted != self.audio_snap.muted
             || snap.source_label != self.audio_snap.source_label
-            || snap.error != self.audio_snap.error;
+            || snap.error != self.audio_snap.error
+            || (snap.energy - self.audio_snap.energy).abs() > 0.015
+            || (snap.bass - self.audio_snap.bass).abs() > 0.015;
 
         if snap_changed {
             self.audio_snap = snap.clone();
@@ -541,8 +550,19 @@ impl PulsePlayApp {
             }
         }
 
+        let animate_fast = self.theme.live || self.audio_snap.state == PlaybackState::Playing;
+        if self.theme.live {
+            dirty = true;
+        }
+
         if dirty {
             cx.notify();
+        }
+
+        if animate_fast {
+            33
+        } else {
+            120
         }
     }
 
@@ -1781,6 +1801,37 @@ impl PulsePlayApp {
                             ),
                     );
 
+                let mut eq_bars = div()
+                    .w_full()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_card)
+                    .border_1()
+                    .border_color(theme.stroke)
+                    .flex()
+                    .items_end()
+                    .gap(px(5.0));
+
+                for (idx, level) in self.audio_snap.bands.iter().enumerate() {
+                    let bar_h = 3.0 + level.clamp(0.0, 1.0) * 21.0;
+                    let bar_color = if idx % 2 == 0 {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    };
+                    eq_bars = eq_bars.child(
+                        div()
+                            .flex_1()
+                            .h(px(bar_h))
+                            .rounded_full()
+                            .bg(bar_color),
+                    );
+                }
+
+                np = np.child(eq_bars);
+
                 if !self.audio_snap.source_label.is_empty() {
                     np = np.child(
                         div()
@@ -2098,6 +2149,7 @@ impl PulsePlayApp {
             theme.accent,
             theme.text_primary,
             Rc::clone(&self.seek_bounds),
+            Rc::clone(&self.seek_dragging),
             move |ratio, _window, cx| {
                 entity_seek.update(cx, |this, cx| this.seek_to_ratio(ratio, cx));
             },
@@ -2111,6 +2163,7 @@ impl PulsePlayApp {
             theme.accent,
             theme.text_primary,
             Rc::clone(&self.volume_bounds),
+            Rc::clone(&self.volume_dragging),
             move |ratio, _window, cx| {
                 entity_vol.update(cx, |this, cx| this.set_volume_ratio(ratio, cx));
             },
@@ -2290,26 +2343,41 @@ impl PulsePlayApp {
                             )
                             .child("⏮"),
                     )
-                    .child(
+                    .child({
+                        let pulse_px = 38.0 + self.audio_snap.bass.clamp(0.0, 1.0) * 4.0;
                         div()
-                            .w(px(38.0))
-                            .h(px(38.0))
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(theme.accent_fg)
+                            .w(px(42.0))
+                            .h(px(42.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.accent_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_play_pause(cx)),
+                            .child(
+                                div()
+                                    .w(px(pulse_px))
+                                    .h(px(pulse_px))
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .border_2()
+                                    .border_color(if self.audio_snap.bass > 0.25 {
+                                        theme.secondary
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(theme.accent_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.accent_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.toggle_play_pause(cx)),
+                                    )
+                                    .child(play_icon),
                             )
-                            .child(play_icon),
-                    )
+                    })
                     .child(
                         div()
                             .w(px(32.0))
@@ -2980,7 +3048,18 @@ impl Render for PulsePlayApp {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_action_toggle_play))
             .on_action(cx.listener(Self::on_action_focus_search))
-            .on_action(cx.listener(Self::on_action_close_modal))
+            .on_action(cx.listener(Self::on_action_close_modal));
+
+        if let Some(backdrop) = render_live_backdrop(
+            theme,
+            self.started_at.elapsed().as_secs_f32(),
+            self.audio_snap.energy,
+            self.audio_snap.bass,
+        ) {
+            root = root.child(backdrop);
+        }
+
+        root = root
             .child(self.render_topbar(cx))
             .child(workspace)
             .child(self.render_player_bar(cx));

@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, relative, Bounds, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    Point, Window,
+    div, prelude::*, px, relative, Bounds, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,11 +21,19 @@ pub fn horizontal_slider(
     fill_bg: Hsla,
     knob_bg: Hsla,
     bounds_slot: Rc<Cell<Bounds<Pixels>>>,
+    dragging_slot: Rc<Cell<bool>>,
     on_change: impl Fn(f32, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let clamped = ratio.clamp(0.0, 1.0);
     let slot_for_paint = Rc::clone(&bounds_slot);
-    let slot_for_click = bounds_slot;
+    let slot_for_down = Rc::clone(&bounds_slot);
+    let slot_for_move = bounds_slot;
+    let drag_for_down = Rc::clone(&dragging_slot);
+    let drag_for_move = Rc::clone(&dragging_slot);
+    let drag_for_up = Rc::clone(&dragging_slot);
+    let drag_for_up_out = dragging_slot;
+    let on_change = Rc::new(on_change);
+    let on_change_move = Rc::clone(&on_change);
 
     div()
         .id(id)
@@ -36,11 +44,32 @@ pub fn horizontal_slider(
         .items_center()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
-            let bounds = slot_for_click.get();
+            drag_for_down.set(true);
+            let bounds = slot_for_down.get();
             if f32::from(bounds.size.width) > 0.0 {
                 let next = ratio_from_click(event.position, bounds);
                 on_change(next, window, cx);
             }
+        })
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if !drag_for_move.get() {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) {
+                drag_for_move.set(false);
+                return;
+            }
+            let bounds = slot_for_move.get();
+            if f32::from(bounds.size.width) > 0.0 {
+                let next = ratio_from_click(event.position, bounds);
+                on_change_move(next, window, cx);
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_event: &MouseUpEvent, _window, _cx| {
+            drag_for_up.set(false);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_event: &MouseUpEvent, _window, _cx| {
+            drag_for_up_out.set(false);
         })
         .child(
             gpui::canvas(

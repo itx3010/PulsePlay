@@ -2,19 +2,182 @@ use crate::audio::ResolveInput;
 use crate::models::Track;
 use crate::server::AppState;
 use futures_util::StreamExt;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::source::SeekError;
+use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate, Source};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const MAX_REMOTE_AUDIO_BYTES: usize = 64 * 1024 * 1024;
-const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const METER_WINDOW_SAMPLES: usize = 256;
+pub const SPECTRUM_BANDS: usize = 8;
+
+#[derive(Default)]
+struct BeatMeter {
+    energy_bits: AtomicU32,
+    bass_bits: AtomicU32,
+    band_bits: [AtomicU32; SPECTRUM_BANDS],
+}
+
+impl BeatMeter {
+    fn store(&self, energy: f32, bass: f32, bands: [f32; SPECTRUM_BANDS]) {
+        self.energy_bits
+            .store(energy.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.bass_bits
+            .store(bass.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        for (slot, val) in self.band_bits.iter().zip(bands.iter()) {
+            slot.store(val.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn reset(&self) {
+        self.store(0.0, 0.0, [0.0; SPECTRUM_BANDS]);
+    }
+
+    fn read(&self) -> (f32, f32, [f32; SPECTRUM_BANDS]) {
+        let energy = f32::from_bits(self.energy_bits.load(Ordering::Relaxed));
+        let bass = f32::from_bits(self.bass_bits.load(Ordering::Relaxed));
+        let mut bands = [0.0f32; SPECTRUM_BANDS];
+        for (dst, slot) in bands.iter_mut().zip(self.band_bits.iter()) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        (energy, bass, bands)
+    }
+}
+
+struct BeatTapSource<S> {
+    inner: S,
+    meter: Arc<BeatMeter>,
+    sum_sq: f32,
+    bass_sum_sq: f32,
+    high_sum_sq: f32,
+    lp_state: f32,
+    mid_lp_state: f32,
+    mid_sum_sq: f32,
+    prev_sample: f32,
+    sample_count: usize,
+    smooth_energy: f32,
+    smooth_bass: f32,
+    smooth_bands: [f32; SPECTRUM_BANDS],
+}
+
+impl<S: Source> BeatTapSource<S> {
+    fn new(inner: S, meter: Arc<BeatMeter>) -> Self {
+        Self {
+            inner,
+            meter,
+            sum_sq: 0.0,
+            bass_sum_sq: 0.0,
+            high_sum_sq: 0.0,
+            lp_state: 0.0,
+            mid_lp_state: 0.0,
+            mid_sum_sq: 0.0,
+            prev_sample: 0.0,
+            sample_count: 0,
+            smooth_energy: 0.0,
+            smooth_bass: 0.0,
+            smooth_bands: [0.0; SPECTRUM_BANDS],
+        }
+    }
+
+    fn push_sample(&mut self, sample: f32) {
+        self.lp_state += 0.045 * (sample - self.lp_state);
+        self.mid_lp_state += 0.22 * (sample - self.mid_lp_state);
+        let mid = self.mid_lp_state - self.lp_state;
+        let high = sample - self.prev_sample;
+        self.prev_sample = sample;
+
+        self.sum_sq += sample * sample;
+        self.bass_sum_sq += self.lp_state * self.lp_state;
+        self.mid_sum_sq += mid * mid;
+        self.high_sum_sq += high * high;
+        self.sample_count += 1;
+
+        if self.sample_count >= METER_WINDOW_SAMPLES {
+            let n = self.sample_count as f32;
+            let rms = (self.sum_sq / n).sqrt();
+            let bass_rms = (self.bass_sum_sq / n).sqrt();
+            let mid_rms = (self.mid_sum_sq / n).sqrt();
+            let high_rms = (self.high_sum_sq / n).sqrt();
+
+            let raw_energy = (rms * 3.0).clamp(0.0, 1.0);
+            let raw_bass = (bass_rms * 3.8).clamp(0.0, 1.0);
+            let raw_mid = (mid_rms * 3.6).clamp(0.0, 1.0);
+            let raw_high = (high_rms * 2.8).clamp(0.0, 1.0);
+
+            self.smooth_energy = self.smooth_energy * 0.65 + raw_energy * 0.35;
+            self.smooth_bass = self.smooth_bass * 0.60 + raw_bass * 0.40;
+
+            let target_bands = [
+                raw_bass,
+                (raw_bass * 0.78 + raw_mid * 0.22).clamp(0.0, 1.0),
+                (raw_bass * 0.42 + raw_mid * 0.58).clamp(0.0, 1.0),
+                raw_mid,
+                (raw_mid * 0.72 + raw_energy * 0.28).clamp(0.0, 1.0),
+                (raw_mid * 0.45 + raw_high * 0.55).clamp(0.0, 1.0),
+                (raw_high * 0.85 + raw_mid * 0.15).clamp(0.0, 1.0),
+                (raw_high * 0.95).clamp(0.0, 1.0),
+            ];
+            for (cur, tgt) in self.smooth_bands.iter_mut().zip(target_bands.iter()) {
+                *cur = (*cur * 0.58 + *tgt * 0.42).clamp(0.0, 1.0);
+            }
+
+            self.meter
+                .store(self.smooth_energy, self.smooth_bass, self.smooth_bands);
+
+            self.sum_sq = 0.0;
+            self.bass_sum_sq = 0.0;
+            self.mid_sum_sq = 0.0;
+            self.high_sum_sq = 0.0;
+            self.sample_count = 0;
+        }
+    }
+}
+
+impl<S: Source> Iterator for BeatTapSource<S> {
+    type Item = Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        self.push_sample(sample);
+        Some(sample)
+    }
+}
+
+impl<S: Source> Source for BeatTapSource<S> {
+    #[inline]
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    #[inline]
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    #[inline]
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -36,6 +199,9 @@ pub struct AudioSnapshot {
     pub source_label: String,
     pub request_id: u64,
     pub error: Option<String>,
+    pub energy: f32,
+    pub bass: f32,
+    pub bands: [f32; SPECTRUM_BANDS],
 }
 
 impl Default for AudioSnapshot {
@@ -49,6 +215,9 @@ impl Default for AudioSnapshot {
             source_label: String::new(),
             request_id: 0,
             error: None,
+            energy: 0.0,
+            bass: 0.0,
+            bands: [0.0; SPECTRUM_BANDS],
         }
     }
 }
@@ -241,6 +410,7 @@ fn audio_worker_loop(
     initial_volume: f32,
 ) {
     let mut output: Option<OutputSlot> = OutputSlot::open(initial_volume).ok();
+    let meter = Arc::new(BeatMeter::default());
     let mut volume = initial_volume;
     let mut muted = false;
     let mut loaded_request_id: u64 = 0;
@@ -256,6 +426,7 @@ fn audio_worker_loop(
                     if let Some(slot) = &output {
                         slot.player.stop();
                     }
+                    meter.reset();
                     loaded_request_id = 0;
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.state = PlaybackState::Loading;
@@ -264,6 +435,9 @@ fn audio_worker_loop(
                         snap.source_label = source_label;
                         snap.request_id = request_id;
                         snap.error = None;
+                        snap.energy = 0.0;
+                        snap.bass = 0.0;
+                        snap.bands = [0.0; SPECTRUM_BANDS];
                     }
                 }
                 AudioCommand::LoadBytes {
@@ -297,8 +471,9 @@ fn audio_worker_loop(
                                 .unwrap_or(duration_hint_ms);
                             if let Some(slot) = &output {
                                 slot.player.stop();
+                                meter.reset();
                                 slot.player.set_volume(effective_volume(volume, muted));
-                                slot.player.append(decoder);
+                                slot.player.append(BeatTapSource::new(decoder, Arc::clone(&meter)));
                                 slot.player.play();
                                 loaded_request_id = request_id;
                             }
@@ -354,8 +529,9 @@ fn audio_worker_loop(
                                 .unwrap_or(duration_hint_ms);
                             if let Some(slot) = &output {
                                 slot.player.stop();
+                                meter.reset();
                                 slot.player.set_volume(effective_volume(volume, muted));
-                                slot.player.append(decoder);
+                                slot.player.append(BeatTapSource::new(decoder, Arc::clone(&meter)));
                                 slot.player.play();
                                 loaded_request_id = request_id;
                             }
@@ -410,10 +586,14 @@ fn audio_worker_loop(
                     if let Some(slot) = &output {
                         slot.player.stop();
                     }
+                    meter.reset();
                     loaded_request_id = 0;
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.state = PlaybackState::Idle;
                         snap.position_ms = 0;
+                        snap.energy = 0.0;
+                        snap.bass = 0.0;
+                        snap.bands = [0.0; SPECTRUM_BANDS];
                     }
                 }
                 AudioCommand::Seek(target) => {
@@ -459,18 +639,39 @@ fn audio_worker_loop(
             {
                 if slot.player.empty() {
                     loaded_request_id = 0;
+                    meter.reset();
                     if let Ok(mut snap) = snapshot.lock() {
                         if snap.state == PlaybackState::Playing {
                             snap.position_ms = snap.duration_ms;
                             snap.state = PlaybackState::Ended;
                         }
+                        snap.energy = 0.0;
+                        snap.bass = 0.0;
+                        snap.bands = [0.0; SPECTRUM_BANDS];
                     }
                 } else {
                     let pos_ms = slot.player.get_pos().as_millis() as u64;
+                    let paused = slot.player.is_paused();
+                    let (energy, bass, bands) = if paused {
+                        (0.0, 0.0, [0.0; SPECTRUM_BANDS])
+                    } else {
+                        meter.read()
+                    };
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.position_ms = pos_ms;
                         if snap.duration_ms > 0 && snap.position_ms > snap.duration_ms {
                             snap.duration_ms = snap.position_ms;
+                        }
+                        if paused {
+                            snap.energy *= 0.72;
+                            snap.bass *= 0.72;
+                            for b in &mut snap.bands {
+                                *b *= 0.72;
+                            }
+                        } else {
+                            snap.energy = energy;
+                            snap.bass = bass;
+                            snap.bands = bands;
                         }
                     }
                 }
@@ -638,5 +839,35 @@ mod tests {
         let second = engine.begin_loading(210_000, "Stream");
         assert!(!engine.is_request_active(first));
         assert!(engine.is_request_active(second));
+    }
+
+    #[test]
+    fn test_beat_tap_source_tracks_silence_and_signal_energy() {
+        let meter = Arc::new(BeatMeter::default());
+        let silence = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(44_100).unwrap(),
+            vec![0.0f32; 512],
+        );
+        let tap_silent = BeatTapSource::new(silence, Arc::clone(&meter));
+        assert_eq!(tap_silent.count(), 512);
+        let (e_silent, b_silent, _) = meter.read();
+        assert_eq!(e_silent, 0.0);
+        assert_eq!(b_silent, 0.0);
+
+        let wave: Vec<f32> = (0..1024)
+            .map(|i| (2.0 * std::f32::consts::PI * 90.0 * (i as f32) / 44_100.0).sin() * 0.6)
+            .collect();
+        let tone = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(44_100).unwrap(),
+            wave,
+        );
+        let tap_tone = BeatTapSource::new(tone, Arc::clone(&meter));
+        assert_eq!(tap_tone.count(), 1024);
+        let (e_tone, b_tone, bands) = meter.read();
+        assert!(e_tone > 0.2, "expected non-zero energy, got {e_tone}");
+        assert!(b_tone > 0.2, "expected strong bass energy, got {b_tone}");
+        assert!(bands[0] > 0.1, "expected low band activity, got {}", bands[0]);
     }
 }
