@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en" data-theme="pulse-coral">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pulse Play</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
+    <style id="user-custom-css"></style>
+</head>
+<body>
+    <div class="ambient-stage" aria-hidden="true"></div>
+    <canvas class="cosmic-stage hidden" id="cosmic-canvas" aria-hidden="true"></canvas>
+    <div class="grain-layer" aria-hidden="true"></div>
+
+    <header class="sp-topbar">
+        <div class="tb-left">
+            <button class="brand-btn" id="btn-brand-home" type="button" title="Pulse Play Home">
+                <span class="pulse-logo" id="brand-pulse-logo" aria-hidden="true">
+                    <svg viewBox="0 0 28 24" width="26" height="22" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                        <path class="ekg-path" d="M1.5 12 H6.5 L9.5 4 L13 20 L16.2 8.5 L18.6 12 H26.5" />
+                    </svg>
+                </span>
+                <span class="brand-title">Pulse<span class="brand-accent">Play</span></span>
+            </button>
+        </div>
+
+        <div class="tb-center">
+            <button class="round-icon-btn" id="btn-home-round" data-view="home" type="button" title="Home">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M3 9.2L10 3.4L17 9.2V16.6H12.4V11.8H7.6V16.6H3V9.2Z" />
+                </svg>
+            </button>
+            <form class="pill-search" id="topbar-search-form">
+                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <circle cx="9" cy="9" r="5.5" />
+                    <line x1="13.2" y1="13.2" x2="17" y2="17" />
+                </svg>
+                <input id="search-input" type="search" placeholder="Search songs, artists, or paste Spotify links..." autocomplete="off" />
+                <kbd class="kbd-chip">/</kbd>
+            </form>
+        </div>
+
+        <div class="tb-right">
+            <button class="pill-btn subtle" id="btn-open-onboarding" type="button" title="Tune favorite genres &amp; artists">Tune Vibe</button>
+            <button class="pill-btn" id="btn-topbar-import" type="button" title="Import Spotify playlists or Liked Songs">Import</button>
+            <button class="round-icon-btn sm" id="btn-topbar-themes" type="button" title="Themes &amp; Audio Settings">
+                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <circle cx="10" cy="10" r="6.5" />
+                    <circle cx="8" cy="8.4" r="1.1" fill="currentColor" stroke="none" />
+                    <circle cx="12" cy="8.4" r="1.1" fill="currentColor" stroke="none" />
+                    <circle cx="10" cy="12.5" r="1.1" fill="currentColor" stroke="none" />
+                </svg>
+            </button>
+        </div>
+    </header>
+
+    <div class="sp-workspace" id="sp-workspace">
+        <aside class="panel-card lib-sidebar" aria-label="Your Library">
+            <div class="lib-header">
+                <div class="lib-title-row">
+                    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7">
+                        <line x1="4" y1="4" x2="4" y2="16" />
+                        <line x1="8.5" y1="4" x2="8.5" y2="16" />
+                        <line x1="13" y1="4.5" x2="16.5" y2="15.5" />
+                    </svg>
+                    <span>Your Library</span>
+                </div>
+                <div class="lib-actions">
+                    <button class="icon-btn sm" id="btn-lib-import" type="button" title="Import Spotify / Playlist">+</button>
+                    <button class="icon-btn sm" id="btn-sync-quick" type="button" title="Sync Spotify">
+                        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M15.5 10A5.5 5.5 0 1 1 13.8 6M15.5 4V7.5H12" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <div class="lib-scroll">
+                <button class="lib-row" id="btn-nav-liked" data-view="liked" type="button">
+                    <span class="lib-thumb liked-grad" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" width="18" height="18" fill="#ffffff">
+                            <path d="M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z" />
+                        </svg>
+                    </span>
+                    <span class="lib-row-text">
+                        <span class="lib-row-name">Liked Songs</span>
+                        <span class="lib-row-sub" id="liked-sub">Playlist • 0 songs</span>
+                    </span>
+                </button>
+                <div id="sidebar-playlists"></div>
+                <div class="lib-suggestions hidden" id="sidebar-suggestions" aria-label="Recommended for you"></div>
+            </div>
+
+            <div class="lib-footer">
+                <span class="status-dot" id="account-dot"></span>
+                <div class="lib-footer-text">
+                    <div class="lib-footer-name" id="account-name">Pulse Play</div>
+                    <div class="lib-footer-sub" id="account-sub">Beat-reactive • Zero ads</div>
+                </div>
+            </div>
+        </aside>
+
+        <main class="panel-card main-view">
+            <section class="content-scroll" id="view-root" aria-live="polite"></section>
+        </main>
+
+        <aside class="panel-card right-panel" id="right-panel" aria-label="Now Playing and Artist Info">
+            <div class="rp-head">
+                <div class="rp-tabs">
+                    <button class="rp-tab active" id="tab-nowplaying" type="button">Now Playing</button>
+                    <button class="rp-tab" id="tab-queue" type="button">Queue <span class="tab-badge" id="queue-count">0</span></button>
+                </div>
+                <button class="icon-btn sm" id="btn-close-right" type="button" title="Hide side panel">
+                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <line x1="5" y1="5" x2="15" y2="15" />
+                        <line x1="15" y1="5" x2="5" y2="15" />
+                    </svg>
+                </button>
+            </div>
+            <div class="rp-body" id="rp-nowplaying-body"></div>
+            <div class="rp-body hidden" id="rp-queue-body"></div>
+        </aside>
+    </div>
+
+    <!-- Glassmorphism Beat-Reactive Mini-Player Bar -->
+    <footer class="sp-player" aria-label="Playback controls">
+        <div class="pl-left">
+            <button class="np-cover beat-breathe" id="np-cover" type="button" title="Expand Pulse View (F)">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <path d="M9 18V6L20 4V16" />
+                    <circle cx="6.5" cy="18" r="2.5" />
+                    <circle cx="17.5" cy="16" r="2.5" />
+                </svg>
+            </button>
+            <div class="np-meta">
+                <div class="np-title" id="np-title">Nothing playing</div>
+                <button class="np-artist-link" id="np-artist" type="button">Search or pick a song</button>
+            </div>
+            <button class="icon-btn sm heart-btn" id="btn-np-like" type="button" title="Save to Liked Songs">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z" />
+                </svg>
+            </button>
+            <span class="src-tag hidden" id="np-source"></span>
+        </div>
+
+        <div class="pl-center">
+            <div class="transport-row">
+                <button class="icon-btn" id="btn-shuffle" type="button" title="Shuffle (S)">
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                        <path d="M3 6H6.5L13.5 14H17M14.5 11.5L17 14L14.5 16.5M3 14H6.5L8.6 11.6M11.4 8.4L13.5 6H17M14.5 3.5L17 6L14.5 8.5" />
+                    </svg>
+                </button>
+                <button class="icon-btn" id="btn-prev" type="button" title="Previous (P)">
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+                        <rect x="4" y="4.5" width="2" height="11" rx="0.8" />
+                        <polygon points="15.5,4.5 7.5,10 15.5,15.5" />
+                    </svg>
+                </button>
+                <div class="play-ring-anchor" id="play-ring-anchor">
+                    <button class="sp-play-btn" id="btn-play" type="button" title="Play / Pause (Space)">
+                        <svg id="icon-play" viewBox="0 0 20 20" width="18" height="18" fill="currentColor">
+                            <polygon points="6.5,4 16,10 6.5,16" />
+                        </svg>
+                        <svg id="icon-pause" class="hidden" viewBox="0 0 20 20" width="18" height="18" fill="currentColor">
+                            <rect x="5" y="4" width="3.5" height="12" rx="1" />
+                            <rect x="11.5" y="4" width="3.5" height="12" rx="1" />
+                        </svg>
+                        <span id="icon-spinner" class="spinner hidden" aria-hidden="true"></span>
+                    </button>
+                </div>
+                <button class="icon-btn" id="btn-next" type="button" title="Next (N)">
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+                        <polygon points="4.5,4.5 12.5,10 4.5,15.5" />
+                        <rect x="14" y="4.5" width="2" height="11" rx="0.8" />
+                    </svg>
+                </button>
+                <button class="icon-btn" id="btn-repeat" type="button" title="Repeat (R)">
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                        <path d="M14 4L16.5 6.5L14 9M4 10V7.5A1 1 0 0 1 5 6.5H16.5M6 16L3.5 13.5L6 11M16 10V12.5A1 1 0 0 1 15 13.5H3.5" />
+                    </svg>
+                </button>
+            </div>
+            <div class="seek-row">
+                <span class="time-num" id="time-cur">0:00</span>
+                <div class="wave-scrubber" id="wave-scrubber" role="slider" tabindex="0" aria-label="Seek track waveform" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <canvas id="wave-canvas"></canvas>
+                </div>
+                <span class="time-num" id="time-dur">0:00</span>
+            </div>
+        </div>
+
+        <div class="pl-right">
+            <button class="icon-btn" id="btn-expand-pulse" type="button" title="Immersive Pulse View (F)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <path d="M12.5 3.5H16.5V7.5M7.5 16.5H3.5V12.5M16.5 3.5L11.5 8.5M3.5 16.5L8.5 11.5" />
+                </svg>
+            </button>
+            <button class="icon-btn active" id="btn-toggle-np" type="button" title="Now Playing / Artist Panel">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <rect x="3" y="4" width="14" height="12" rx="2" />
+                    <polygon points="8.5,7.8 13,10 8.5,12.2" fill="currentColor" stroke="none" />
+                </svg>
+            </button>
+            <button class="icon-btn" id="btn-toggle-queue" type="button" title="Queue (Q)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <line x1="4" y1="6" x2="16" y2="6" />
+                    <line x1="4" y1="10" x2="16" y2="10" />
+                    <line x1="4" y1="14" x2="11.5" y2="14" />
+                </svg>
+            </button>
+            <button class="icon-btn" id="btn-mute" type="button" title="Mute / Unmute (M)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <path d="M3.5 8H6.5L11 4.5V15.5L6.5 12H3.5V8Z" />
+                    <path d="M13.8 7.2A4 4 0 0 1 13.8 12.8M15.8 5.3A6.8 6.8 0 0 1 15.8 14.7" />
+                </svg>
+            </button>
+            <input class="range-slider vol-slider" id="volume-bar" type="range" min="0" max="100" value="85" aria-label="Volume" />
+        </div>
+    </footer>
+
+    <!-- Full-Screen Immersive Beat-Reactive Pulse View Overlay -->
+    <div class="pulse-overlay hidden" id="pulse-overlay" role="dialog" aria-modal="true" aria-label="Full-screen Now Playing">
+        <div class="pulse-overlay-glow" aria-hidden="true"></div>
+        <div class="pulse-overlay-top">
+            <span class="pulse-kicker-pill">LIVE PULSE VIEW</span>
+            <button class="round-icon-btn sm" id="btn-close-pulse" type="button" title="Close Pulse View (Esc)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="5" y1="5" x2="15" y2="15" />
+                    <line x1="15" y1="5" x2="5" y2="15" />
+                </svg>
+            </button>
+        </div>
+        <div class="pulse-stage">
+            <div class="pulse-art-frame beat-breathe" id="pv-art"></div>
+            <div class="pulse-info-col">
+                <div class="pv-title" id="pv-title">Nothing playing</div>
+                <button class="pv-artist" id="pv-artist" type="button">—</button>
+                <canvas class="pv-visualizer" id="pv-visualizer" width="520" height="84"></canvas>
+                <div class="pv-controls">
+                    <button class="icon-btn" id="pv-prev" type="button" title="Previous">
+                        <svg viewBox="0 0 20 20" width="22" height="22" fill="currentColor">
+                            <rect x="4" y="4.5" width="2" height="11" rx="0.8" />
+                            <polygon points="15.5,4.5 7.5,10 15.5,15.5" />
+                        </svg>
+                    </button>
+                    <div class="play-ring-anchor lg" id="pv-play-anchor">
+                        <button class="big-play-btn pulse-glow" id="pv-play" type="button" title="Play / Pause">
+                            <svg id="pv-icon-play" viewBox="0 0 20 20" width="26" height="26" fill="currentColor">
+                                <polygon points="6.5,4 16,10 6.5,16" />
+                            </svg>
+                            <svg id="pv-icon-pause" class="hidden" viewBox="0 0 20 20" width="26" height="26" fill="currentColor">
+                                <rect x="5" y="4" width="3.5" height="12" rx="1" />
+                                <rect x="11.5" y="4" width="3.5" height="12" rx="1" />
+                            </svg>
+                            <span id="pv-icon-spinner" class="spinner hidden" aria-hidden="true"></span>
+                        </button>
+                    </div>
+                    <button class="icon-btn" id="pv-next" type="button" title="Next">
+                        <svg viewBox="0 0 20 20" width="22" height="22" fill="currentColor">
+                            <polygon points="4.5,4.5 12.5,10 4.5,15.5" />
+                            <rect x="14" y="4.5" width="2" height="11" rx="0.8" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Onboarding Overlay: Tune Your Pulse (Pick Favorite Genres & Artists) -->
+    <div class="onboarding-modal hidden" id="onboarding-modal" role="dialog" aria-modal="true" aria-label="Tune your Pulse Play taste">
+        <div class="ob-card">
+            <div class="ob-head">
+                <div>
+                    <div class="ob-kicker">PULSE PLAY • TUNE YOUR BEAT</div>
+                    <h2 class="ob-title" id="ob-title">What moves you?</h2>
+                    <p class="ob-sub" id="ob-sub">Pick your favorite genres and artists to build your personalized mixes and radio stations.</p>
+                </div>
+                <button class="btn ghost" id="btn-ob-skip" type="button">Skip</button>
+            </div>
+            <div class="ob-body" id="ob-body"></div>
+            <div class="ob-foot">
+                <div class="ob-count" id="ob-count">0 selected</div>
+                <div class="row-btns">
+                    <button class="btn ghost hidden" id="btn-ob-back" type="button">Back</button>
+                    <button class="btn primary" id="btn-ob-next" type="button">Next: Pick Artists</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+    <audio id="audio-el" preload="auto"></audio>
+    <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1139 @@
+// Real-time Web Audio API beat detector, adaptive album-art accent extractor,
+// heartbeat waveform progress scrubber, expanding beat rings, and Pulse View visualizer.
+
+const REDUCED_MOTION = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches || false;
+
+function hashString(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; ++i) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+}
+
+// Generates a deterministic heartbeat-shaped waveform profile per track ID.
+function generateHeartbeatProfile(seedStr, barCount = 72) {
+    let s = hashString(seedStr || 'pulseplay');
+    const rand = () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return s / 4294967295;
+    };
+    const bars = new Float32Array(barCount);
+    for (let i = 0; i < barCount; ++i) {
+        // Periodic heartbeat rhythm clusters + organic variation
+        const cycle = i % 12;
+        let base = 0.24 + rand() * 0.24;
+        if (cycle === 3) base = 0.68 + rand() * 0.28;
+        else if (cycle === 4) base = 0.45 + rand() * 0.2;
+        else if (cycle === 5) base = 0.82 + rand() * 0.18;
+        else if (cycle === 6) base = 0.36 + rand() * 0.18;
+        bars[i] = Math.min(1, Math.max(0.14, base));
+    }
+    return bars;
+}
+
+export function attachTapRipple(root = document) {
+    root.addEventListener('pointerdown', (ev) => {
+        if (REDUCED_MOTION) return;
+        const btn = ev.target.closest('.btn, .pill-btn, .sp-play-btn, .big-play-btn, .ob-genre-pill');
+        if (!btn || btn.disabled) return;
+        const rect = btn.getBoundingClientRect();
+        const size = Math.max(rect.width, rect.height) * 0.65;
+        const span = document.createElement('span');
+        span.className = 'tap-ripple';
+        span.style.width = `${size}px`;
+        span.style.height = `${size}px`;
+        span.style.left = `${ev.clientX - rect.left - size / 2}px`;
+        span.style.top = `${ev.clientY - rect.top - size / 2}px`;
+        btn.appendChild(span);
+        setTimeout(() => span.remove(), 450);
+    });
+}
+
+export async function extractAlbumAccentRgb(imageUrl) {
+    if (!imageUrl) return null;
+    try {
+        const proxyUrl = imageUrl.startsWith('http')
+            ? `/api/cover-proxy?url=${encodeURIComponent(imageUrl)}`
+            : imageUrl;
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        await new Promise((resolve, reject) => {
+            img.onload = resolve;
+            img.onerror = reject;
+            img.src = proxyUrl;
+        });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 24;
+        canvas.height = 24;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, 24, 24);
+        const data = ctx.getImageData(0, 0, 24, 24).data;
+
+        let bestR = 255, bestG = 61, bestB = 104, bestScore = -1;
+        for (let i = 0; i < data.length; i += 4) {
+            const r = data[i], g = data[i + 1], b = data[i + 2];
+            const max = Math.max(r, g, b);
+            const min = Math.min(r, g, b);
+            const lum = (max + min) / 510;
+            const sat = max === 0 ? 0 : (max - min) / max;
+            // Favor vivid, punchy neon accents that read cleanly on near-black
+            if (lum < 0.24 || lum > 0.85 || sat < 0.28) continue;
+            const score = sat * 1.6 + (1 - Math.abs(lum - 0.56));
+            if (score > bestScore) {
+                bestScore = score;
+                bestR = r;
+                bestG = g;
+                bestB = b;
+            }
+        }
+        if (bestScore < 0) return null;
+        return `${bestR}, ${bestG}, ${bestB}`;
+    } catch {
+        return null;
+    }
+}
+
+export class PulseEngine {
+    constructor({ audioEl, waveCanvas, waveScrubber, visualizerCanvas, playAnchors, onSeekRatio }) {
+        this.audioEl = audioEl;
+        this.waveCanvas = waveCanvas;
+        this.waveScrubber = waveScrubber;
+        this.visualizerCanvas = visualizerCanvas;
+        this.playAnchors = playAnchors || [];
+        this.onSeekRatio = onSeekRatio;
+
+        this.ctx = null;
+        this.analyser = null;
+        this.freqData = null;
+        this.energy = 0;
+        this.prevBass = 0;
+        this.lastBeatMs = 0;
+        this.progress = 0;
+        this.profile = generateHeartbeatProfile('default', 72);
+        this.dragging = false;
+        this.rafId = 0;
+
+        this.bindScrubber();
+        this.startLoop();
+    }
+
+    ensureAudioGraph() {
+        if (this.ctx) {
+            if (this.ctx.state === 'suspended') {
+                this.ctx.resume().catch(() => {});
+            }
+            return;
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        try {
+            this.ctx = new AudioCtx();
+            const source = this.ctx.createMediaElementSource(this.audioEl);
+            this.analyser = this.ctx.createAnalyser();
+            this.analyser.fftSize = 256;
+            this.analyser.smoothingTimeConstant = 0.78;
+            source.connect(this.analyser);
+            this.analyser.connect(this.ctx.destination);
+            this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+        } catch {
+            this.analyser = null;
+        }
+    }
+
+    setTrackSeed(seed) {
+        this.profile = generateHeartbeatProfile(seed || 'pulseplay', 72);
+        this.drawWaveform();
+    }
+
+    setProgress(ratio) {
+        if (!this.dragging) {
+            this.progress = Math.max(0, Math.min(1, Number(ratio) || 0));
+        }
+    }
+
+    spawnBeatRing() {
+        if (REDUCED_MOTION) return;
+        for (const anchor of this.playAnchors) {
+            if (!anchor || anchor.offsetParent === null) continue;
+            const ring = document.createElement('span');
+            ring.className = 'beat-ring';
+            anchor.appendChild(ring);
+            setTimeout(() => ring.remove(), 650);
+        }
+    }
+
+    bindScrubber() {
+        if (!this.waveScrubber) return;
+        const calcRatio = (clientX) => {
+            const rect = this.waveScrubber.getBoundingClientRect();
+            return rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+        };
+
+        this.waveScrubber.addEventListener('pointerdown', (ev) => {
+            this.dragging = true;
+            this.waveScrubber.setPointerCapture?.(ev.pointerId);
+            this.progress = calcRatio(ev.clientX);
+            this.drawWaveform();
+        });
+
+        this.waveScrubber.addEventListener('pointermove', (ev) => {
+            if (!this.dragging) return;
+            this.progress = calcRatio(ev.clientX);
+            this.drawWaveform();
+        });
+
+        const finishSeek = (ev) => {
+            if (!this.dragging) return;
+            this.dragging = false;
+            this.progress = calcRatio(ev.clientX);
+            if (this.onSeekRatio) this.onSeekRatio(this.progress);
+        };
+        this.waveScrubber.addEventListener('pointerup', finishSeek);
+        this.waveScrubber.addEventListener('pointercancel', finishSeek);
+
+        this.waveScrubber.addEventListener('keydown', (ev) => {
+            if (ev.key === 'ArrowRight') {
+                this.progress = Math.min(1, this.progress + 0.05);
+                this.onSeekRatio?.(this.progress);
+            } else if (ev.key === 'ArrowLeft') {
+                this.progress = Math.max(0, this.progress - 0.05);
+                this.onSeekRatio?.(this.progress);
+            }
+        });
+    }
+
+    drawWaveform() {
+        const canvas = this.waveCanvas;
+        if (!canvas) return;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = Math.max(120, Math.round(canvas.clientWidth || 320));
+        const h = 24;
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+            canvas.width = w * dpr;
+            canvas.height = h * dpr;
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const style = getComputedStyle(document.documentElement);
+        const rgb = style.getPropertyValue('--dynamic-rgb').trim() || '255, 61, 104';
+        const secondary = style.getPropertyValue('--secondary').trim() || '#22f0c4';
+
+        const n = this.profile.length;
+        const step = w / n;
+        const barW = Math.max(2, step * 0.56);
+        const midY = h / 2;
+        const headIdx = Math.floor(this.progress * n);
+
+        for (let i = 0; i < n; ++i) {
+            const distFromHead = Math.abs(i - headIdx);
+            const liveBoost = distFromHead <= 3 ? this.energy * (1 - distFromHead / 4) * 0.55 : 0;
+            const amp = Math.min(1, this.profile[i] + liveBoost);
+            const barH = Math.max(3, amp * (h - 4));
+            const x = i * step + (step - barW) * 0.5;
+            const y = midY - barH / 2;
+
+            if (i < headIdx) {
+                ctx.fillStyle = `rgba(${rgb}, 0.95)`;
+            } else if (i === headIdx) {
+                ctx.fillStyle = secondary;
+            } else {
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+            }
+
+            ctx.beginPath();
+            ctx.roundRect(x, y, barW, barH, 2);
+            ctx.fill();
+        }
+    }
+
+    drawFullVisualizer() {
+        const canvas = this.visualizerCanvas;
+        if (!canvas || canvas.offsetParent === null) return;
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+
+        const style = getComputedStyle(document.documentElement);
+        const rgb = style.getPropertyValue('--dynamic-rgb').trim() || '255, 61, 104';
+        const secondary = style.getPropertyValue('--secondary').trim() || '#22f0c4';
+
+        const bars = 48;
+        const gap = 4;
+        const bw = (w - gap * (bars - 1)) / bars;
+        for (let i = 0; i < bars; ++i) {
+            const raw = this.freqData ? (this.freqData[i + 1] || 0) / 255 : 0;
+            const val = this.audioEl.paused ? 0.08 : Math.max(0.1, raw);
+            const bh = val * (h - 6);
+            const x = i * (bw + gap);
+            const y = h - bh;
+
+            const grad = ctx.createLinearGradient(0, y, 0, h);
+            grad.addColorStop(0, secondary);
+            grad.addColorStop(1, `rgba(${rgb}, 0.92)`);
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.roundRect(x, y, bw, bh, 3);
+            ctx.fill();
+        }
+    }
+
+    startLoop() {
+        const tick = (now) => {
+            if (!this.audioEl.paused && this.analyser && this.freqData) {
+                this.analyser.getByteFrequencyData(this.freqData);
+                // Measure low bass bins (roughly 40–180 Hz)
+                let bassSum = 0;
+                for (let i = 1; i <= 7; ++i) bassSum += this.freqData[i];
+                const bass = bassSum / (7 * 255);
+                this.energy = this.energy * 0.72 + bass * 0.28;
+
+                // Beat spike trigger
+                if (bass > 0.56 && bass - this.prevBass > 0.075 && now - this.lastBeatMs > 230) {
+                    this.lastBeatMs = now;
+                    this.spawnBeatRing();
+                }
+                this.prevBass = bass;
+            } else {
+                this.energy *= 0.88;
+                this.prevBass = 0;
+            }
+
+            const root = document.documentElement;
+            const clamped = Math.min(1, Math.max(0, this.energy));
+            root.style.setProperty('--beat-energy', clamped.toFixed(3));
+            root.style.setProperty('--beat-scale', REDUCED_MOTION ? '1' : (1 + clamped * 0.032).toFixed(4));
+
+            this.drawWaveform();
+            this.drawFullVisualizer();
+            this.rafId = requestAnimationFrame(tick);
+        };
+        this.rafId = requestAnimationFrame(tick);
+    }
+}
+
+const LIVE_THEMES = new Set([
+    'cosmic-drift',
+    'aurora-borealis',
+    'cyber-rain',
+    'sakura-breeze',
+    'solar-ember',
+    'abyssal-biolume',
+]);
+
+/**
+ * Multi-scene beat-reactive animated canvas backdrop for all Live Themes:
+ * - cosmic-drift: parallax starfield + tumbling rocky asteroids + shooting meteors
+ * - aurora-borealis: flowing northern-lights plasma curtains + arctic stars + ice motes
+ * - cyber-rain: neon Tokyo angled rain streaks + bokeh city orbs + bass lightning shimmer
+ * - sakura-breeze: moonlit tumbling cherry blossom petals + warm floating fireflies
+ * - solar-ember: volcanic rising glowing embers + drifting ash flakes + bass flares
+ * - abyssal-biolume: underwater swaying light shafts + pulsing jellyfish + glowing plankton
+ *
+ * Pauses completely (0% CPU) when a static theme is selected or window is hidden.
+ */
+export class ThemeBackdrop {
+    constructor(canvas, getEnergy = () => 0) {
+        this.canvas = canvas;
+        this.getEnergy = getEnergy;
+        this.mode = null;
+        this.rafId = 0;
+        this.width = 0;
+        this.height = 0;
+        this.dpr = 1;
+        this.lastTime = 0;
+
+        // Scene entity pools
+        this.stars = [];
+        this.asteroids = [];
+        this.meteors = [];
+        this.sparks = [];
+        this.drops = [];
+        this.bokeh = [];
+        this.petals = [];
+        this.embers = [];
+        this.jellies = [];
+        this.motes = [];
+        this.flashAlpha = 0;
+        this.nextMeteorIn = 1.4;
+        this.nextAsteroidIn = 0.8;
+
+        this.onResize = () => {
+            if (!this.mode) return;
+            this.resize();
+            this.seedScene(this.mode);
+        };
+        this.onVisibility = () => {
+            if (!this.mode) return;
+            if (document.hidden) {
+                this.stopLoop();
+            } else {
+                this.lastTime = performance.now();
+                this.startLoop();
+            }
+        };
+    }
+
+    setTheme(themeId) {
+        const nextMode = LIVE_THEMES.has(themeId) ? themeId : null;
+        if (nextMode === this.mode) return;
+        const wasActive = Boolean(this.mode);
+        this.mode = nextMode;
+        if (!this.canvas) return;
+
+        if (nextMode) {
+            this.canvas.classList.remove('hidden');
+            this.resize();
+            this.seedScene(nextMode);
+            if (!wasActive) {
+                window.addEventListener('resize', this.onResize);
+                document.addEventListener('visibilitychange', this.onVisibility);
+            }
+            this.lastTime = performance.now();
+            if (REDUCED_MOTION) {
+                this.stopLoop();
+                this.render(0, this.lastTime * 0.001);
+            } else {
+                this.startLoop();
+            }
+        } else {
+            this.stopLoop();
+            if (wasActive) {
+                window.removeEventListener('resize', this.onResize);
+                document.removeEventListener('visibilitychange', this.onVisibility);
+            }
+            this.canvas.classList.add('hidden');
+            const ctx = this.canvas.getContext('2d');
+            if (ctx) ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        }
+    }
+
+    resize() {
+        this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+        this.width = Math.max(320, window.innerWidth);
+        this.height = Math.max(240, window.innerHeight);
+        this.canvas.width = Math.floor(this.width * this.dpr);
+        this.canvas.height = Math.floor(this.height * this.dpr);
+    }
+
+    seedScene(mode) {
+        this.stars = [];
+        this.asteroids = [];
+        this.meteors = [];
+        this.sparks = [];
+        this.drops = [];
+        this.bokeh = [];
+        this.petals = [];
+        this.embers = [];
+        this.jellies = [];
+        this.motes = [];
+        this.flashAlpha = 0;
+
+        if (mode === 'cosmic-drift') {
+            this.seedStars(190, true);
+            for (let i = 0; i < 3; i++) this.spawnAsteroid(true);
+            this.spawnMeteor();
+        } else if (mode === 'aurora-borealis') {
+            this.seedStars(140, false);
+            for (let i = 0; i < 42; i++) {
+                this.motes.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 0.8 + Math.random() * 1.8,
+                    vx: (Math.random() - 0.5) * 14,
+                    vy: -6 - Math.random() * 14,
+                    phase: Math.random() * Math.PI * 2,
+                    color: Math.random() < 0.6 ? '110, 255, 224' : '196, 148, 255',
+                });
+            }
+        } else if (mode === 'cyber-rain') {
+            const bokehColors = ['0, 229, 255', '255, 42, 133', '132, 94, 247'];
+            for (let i = 0; i < 16; i++) {
+                this.bokeh.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 28 + Math.random() * 68,
+                    vx: (Math.random() - 0.5) * 12,
+                    vy: (Math.random() - 0.5) * 8,
+                    phase: Math.random() * Math.PI * 2,
+                    color: bokehColors[i % bokehColors.length],
+                });
+            }
+            const dropCount = Math.min(180, Math.max(95, Math.floor(this.width / 8)));
+            for (let i = 0; i < dropCount; i++) {
+                const depth = Math.random();
+                const speed = 420 + depth * 520;
+                this.drops.push({
+                    x: Math.random() * (this.width + 200),
+                    y: Math.random() * this.height,
+                    len: 16 + depth * 36,
+                    vx: -speed * 0.22,
+                    vy: speed,
+                    alpha: 0.14 + depth * 0.42,
+                    width: 0.7 + depth * 1.1,
+                    color: Math.random() < 0.72 ? '0, 229, 255' : '255, 42, 133',
+                });
+            }
+        } else if (mode === 'sakura-breeze') {
+            this.seedStars(55, false);
+            for (let i = 0; i < 48; i++) {
+                const depth = Math.random();
+                this.petals.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    size: 4.5 + depth * 6.5,
+                    vx: -24 - depth * 42,
+                    vy: 18 + depth * 36,
+                    rot: Math.random() * Math.PI * 2,
+                    vrot: (Math.random() - 0.5) * 2.2,
+                    flip: Math.random() * Math.PI * 2,
+                    vflip: 1.4 + Math.random() * 2.4,
+                    swayPhase: Math.random() * Math.PI * 2,
+                    alpha: 0.35 + depth * 0.55,
+                    pink: Math.random() < 0.68 ? '255, 166, 201' : '255, 214, 232',
+                });
+            }
+            for (let i = 0; i < 24; i++) {
+                this.motes.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 1.5 + Math.random() * 2.2,
+                    vx: (Math.random() - 0.5) * 18,
+                    vy: -8 - Math.random() * 14,
+                    phase: Math.random() * Math.PI * 2,
+                    color: '255, 220, 152',
+                });
+            }
+        } else if (mode === 'solar-ember') {
+            for (let i = 0; i < 95; i++) {
+                const depth = Math.random();
+                this.embers.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 1.0 + depth * 2.6,
+                    vy: -(24 + depth * 64),
+                    vx: (Math.random() - 0.5) * 22,
+                    phase: Math.random() * Math.PI * 2,
+                    sway: 12 + Math.random() * 28,
+                    hot: Math.random(),
+                });
+            }
+        } else if (mode === 'abyssal-biolume') {
+            for (let i = 0; i < 7; i++) {
+                const scale = 0.55 + Math.random() * 0.85;
+                this.jellies.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    scale,
+                    vy: -(8 + Math.random() * 14),
+                    vx: (Math.random() - 0.5) * 10,
+                    phase: Math.random() * Math.PI * 2,
+                    color: Math.random() < 0.6 ? '36, 216, 255' : '138, 114, 255',
+                });
+            }
+            for (let i = 0; i < 85; i++) {
+                this.motes.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 0.9 + Math.random() * 2.0,
+                    vx: (Math.random() - 0.5) * 12,
+                    vy: -(5 + Math.random() * 16),
+                    phase: Math.random() * Math.PI * 2,
+                    color: Math.random() < 0.65 ? '86, 232, 255' : '168, 146, 255',
+                });
+            }
+        }
+    }
+
+    seedStars(maxCount, drift) {
+        const count = Math.min(maxCount, Math.max(60, Math.floor((this.width * this.height) / 7600)));
+        const tints = ['255,255,255', '196,218,255', '172,240,255', '224,204,255', '255,232,196'];
+        this.stars = [];
+        for (let i = 0; i < count; i++) {
+            const depth = Math.random();
+            const speed = drift ? 4 + depth * 22 : 0.8 + depth * 2.4;
+            this.stars.push({
+                x: Math.random() * this.width,
+                y: Math.random() * this.height,
+                r: 0.6 + depth * 1.5,
+                vx: drift ? -speed * 0.32 : -speed * 0.2,
+                vy: drift ? speed * 0.52 : 0,
+                alpha: 0.26 + depth * 0.65,
+                phase: Math.random() * Math.PI * 2,
+                twinkleSpeed: 0.9 + Math.random() * 2.4,
+                tint: tints[i % tints.length],
+                depth,
+            });
+        }
+    }
+
+    spawnAsteroid(randomY = false) {
+        const fromTop = randomY ? true : Math.random() < 0.72;
+        const x = fromTop ? Math.random() * (this.width * 1.15) : this.width + 40;
+        const y = randomY
+            ? Math.random() * (this.height * 0.75)
+            : (fromTop ? -36 - Math.random() * 60 : Math.random() * (this.height * 0.55));
+        const radius = 5.5 + Math.random() * 9.5;
+        const speed = 58 + Math.random() * 78;
+        const angle = (118 + Math.random() * 22) * (Math.PI / 180);
+        const verts = [];
+        const sides = 7 + Math.floor(Math.random() * 4);
+        for (let i = 0; i < sides; i++) {
+            const a = (i / sides) * Math.PI * 2;
+            const jitter = 0.72 + Math.random() * 0.42;
+            verts.push({ x: Math.cos(a) * radius * jitter, y: Math.sin(a) * radius * jitter });
+        }
+        const hot = Math.random() < 0.55;
+        this.asteroids.push({
+            x, y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            radius,
+            rot: Math.random() * Math.PI * 2,
+            vrot: (Math.random() - 0.5) * 2.4,
+            verts,
+            glowColor: hot ? '255, 138, 76' : '116, 198, 255',
+            trailLen: 55 + radius * 7,
+            sparkTimer: 0,
+        });
+    }
+
+    spawnMeteor() {
+        const x = this.width * (0.2 + Math.random() * 0.95);
+        const y = -20 - Math.random() * 80;
+        const speed = 420 + Math.random() * 340;
+        const angle = (122 + Math.random() * 16) * (Math.PI / 180);
+        const colors = ['156, 232, 255', '196, 178, 255', '255, 224, 176'];
+        this.meteors.push({
+            x, y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            len: 95 + Math.random() * 110,
+            life: 0,
+            maxLife: 0.9 + Math.random() * 0.8,
+            color: colors[Math.floor(Math.random() * colors.length)],
+        });
+    }
+
+    startLoop() {
+        if (this.rafId) return;
+        const frame = (now) => {
+            if (!this.mode || document.hidden) {
+                this.rafId = 0;
+                return;
+            }
+            const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+            this.lastTime = now;
+            this.render(dt, now * 0.001);
+            this.rafId = requestAnimationFrame(frame);
+        };
+        this.rafId = requestAnimationFrame(frame);
+    }
+
+    stopLoop() {
+        if (this.rafId) {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = 0;
+        }
+    }
+
+    drawStars(ctx, dt, t, energy, speedBoost) {
+        const w = this.width;
+        const h = this.height;
+        for (let i = 0; i < this.stars.length; i++) {
+            const s = this.stars[i];
+            if (dt > 0) {
+                s.x += s.vx * dt * speedBoost;
+                s.y += s.vy * dt * speedBoost;
+                if (s.x < -4) s.x = w + 4;
+                if (s.y > h + 4) {
+                    s.y = -4;
+                    s.x = Math.random() * w;
+                }
+            }
+            const twinkle = 0.62 + 0.38 * Math.sin(t * s.twinkleSpeed + s.phase);
+            const alpha = Math.min(1, s.alpha * twinkle + energy * 0.14 * s.depth);
+            ctx.fillStyle = `rgba(${s.tint}, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+            ctx.fill();
+            if (s.r > 1.75) {
+                ctx.fillStyle = `rgba(${s.tint}, ${(alpha * 0.22).toFixed(3)})`;
+                ctx.beginPath();
+                ctx.arc(s.x, s.y, s.r * 2.8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+    }
+
+    drawMotes(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        for (let i = 0; i < this.motes.length; i++) {
+            const m = this.motes[i];
+            if (dt > 0) {
+                m.x += (m.vx + Math.sin(t * 0.9 + m.phase) * 10) * dt;
+                m.y += m.vy * dt * (1 + energy * 0.45);
+                if (m.y < -12) {
+                    m.y = h + 12;
+                    m.x = Math.random() * w;
+                }
+                if (m.x < -12) m.x = w + 12;
+                if (m.x > w + 12) m.x = -12;
+            }
+            const pulse = 0.45 + 0.55 * Math.sin(t * 2.2 + m.phase);
+            const alpha = Math.min(1, (0.35 + energy * 0.25) * pulse);
+            const glow = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, m.r * 3.8);
+            glow.addColorStop(0, `rgba(${m.color}, ${alpha.toFixed(3)})`);
+            glow.addColorStop(1, `rgba(${m.color}, 0)`);
+            ctx.fillStyle = glow;
+            ctx.beginPath();
+            ctx.arc(m.x, m.y, m.r * 3.8, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    renderCosmic(ctx, dt, t, energy) {
+        const h = this.height;
+        this.drawStars(ctx, dt, t, energy, 1 + energy * 0.65);
+
+        if (dt > 0) {
+            this.nextMeteorIn -= dt;
+            if (this.nextMeteorIn <= 0 && this.meteors.length < 3) {
+                this.spawnMeteor();
+                this.nextMeteorIn = 2.2 + Math.random() * 3.8;
+            }
+        }
+        for (let i = this.meteors.length - 1; i >= 0; i--) {
+            const m = this.meteors[i];
+            m.life += dt;
+            m.x += m.vx * dt;
+            m.y += m.vy * dt;
+            const prog = m.life / m.maxLife;
+            if (prog >= 1 || m.x < -200 || m.y > h + 200) {
+                this.meteors.splice(i, 1);
+                continue;
+            }
+            const fade = Math.sin(prog * Math.PI);
+            const mag = Math.hypot(m.vx, m.vy) || 1;
+            const tx = m.x - (m.vx / mag) * m.len;
+            const ty = m.y - (m.vy / mag) * m.len;
+            const grad = ctx.createLinearGradient(m.x, m.y, tx, ty);
+            grad.addColorStop(0, `rgba(255, 255, 255, ${(0.95 * fade).toFixed(3)})`);
+            grad.addColorStop(0.28, `rgba(${m.color}, ${(0.65 * fade).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${m.color}, 0)`);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 2.1;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(m.x, m.y);
+            ctx.lineTo(tx, ty);
+            ctx.stroke();
+            ctx.fillStyle = `rgba(255, 255, 255, ${(0.95 * fade).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(m.x, m.y, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        if (dt > 0) {
+            this.nextAsteroidIn -= dt;
+            if (this.nextAsteroidIn <= 0 && this.asteroids.length < 6) {
+                this.spawnAsteroid(false);
+                this.nextAsteroidIn = 1.6 + Math.random() * 2.6;
+            }
+        }
+        for (let i = this.asteroids.length - 1; i >= 0; i--) {
+            const a = this.asteroids[i];
+            a.x += a.vx * dt * (1 + energy * 0.25);
+            a.y += a.vy * dt * (1 + energy * 0.25);
+            a.rot += a.vrot * dt;
+            if (a.x < -160 || a.y > h + 160) {
+                this.asteroids.splice(i, 1);
+                continue;
+            }
+            if (dt > 0) {
+                a.sparkTimer -= dt;
+                if (a.sparkTimer <= 0 && this.sparks.length < 48) {
+                    a.sparkTimer = 0.08 + Math.random() * 0.1;
+                    this.sparks.push({
+                        x: a.x + (Math.random() - 0.5) * a.radius,
+                        y: a.y + (Math.random() - 0.5) * a.radius,
+                        vx: -a.vx * 0.18 + (Math.random() - 0.5) * 24,
+                        vy: -a.vy * 0.18 + (Math.random() - 0.5) * 24,
+                        r: 1 + Math.random() * 1.6,
+                        life: 0,
+                        maxLife: 0.45 + Math.random() * 0.45,
+                        color: a.glowColor,
+                    });
+                }
+            }
+            const mag = Math.hypot(a.vx, a.vy) || 1;
+            const tailX = a.x - (a.vx / mag) * a.trailLen;
+            const tailY = a.y - (a.vy / mag) * a.trailLen;
+            const tGrad = ctx.createLinearGradient(a.x, a.y, tailX, tailY);
+            tGrad.addColorStop(0, `rgba(${a.glowColor}, 0.38)`);
+            tGrad.addColorStop(0.5, `rgba(${a.glowColor}, 0.12)`);
+            tGrad.addColorStop(1, `rgba(${a.glowColor}, 0)`);
+            ctx.strokeStyle = tGrad;
+            ctx.lineWidth = a.radius * 1.15;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(tailX, tailY);
+            ctx.stroke();
+
+            ctx.save();
+            ctx.translate(a.x, a.y);
+            ctx.rotate(a.rot);
+            ctx.beginPath();
+            for (let v = 0; v < a.verts.length; v++) {
+                const pt = a.verts[v];
+                if (v === 0) ctx.moveTo(pt.x, pt.y);
+                else ctx.lineTo(pt.x, pt.y);
+            }
+            ctx.closePath();
+            const rockGrad = ctx.createRadialGradient(-a.radius * 0.3, -a.radius * 0.3, 1, 0, 0, a.radius * 1.25);
+            rockGrad.addColorStop(0, '#7884a8');
+            rockGrad.addColorStop(0.55, '#333b56');
+            rockGrad.addColorStop(1, '#141828');
+            ctx.fillStyle = rockGrad;
+            ctx.fill();
+            ctx.strokeStyle = `rgba(${a.glowColor}, 0.55)`;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        for (let i = this.sparks.length - 1; i >= 0; i--) {
+            const sp = this.sparks[i];
+            sp.life += dt;
+            sp.x += sp.vx * dt;
+            sp.y += sp.vy * dt;
+            if (sp.life >= sp.maxLife) {
+                this.sparks.splice(i, 1);
+                continue;
+            }
+            const alpha = (1 - sp.life / sp.maxLife) * 0.72;
+            ctx.fillStyle = `rgba(${sp.color}, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    renderAurora(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        this.drawStars(ctx, dt, t, energy, 1);
+
+        const bands = [
+            { yBase: h * 0.24, amp: 52, freq: 0.0032, speed: 0.42, c1: '46, 242, 184', c2: '34, 211, 238', height: h * 0.36, alpha: 0.2 },
+            { yBase: h * 0.34, amp: 68, freq: 0.0024, speed: -0.34, c1: '56, 232, 255', c2: '168, 85, 247', height: h * 0.4, alpha: 0.17 },
+            { yBase: h * 0.18, amp: 38, freq: 0.0044, speed: 0.58, c1: '168, 85, 247', c2: '236, 72, 153', height: h * 0.28, alpha: 0.14 },
+        ];
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let b = 0; b < bands.length; b++) {
+            const band = bands[b];
+            const boost = 1 + energy * 0.55;
+            const grad = ctx.createLinearGradient(0, band.yBase - 80, 0, band.yBase + band.height);
+            grad.addColorStop(0, `rgba(${band.c1}, 0)`);
+            grad.addColorStop(0.32, `rgba(${band.c1}, ${(band.alpha * boost).toFixed(3)})`);
+            grad.addColorStop(0.68, `rgba(${band.c2}, ${(band.alpha * 0.7 * boost).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${band.c2}, 0)`);
+
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            const step = 36;
+            for (let x = 0; x <= w + step; x += step) {
+                const wave =
+                    Math.sin(x * band.freq + t * band.speed + b * 1.7) * band.amp +
+                    Math.cos(x * band.freq * 1.9 - t * band.speed * 0.7) * (band.amp * 0.38);
+                const y = band.yBase + wave;
+                if (x === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.lineTo(w + step, band.yBase + band.height);
+            ctx.lineTo(0, band.yBase + band.height);
+            ctx.closePath();
+            ctx.fill();
+        }
+        ctx.restore();
+
+        this.drawMotes(ctx, dt, t, energy);
+    }
+
+    renderCyberRain(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+
+        // Soft drifting neon city bokeh
+        for (let i = 0; i < this.bokeh.length; i++) {
+            const bk = this.bokeh[i];
+            if (dt > 0) {
+                bk.x += bk.vx * dt;
+                bk.y += bk.vy * dt;
+                if (bk.x < -bk.r) bk.x = w + bk.r;
+                if (bk.x > w + bk.r) bk.x = -bk.r;
+                if (bk.y < -bk.r) bk.y = h + bk.r;
+                if (bk.y > h + bk.r) bk.y = -bk.r;
+            }
+            const pulse = 0.055 + 0.03 * Math.sin(t * 1.1 + bk.phase) + energy * 0.035;
+            const g = ctx.createRadialGradient(bk.x, bk.y, 0, bk.x, bk.y, bk.r);
+            g.addColorStop(0, `rgba(${bk.color}, ${pulse.toFixed(3)})`);
+            g.addColorStop(1, `rgba(${bk.color}, 0)`);
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(bk.x, bk.y, bk.r, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        // Occasional subtle neon lightning shimmer on bass spikes
+        if (energy > 0.62 && Math.random() < 0.06) {
+            this.flashAlpha = Math.max(this.flashAlpha, 0.12);
+        }
+        if (this.flashAlpha > 0.002) {
+            ctx.fillStyle = `rgba(120, 228, 255, ${this.flashAlpha.toFixed(3)})`;
+            ctx.fillRect(0, 0, w, h);
+            this.flashAlpha *= Math.pow(0.06, dt);
+        }
+
+        // Angled neon rain streaks
+        const speedMul = 1 + energy * 0.45;
+        ctx.lineCap = 'round';
+        for (let i = 0; i < this.drops.length; i++) {
+            const d = this.drops[i];
+            if (dt > 0) {
+                d.x += d.vx * dt * speedMul;
+                d.y += d.vy * dt * speedMul;
+                if (d.y > h + d.len || d.x < -60) {
+                    d.y = -d.len - Math.random() * 140;
+                    d.x = Math.random() * (w + 220);
+                }
+            }
+            const mag = Math.hypot(d.vx, d.vy) || 1;
+            const tx = d.x - (d.vx / mag) * d.len;
+            const ty = d.y - (d.vy / mag) * d.len;
+            const grad = ctx.createLinearGradient(d.x, d.y, tx, ty);
+            grad.addColorStop(0, `rgba(${d.color}, ${Math.min(0.85, d.alpha + energy * 0.2).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${d.color}, 0)`);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = d.width;
+            ctx.beginPath();
+            ctx.moveTo(d.x, d.y);
+            ctx.lineTo(tx, ty);
+            ctx.stroke();
+        }
+    }
+
+    renderSakura(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        this.drawStars(ctx, dt, t, energy, 0.6);
+
+        // Soft moon halo in upper-right sky
+        const mx = w * 0.82;
+        const my = h * 0.16;
+        const halo = ctx.createRadialGradient(mx, my, 8, mx, my, 150);
+        halo.addColorStop(0, 'rgba(255, 232, 206, 0.22)');
+        halo.addColorStop(0.35, 'rgba(255, 178, 210, 0.08)');
+        halo.addColorStop(1, 'rgba(255, 143, 184, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(mx, my, 150, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Swirling cherry blossom petals
+        const windBoost = 1 + energy * 0.4;
+        for (let i = 0; i < this.petals.length; i++) {
+            const p = this.petals[i];
+            if (dt > 0) {
+                const gust = Math.sin(t * 0.8 + p.swayPhase) * 24;
+                p.x += (p.vx + gust) * dt * windBoost;
+                p.y += p.vy * dt * windBoost;
+                p.rot += p.vrot * dt;
+                p.flip += p.vflip * dt;
+                if (p.y > h + 24 || p.x < -40) {
+                    p.y = -20 - Math.random() * 80;
+                    p.x = Math.random() * (w + 180);
+                }
+            }
+            const scaleY = 0.35 + Math.abs(Math.cos(p.flip)) * 0.65;
+            ctx.save();
+            ctx.translate(p.x, p.y);
+            ctx.rotate(p.rot);
+            ctx.scale(1, scaleY);
+            ctx.fillStyle = `rgba(${p.pink}, ${p.alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.moveTo(0, -p.size);
+            ctx.bezierCurveTo(p.size * 0.85, -p.size * 0.55, p.size * 0.75, p.size * 0.65, 0, p.size);
+            ctx.bezierCurveTo(-p.size * 0.75, p.size * 0.65, -p.size * 0.85, -p.size * 0.55, 0, -p.size);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // Warm fireflies
+        this.drawMotes(ctx, dt, t, energy);
+    }
+
+    renderSolarEmber(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+
+        // Bottom furnace heat glow
+        const furnace = ctx.createLinearGradient(0, h, 0, h * 0.45);
+        furnace.addColorStop(0, `rgba(255, 92, 32, ${(0.22 + energy * 0.16).toFixed(3)})`);
+        furnace.addColorStop(0.45, `rgba(255, 148, 48, ${(0.07 + energy * 0.06).toFixed(3)})`);
+        furnace.addColorStop(1, 'rgba(255, 106, 43, 0)');
+        ctx.fillStyle = furnace;
+        ctx.fillRect(0, h * 0.45, w, h * 0.55);
+
+        const riseBoost = 1 + energy * 0.85;
+        for (let i = 0; i < this.embers.length; i++) {
+            const e = this.embers[i];
+            if (dt > 0) {
+                e.y += e.vy * dt * riseBoost;
+                e.x += (e.vx + Math.sin(t * 1.8 + e.phase) * e.sway) * dt;
+                if (e.y < -20) {
+                    e.y = h + 10 + Math.random() * 60;
+                    e.x = Math.random() * w;
+                }
+                if (e.x < -20) e.x = w + 20;
+                if (e.x > w + 20) e.x = -20;
+            }
+            const lifeFade = Math.max(0, Math.min(1, (e.y / h) * 1.15));
+            const flicker = 0.65 + 0.35 * Math.sin(t * 7.5 + e.phase);
+            const alpha = Math.min(1, (0.35 + lifeFade * 0.65) * flicker);
+            const color = e.hot > 0.45 ? '255, 186, 74' : '255, 96, 42';
+
+            const glow = ctx.createRadialGradient(e.x, e.y, 0, e.x, e.y, e.r * 3.8);
+            glow.addColorStop(0, `rgba(255, 240, 200, ${alpha.toFixed(3)})`);
+            glow.addColorStop(0.35, `rgba(${color}, ${(alpha * 0.7).toFixed(3)})`);
+            glow.addColorStop(1, `rgba(${color}, 0)`);
+            ctx.fillStyle = glow;
+            ctx.beginPath();
+            ctx.arc(e.x, e.y, e.r * 3.8, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    renderAbyssal(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+
+        // Swaying underwater light rays from above
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let i = 0; i < 5; i++) {
+            const baseX = w * (0.14 + i * 0.18) + Math.sin(t * 0.32 + i * 1.3) * 48;
+            const spread = 80 + i * 18;
+            const rayGrad = ctx.createLinearGradient(baseX, 0, baseX + 120, h * 0.85);
+            rayGrad.addColorStop(0, `rgba(64, 224, 255, ${(0.08 + energy * 0.05).toFixed(3)})`);
+            rayGrad.addColorStop(1, 'rgba(36, 216, 255, 0)');
+            ctx.fillStyle = rayGrad;
+            ctx.beginPath();
+            ctx.moveTo(baseX - spread * 0.45, 0);
+            ctx.lineTo(baseX + spread * 0.45, 0);
+            ctx.lineTo(baseX + spread * 1.5, h * 0.9);
+            ctx.lineTo(baseX - spread * 0.2, h * 0.9);
+            ctx.closePath();
+            ctx.fill();
+        }
+        ctx.restore();
+
+        // Pulsing translucent bioluminescent jellyfish
+        for (let i = 0; i < this.jellies.length; i++) {
+            const j = this.jellies[i];
+            const pulse = Math.sin(t * 1.9 + j.phase);
+            if (dt > 0) {
+                j.y += (j.vy * (0.75 + Math.max(0, pulse) * 0.65)) * dt * (1 + energy * 0.35);
+                j.x += (j.vx + Math.sin(t * 0.6 + j.phase) * 9) * dt;
+                if (j.y < -90) {
+                    j.y = h + 90;
+                    j.x = Math.random() * w;
+                }
+                if (j.x < -70) j.x = w + 70;
+                if (j.x > w + 70) j.x = -70;
+            }
+
+            const rx = (22 + pulse * 3.5) * j.scale;
+            const ry = (15 - pulse * 2.2) * j.scale;
+            const glowAlpha = 0.24 + (pulse * 0.5 + 0.5) * 0.14 + energy * 0.14;
+
+            ctx.save();
+            ctx.translate(j.x, j.y);
+
+            // Trailing tentacles
+            ctx.strokeStyle = `rgba(${j.color}, ${(glowAlpha * 0.65).toFixed(3)})`;
+            ctx.lineWidth = 1.2 * j.scale;
+            for (let k = -2; k <= 2; k++) {
+                const ox = k * rx * 0.32;
+                ctx.beginPath();
+                ctx.moveTo(ox, 2);
+                const sway1 = Math.sin(t * 2.4 + j.phase + k) * 9 * j.scale;
+                const sway2 = Math.cos(t * 1.9 + j.phase + k * 0.7) * 13 * j.scale;
+                ctx.bezierCurveTo(ox + sway1, 18 * j.scale, ox - sway2, 34 * j.scale, ox + sway2 * 0.7, 52 * j.scale);
+                ctx.stroke();
+            }
+
+            // Translucent bell dome
+            const bellGrad = ctx.createRadialGradient(0, -ry * 0.35, 2, 0, 0, rx * 1.3);
+            bellGrad.addColorStop(0, `rgba(220, 250, 255, ${(glowAlpha * 1.3).toFixed(3)})`);
+            bellGrad.addColorStop(0.55, `rgba(${j.color}, ${glowAlpha.toFixed(3)})`);
+            bellGrad.addColorStop(1, `rgba(${j.color}, 0.04)`);
+            ctx.fillStyle = bellGrad;
+            ctx.beginPath();
+            ctx.ellipse(0, 0, rx, ry, 0, Math.PI, 0, false);
+            ctx.quadraticCurveTo(0, ry * 0.35, -rx, 0);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // Bioluminescent plankton
+        this.drawMotes(ctx, dt, t, energy);
+    }
+
+    render(dt, t) {
+        const ctx = this.canvas.getContext('2d');
+        if (!ctx || !this.mode) return;
+
+        const w = this.width;
+        const h = this.height;
+        const energy = Math.min(1, Math.max(0, Number(this.getEnergy()) || 0));
+
+        ctx.save();
+        ctx.scale(this.dpr, this.dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        switch (this.mode) {
+            case 'cosmic-drift':
+                this.renderCosmic(ctx, dt, t, energy);
+                break;
+            case 'aurora-borealis':
+                this.renderAurora(ctx, dt, t, energy);
+                break;
+            case 'cyber-rain':
+                this.renderCyberRain(ctx, dt, t, energy);
+                break;
+            case 'sakura-breeze':
+                this.renderSakura(ctx, dt, t, energy);
+                break;
+            case 'solar-ember':
+                this.renderSolarEmber(ctx, dt, t, energy);
+                break;
+            case 'abyssal-biolume':
+                this.renderAbyssal(ctx, dt, t, energy);
+                break;
+            default:
+                break;
+        }
+
+        ctx.restore();
+    }
+}

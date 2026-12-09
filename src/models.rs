@@ -1,0 +1,314 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub product: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub artist_id: String,
+    #[serde(default)]
+    pub artist_image: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_id: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub spotify_uri: String,
+    #[serde(default)]
+    pub preview_url: String,
+    #[serde(default)]
+    pub youtube_id: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAlbum {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Library {
+    #[serde(default)]
+    pub profile: Option<UserProfile>,
+    #[serde(default)]
+    pub liked_tracks: Vec<Track>,
+    #[serde(default)]
+    pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub albums: Vec<SavedAlbum>,
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default)]
+    pub spotify_client_id: String,
+    #[serde(default)]
+    pub local_music_dir: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub custom_css: String,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub onboarding_complete: bool,
+    #[serde(default)]
+    pub favorite_genres: Vec<String>,
+    #[serde(default)]
+    pub favorite_artists: Vec<String>,
+}
+
+fn default_theme() -> String {
+    "pulse-coral".to_string()
+}
+
+fn default_volume() -> f64 {
+    0.85
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            spotify_client_id: String::new(),
+            local_music_dir: String::new(),
+            theme: default_theme(),
+            custom_css: String::new(),
+            volume: default_volume(),
+            onboarding_complete: false,
+            favorite_genres: Vec::new(),
+            favorite_artists: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentTrack {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub artist_id: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub played_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct History {
+    #[serde(default)]
+    pub recent_tracks: Vec<RecentTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub fans: u64,
+    pub album_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: String,
+    pub image: String,
+    pub release_date: String,
+    pub track_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistProfile {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub fans: u64,
+    pub album_count: u64,
+    pub top_tracks: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub related_artists: Vec<Artist>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDetails {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: String,
+    pub image: String,
+    pub release_date: String,
+    pub track_count: u64,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixCard {
+    pub id: String,
+    pub artist_id: String,
+    pub artist_name: String,
+    pub title: String,
+    pub subtitle: String,
+    pub image: String,
+    pub accent_color: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationCard {
+    pub id: String,
+    pub artist_id: String,
+    pub artist_name: String,
+    pub title: String,
+    pub subtitle: String,
+    pub center_image: String,
+    pub left_image: String,
+    pub right_image: String,
+    pub bg_color: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowcaseCard {
+    pub id: String,
+    pub kind: String,
+    pub artist_id: String,
+    pub kicker: String,
+    pub title: String,
+    pub subtitle: String,
+    pub image: String,
+    pub accent_color: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationDetails {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub artist_name: String,
+    pub artist_id: String,
+    pub image: String,
+    pub related_images: Vec<String>,
+    pub subtitle: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeFeed {
+    pub top_mixes: Vec<MixCard>,
+    pub stations: Vec<StationCard>,
+    pub favorite_artists: Vec<Artist>,
+    pub arab_trending: Vec<Track>,
+    pub recommended_today: Vec<Track>,
+    pub made_for_you: Vec<ShowcaseCard>,
+    pub global_tracks: Vec<Track>,
+    pub global_albums: Vec<AlbumSummary>,
+    pub tracks: Vec<Track>,
+    pub artists: Vec<Artist>,
+    pub albums: Vec<AlbumSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopResult {
+    pub kind: String,
+    pub item: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub source: String,
+    pub top_result: Option<TopResult>,
+    pub tracks: Vec<Track>,
+    pub artists: Vec<Artist>,
+    pub albums: Vec<AlbumSummary>,
+}

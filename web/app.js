@@ -1,0 +1,2788 @@
+import { PulseEngine, ThemeBackdrop, attachTapRipple, extractAlbumAccentRgb } from './pulse-engine.js';
+
+const THEMES = [
+    { id: 'cosmic-drift', name: 'Cosmic Drift', sub: 'Stars & asteroids', color: '#8b7dff', rgb: '139, 125, 255', live: true },
+    { id: 'aurora-borealis', name: 'Aurora Borealis', sub: 'Northern lights', color: '#2ef2b8', rgb: '46, 242, 184', live: true },
+    { id: 'cyber-rain', name: 'Cyber Rain', sub: 'Neon rain & bokeh', color: '#00e5ff', rgb: '0, 229, 255', live: true },
+    { id: 'sakura-breeze', name: 'Sakura Breeze', sub: 'Petals & fireflies', color: '#ff8fb8', rgb: '255, 143, 184', live: true },
+    { id: 'solar-ember', name: 'Solar Ember', sub: 'Rising fire sparks', color: '#ff6a2b', rgb: '255, 106, 43', live: true },
+    { id: 'abyssal-biolume', name: 'Abyssal Biolume', sub: 'Deep sea jellyfish', color: '#24d8ff', rgb: '36, 216, 255', live: true },
+    { id: 'pulse-coral', name: 'Pulse Coral', color: '#ff3d68', rgb: '255, 61, 104', live: false },
+    { id: 'acid-lime', name: 'Acid Lime', color: '#c6ff2e', rgb: '198, 255, 46', live: false },
+    { id: 'hot-magenta', name: 'Hot Magenta', color: '#ff2e93', rgb: '255, 46, 147', live: false },
+    { id: 'obsidian-emerald', name: 'Spotify Dark', color: '#1ed760', rgb: '30, 215, 96', live: false },
+    { id: 'midnight-neon', name: 'Midnight Mint', color: '#22f0c4', rgb: '34, 240, 196', live: false },
+    { id: 'catppuccin-mocha', name: 'Catppuccin Rose', color: '#f38ba8', rgb: '243, 139, 168', live: false },
+];
+
+const ONBOARDING_GENRES = [
+    'Arab Hits',
+    'Hip-Hop & Rap',
+    'Late Night R&B',
+    'Pop Anthems',
+    'Egyptian Trap',
+    'Electronic / Club',
+    'Chill / Lo-Fi',
+    'Levantine Pop',
+    'Indie & Rock',
+    'Workout Energy',
+];
+
+const state = {
+    view: 'home', // home | liked | playlist | search | artist | album | station | import | themes
+    homeFilter: 'all', // all | arab | global | mixes | radio | artists
+    expandedShelves: new Set(),
+    activePlaylistId: null,
+    activeArtist: null,
+    activeArtistLoading: false,
+    activeAlbum: null,
+    activeAlbumLoading: false,
+    activeStation: null,
+    activeStationLoading: false,
+
+    settings: {
+        spotifyClientId: '',
+        localMusicDir: '',
+        theme: 'pulse-coral',
+        customCss: '',
+        volume: 0.85,
+        onboardingComplete: false,
+        favoriteGenres: [],
+        favoriteArtists: [],
+    },
+    obStep: 0,
+    obSelectedGenres: new Set(),
+    obSelectedArtists: new Set(),
+    library: { profile: null, likedTracks: [], playlists: [], albums: [], lastSyncedAt: null },
+    discover: {
+        topMixes: [],
+        stations: [],
+        favoriteArtists: [],
+        arabTrending: [],
+        recommendedToday: [],
+        madeForYou: [],
+        globalTracks: [],
+        globalAlbums: [],
+        tracks: [],
+        artists: [],
+        albums: [],
+        loaded: false,
+    },
+    connected: false,
+    redirectUri: 'http://127.0.0.1:43821/callback',
+    ytDlp: { available: false, version: '' },
+    localTrackCount: 0,
+
+    searchQuery: '',
+    searchSource: '',
+    searchTopResult: null,
+    searchTracks: [],
+    searchArtists: [],
+    searchAlbums: [],
+    searchLoading: false,
+    searchError: '',
+
+    rightPanelOpen: true,
+    rightTab: 'nowplaying', // nowplaying | queue
+    npArtistInfo: null,
+    npArtistKey: '',
+
+    queue: [],
+    queueIndex: -1,
+    playSeq: 0,
+    shuffle: false,
+    repeat: false,
+    isResolving: false,
+    isMuted: false,
+    isSeeking: false,
+};
+
+const audioEl = document.getElementById('audio-el');
+const workspaceEl = document.getElementById('sp-workspace');
+const rightPanelEl = document.getElementById('right-panel');
+const rpNowPlayingBody = document.getElementById('rp-nowplaying-body');
+const rpQueueBody = document.getElementById('rp-queue-body');
+const viewRoot = document.getElementById('view-root');
+const libScrollEl = document.querySelector('.lib-scroll');
+const sidebarPlaylists = document.getElementById('sidebar-playlists');
+const sidebarSuggestions = document.getElementById('sidebar-suggestions');
+const likedSubEl = document.getElementById('liked-sub');
+const queueCountEl = document.getElementById('queue-count');
+const searchInput = document.getElementById('search-input');
+const waveCanvas = document.getElementById('wave-canvas');
+const waveScrubber = document.getElementById('wave-scrubber');
+const pulseOverlay = document.getElementById('pulse-overlay');
+const pvVisualizer = document.getElementById('pv-visualizer');
+const volumeBar = document.getElementById('volume-bar');
+const timeCurEl = document.getElementById('time-cur');
+const timeDurEl = document.getElementById('time-dur');
+const iconPlay = document.getElementById('icon-play');
+const iconPause = document.getElementById('icon-pause');
+const iconSpinner = document.getElementById('icon-spinner');
+const pvIconPlay = document.getElementById('pv-icon-play');
+const pvIconPause = document.getElementById('pv-icon-pause');
+const pvIconSpinner = document.getElementById('pv-icon-spinner');
+const toastStack = document.getElementById('toast-stack');
+
+function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+    for (const ch of children.flat()) {
+        if (ch === null || ch === undefined || ch === false) continue;
+        node.appendChild(typeof ch === 'string' ? document.createTextNode(ch) : ch);
+    }
+    return node;
+}
+
+function svgPlay(size = 18) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 20 20');
+    s.setAttribute('width', String(size));
+    s.setAttribute('height', String(size));
+    s.setAttribute('fill', 'currentColor');
+    const p = document.createElementNS(ns, 'polygon');
+    p.setAttribute('points', '6,4 16.5,10 6,16');
+    s.appendChild(p);
+    return s;
+}
+
+function svgHeart(size = 15, filled = false) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 20 20');
+    s.setAttribute('width', String(size));
+    s.setAttribute('height', String(size));
+    s.setAttribute('fill', filled ? 'currentColor' : 'none');
+    s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', '1.8');
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', 'M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z');
+    s.appendChild(p);
+    return s;
+}
+
+function formatMs(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatTotalDuration(tracks) {
+    const ms = (tracks || []).reduce((acc, t) => acc + (Number(t.durationMs) || 0), 0);
+    const mins = Math.round(ms / 60000);
+    if (mins < 60) return `${mins} min`;
+    const h = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return `${h} hr ${rem} min`;
+}
+
+function formatFans(n) {
+    const num = Number(n) || 0;
+    if (num <= 0) return '';
+    return `${num.toLocaleString()} fans`;
+}
+
+function greetingText() {
+    const h = new Date().getHours();
+    if (h < 12) return 'Good morning';
+    if (h < 18) return 'Good afternoon';
+    return 'Good evening';
+}
+
+function toast(message, isError = false) {
+    const item = el('div', { className: `toast${isError ? ' error' : ''}`, text: message });
+    toastStack.appendChild(item);
+    setTimeout(() => item.remove(), isError ? 5200 : 3000);
+}
+
+async function api(path, options = {}) {
+    const res = await fetch(path, {
+        headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
+        ...options,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+}
+
+function isTrackLiked(trackId) {
+    return (state.library.likedTracks || []).some((t) => t.id === trackId);
+}
+
+async function toggleLikeTrack(track) {
+    if (!track || !track.id) return;
+    try {
+        const res = await api('/api/liked/toggle', {
+            method: 'POST',
+            body: JSON.stringify({ track }),
+        });
+        state.library = res.library;
+        renderSidebar();
+        updateNowPlayingLikeBtn();
+        renderRightNowPlaying();
+        if (state.view === 'liked') {
+            renderView();
+        } else {
+            document.querySelectorAll(`.heart-btn[data-track-id="${CSS.escape(track.id)}"]`).forEach((btn) => {
+                btn.classList.toggle('liked', res.liked);
+                btn.textContent = '';
+                btn.appendChild(svgHeart(15, res.liked));
+            });
+        }
+        toast(res.liked ? `Saved "${track.title}" to Liked Songs` : `Removed "${track.title}" from Liked Songs`);
+    } catch (e) {
+        toast(e.message, true);
+    }
+}
+
+function applyThemeToDocument(themeId, customCss) {
+    const chosen = THEMES.find((t) => t.id === themeId) || THEMES.find((t) => t.id === 'pulse-coral') || THEMES[0];
+    document.documentElement.setAttribute('data-theme', chosen.id);
+    if (chosen.live) {
+        document.documentElement.setAttribute('data-live-theme', 'true');
+    } else {
+        document.documentElement.removeAttribute('data-live-theme');
+    }
+    if (!currentTrack()) {
+        document.documentElement.style.setProperty('--dynamic-rgb', chosen.rgb);
+    }
+    if (typeof themeBackdrop !== 'undefined' && themeBackdrop) {
+        themeBackdrop.setTheme(chosen.id);
+    }
+    const styleEl = document.getElementById('user-custom-css');
+    if (styleEl) styleEl.textContent = customCss || '';
+}
+
+function createPulseLoader(label = 'Tuning the beat...') {
+    return el(
+        'div',
+        { className: 'pulse-loader' },
+        el('div', { className: 'pulse-loader-bars', 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span')),
+        el('span', { text: label })
+    );
+}
+
+function updatePulseOverlayUi(track) {
+    const artEl = document.getElementById('pv-art');
+    const titleEl = document.getElementById('pv-title');
+    const artistEl = document.getElementById('pv-artist');
+    if (!track) {
+        titleEl.textContent = 'Nothing playing';
+        artistEl.textContent = 'Pick a track to feel the pulse';
+        artEl.textContent = '';
+        return;
+    }
+    titleEl.textContent = track.title;
+    artistEl.textContent = track.artist;
+    artEl.textContent = '';
+    if (track.image) artEl.appendChild(el('img', { src: track.image, alt: track.title }));
+}
+
+async function adaptAccentToAlbumArt(imageUrl) {
+    const rgb = await extractAlbumAccentRgb(imageUrl);
+    if (rgb) {
+        document.documentElement.style.setProperty('--dynamic-rgb', rgb);
+    } else {
+        const chosen = THEMES.find((t) => t.id === state.settings.theme) || THEMES[0];
+        document.documentElement.style.setProperty('--dynamic-rgb', chosen.rgb);
+    }
+}
+
+function syncEqualizerState() {
+    document.querySelectorAll('.eq-bars').forEach((eq) => {
+        eq.classList.toggle('paused', audioEl.paused);
+    });
+}
+
+function currentTrack() {
+    return state.queueIndex >= 0 && state.queueIndex < state.queue.length
+        ? state.queue[state.queueIndex]
+        : null;
+}
+
+function updatePlayButtonUi() {
+    const resolving = Boolean(state.isResolving);
+    const paused = audioEl.paused;
+
+    const pairs = [
+        [iconPlay, iconPause, iconSpinner],
+        [pvIconPlay, pvIconPause, pvIconSpinner],
+    ];
+    for (const [playEl, pauseEl, spinEl] of pairs) {
+        if (!playEl || !pauseEl || !spinEl) continue;
+        playEl.classList.toggle('hidden', resolving || !paused);
+        pauseEl.classList.toggle('hidden', resolving || paused);
+        spinEl.classList.toggle('hidden', !resolving);
+    }
+}
+
+function updateNowPlayingLikeBtn() {
+    const t = currentTrack();
+    const btn = document.getElementById('btn-np-like');
+    const liked = t ? isTrackLiked(t.id) : false;
+    btn.classList.toggle('liked', liked);
+    btn.textContent = '';
+    btn.appendChild(svgHeart(16, liked));
+}
+
+async function fetchNowPlayingArtist(track) {
+    if (!track) {
+        state.npArtistInfo = null;
+        state.npArtistKey = '';
+        renderRightNowPlaying();
+        return;
+    }
+    const primaryArtist = String(track.artist || '').split(',')[0].trim();
+    const key = track.artistId ? `id:${track.artistId}` : `name:${primaryArtist.toLowerCase()}`;
+    if (!primaryArtist || key === state.npArtistKey) {
+        renderRightNowPlaying();
+        return;
+    }
+    state.npArtistKey = key;
+    state.npArtistInfo = {
+        id: track.artistId || '',
+        name: primaryArtist,
+        image: track.artistImage || '',
+        fans: 0,
+        loading: true,
+    };
+    renderRightNowPlaying();
+
+    try {
+        const qs = track.artistId
+            ? `id=${encodeURIComponent(track.artistId)}`
+            : `name=${encodeURIComponent(primaryArtist)}`;
+        const res = await api(`/api/artist?${qs}`);
+        if (state.npArtistKey !== key) return;
+        state.npArtistInfo = { ...res.artist, loading: false };
+        renderRightNowPlaying();
+    } catch {
+        if (state.npArtistKey === key && state.npArtistInfo) {
+            state.npArtistInfo.loading = false;
+            renderRightNowPlaying();
+        }
+    }
+}
+
+function updateNowPlayingBar(track, sourceLabel = '') {
+    const coverBox = document.getElementById('np-cover');
+    const titleEl = document.getElementById('np-title');
+    const artistEl = document.getElementById('np-artist');
+    const srcEl = document.getElementById('np-source');
+
+    if (!track) {
+        titleEl.textContent = 'Nothing playing';
+        artistEl.textContent = 'Search or pick a song';
+        srcEl.classList.add('hidden');
+        updateNowPlayingLikeBtn();
+        renderRightNowPlaying();
+        return;
+    }
+
+    titleEl.textContent = track.title;
+    artistEl.textContent = track.artist;
+    coverBox.textContent = '';
+    if (track.image) {
+        coverBox.appendChild(el('img', { src: track.image, alt: '' }));
+    } else {
+        coverBox.appendChild(el('span', { text: track.title.slice(0, 1).toUpperCase() }));
+    }
+
+    if (sourceLabel) {
+        srcEl.textContent = sourceLabel;
+        srcEl.classList.remove('hidden');
+    } else {
+        srcEl.classList.add('hidden');
+    }
+
+    updateNowPlayingLikeBtn();
+    updatePulseOverlayUi(track);
+    adaptAccentToAlbumArt(track.image);
+    fetchNowPlayingArtist(track);
+
+    if ('mediaSession' in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+            title: track.title,
+            artist: track.artist,
+            album: track.album || 'PulsePlay',
+            artwork: track.image ? [{ src: track.image, sizes: '300x300', type: 'image/jpeg' }] : [],
+        });
+    }
+}
+
+function renderRightNowPlaying() {
+    rpNowPlayingBody.textContent = '';
+    const track = currentTrack();
+    if (!track) {
+        rpNowPlayingBody.appendChild(
+            el(
+                'div',
+                { className: 'empty-box' },
+                el('h3', { text: 'Nothing playing' }),
+                el('p', { text: 'Play any song to see album artwork and the artist portrait card here.' })
+            )
+        );
+        return;
+    }
+
+    const cover = el('div', { className: 'rp-cover' });
+    if (track.image) cover.appendChild(el('img', { src: track.image, alt: '' }));
+    else cover.textContent = track.title.slice(0, 2).toUpperCase();
+
+    const liked = isTrackLiked(track.id);
+    const heartBtn = el(
+        'button',
+        {
+            className: `icon-btn heart-btn${liked ? ' liked' : ''}`,
+            type: 'button',
+            title: liked ? 'Remove from Liked Songs' : 'Save to Liked Songs',
+            onclick: () => toggleLikeTrack(track),
+        },
+        svgHeart(18, liked)
+    );
+
+    const headRow = el(
+        'div',
+        { style: 'display:flex;align-items:flex-start;justify-content:space-between;gap:8px;' },
+        el(
+            'div',
+            { style: 'min-width:0;' },
+            el('div', { className: 'rp-track-title', text: track.title }),
+            el('button', {
+                className: 'artist-inline-btn rp-track-artist',
+                type: 'button',
+                text: track.artist,
+                onclick: () => openArtistPage({ id: track.artistId, name: track.artist }),
+            })
+        ),
+        heartBtn
+    );
+
+    rpNowPlayingBody.append(cover, headRow);
+
+    // About the Artist card with real portrait photo
+    const art = state.npArtistInfo;
+    if (art && art.name) {
+        const photoBox = el('div', { className: 'artist-about-photo' });
+        if (art.image) {
+            photoBox.appendChild(el('img', { src: art.image, alt: art.name }));
+        } else {
+            photoBox.appendChild(
+                el('div', {
+                    style: 'height:100%;display:flex;align-items:center;justify-content:center;font-size:38px;font-weight:800;color:var(--text-muted);',
+                    text: art.name.slice(0, 2).toUpperCase(),
+                })
+            );
+        }
+        photoBox.appendChild(el('span', { className: 'artist-about-label', text: 'About the artist' }));
+
+        const aboutCard = el(
+            'div',
+            { className: 'artist-about-card' },
+            photoBox,
+            el(
+                'div',
+                { className: 'artist-about-body' },
+                el('div', { className: 'artist-about-name', text: art.name }),
+                art.fans > 0 ? el('div', { className: 'artist-about-fans', text: formatFans(art.fans) }) : null,
+                el(
+                    'div',
+                    { style: 'margin-top:6px;' },
+                    el('button', {
+                        className: 'btn ghost',
+                        type: 'button',
+                        text: 'View Artist Page',
+                        onclick: () => openArtistPage({ id: art.id, name: art.name }),
+                    })
+                )
+            )
+        );
+        rpNowPlayingBody.appendChild(aboutCard);
+    }
+}
+
+function renderQueue() {
+    queueCountEl.textContent = String(state.queue.length);
+    rpQueueBody.textContent = '';
+    if (state.queue.length === 0) {
+        rpQueueBody.appendChild(el('div', { className: 'empty-box' }, el('p', { text: 'Your queue is empty.' })));
+        return;
+    }
+    state.queue.forEach((t, i) => {
+        const thumb = el('div', { className: 'q-thumb' });
+        if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy' }));
+        rpQueueBody.appendChild(
+            el(
+                'div',
+                {
+                    className: `q-item${i === state.queueIndex ? ' active' : ''}`,
+                    onclick: () => playQueueIndex(i),
+                },
+                thumb,
+                el(
+                    'div',
+                    { className: 'q-text' },
+                    el('div', { className: 'q-title', text: t.title }),
+                    el('div', { className: 'q-artist', text: t.artist })
+                )
+            )
+        );
+    });
+}
+
+function setRightPanel(open, tab = state.rightTab) {
+    state.rightPanelOpen = open;
+    state.rightTab = tab;
+    workspaceEl.classList.toggle('no-right', !open);
+    rightPanelEl.classList.toggle('hidden', !open);
+    document.getElementById('tab-nowplaying').classList.toggle('active', tab === 'nowplaying');
+    document.getElementById('tab-queue').classList.toggle('active', tab === 'queue');
+    rpNowPlayingBody.classList.toggle('hidden', tab !== 'nowplaying');
+    rpQueueBody.classList.toggle('hidden', tab !== 'queue');
+    document.getElementById('btn-toggle-np').classList.toggle('active', open && tab === 'nowplaying');
+    document.getElementById('btn-toggle-queue').classList.toggle('active', open && tab === 'queue');
+}
+
+const prefetchedKeys = new Set();
+const hoverPrefetchTimers = new Map();
+let visiblePrefetchTimer = null;
+
+function trackPrefetchKey(t) {
+    return t?.id || `${t?.artist || ''}::${t?.title || ''}`;
+}
+
+function prefetchTracksBatch(tracks) {
+    const list = [];
+    for (const t of tracks || []) {
+        if (!t || (!t.id && !t.title)) continue;
+        const k = trackPrefetchKey(t);
+        if (prefetchedKeys.has(k)) continue;
+        prefetchedKeys.add(k);
+        list.push({ id: t.id, title: t.title, artist: t.artist, youtubeId: t.youtubeId });
+        if (list.length >= 4) break;
+    }
+    if (prefetchedKeys.size > 500) prefetchedKeys.clear();
+    if (list.length === 0) return;
+    api('/api/prefetch', {
+        method: 'POST',
+        body: JSON.stringify({ tracks: list }),
+    }).catch(() => {});
+}
+
+function scheduleHoverPrefetch(track, delayMs = 140) {
+    if (!track || (!track.id && !track.title)) return;
+    const k = trackPrefetchKey(track);
+    if (prefetchedKeys.has(k) || hoverPrefetchTimers.has(k)) return;
+    const timer = setTimeout(() => {
+        hoverPrefetchTimers.delete(k);
+        prefetchTracksBatch([track]);
+    }, delayMs);
+    hoverPrefetchTimers.set(k, timer);
+}
+
+function cancelHoverPrefetch(track) {
+    if (!track) return;
+    const k = trackPrefetchKey(track);
+    const timer = hoverPrefetchTimers.get(k);
+    if (timer) {
+        clearTimeout(timer);
+        hoverPrefetchTimers.delete(k);
+    }
+}
+
+function prewarmVisibleTracks(tracks) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return;
+    if (visiblePrefetchTimer) clearTimeout(visiblePrefetchTimer);
+    visiblePrefetchTimer = setTimeout(() => {
+        visiblePrefetchTimer = null;
+        prefetchTracksBatch(tracks.slice(0, 3));
+    }, 250);
+}
+
+function buildStreamUrl(track) {
+    const params = new URLSearchParams();
+    if (track.title) params.set('title', track.title);
+    if (track.artist) params.set('artist', track.artist);
+    if (track.youtubeId) params.set('youtubeId', track.youtubeId);
+    const trackId = track.id || `${track.artist || 'track'}-${track.title || 'audio'}`;
+    return `/api/stream/${encodeURIComponent(trackId)}?${params.toString()}`;
+}
+
+async function preResolveNext() {
+    const nextTracks = [];
+    for (let offset = 1; offset <= 2; offset++) {
+        const idx = state.queueIndex + offset;
+        if (idx >= 0 && idx < state.queue.length && state.queue[idx]) {
+            nextTracks.push(state.queue[idx]);
+        }
+    }
+    if (nextTracks.length > 0) {
+        prefetchTracksBatch(nextTracks);
+    }
+}
+
+async function playQueueIndex(index) {
+    if (index < 0 || index >= state.queue.length) return;
+    const mySeq = ++state.playSeq;
+    state.queueIndex = index;
+    const track = state.queue[index];
+    pulseEngine.ensureAudioGraph();
+    pulseEngine.setTrackSeed(track.id || track.title);
+    state.isResolving = true;
+    updatePlayButtonUi();
+    updateNowPlayingBar(track, 'Loading');
+    renderQueue();
+    highlightPlayingRows();
+    preResolveNext();
+
+    try {
+        audioEl.src = buildStreamUrl(track);
+        audioEl.volume = state.isMuted ? 0 : state.settings.volume;
+        await audioEl.play();
+        if (mySeq !== state.playSeq) return;
+        state.isResolving = false;
+        updatePlayButtonUi();
+        updateNowPlayingBar(track, 'Stream');
+        api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
+    } catch (err) {
+        if (mySeq !== state.playSeq) return;
+        state.isResolving = false;
+        updatePlayButtonUi();
+        if (err?.name === 'AbortError') return;
+        updateNowPlayingBar(track, 'Error');
+        toast(err.message, true);
+    }
+}
+
+function playTrackList(tracks, startIndex = 0) {
+    if (!tracks || tracks.length === 0) return;
+    state.queue = tracks.slice();
+    playQueueIndex(startIndex);
+}
+
+function enqueueTrack(track) {
+    state.queue.push(track);
+    renderQueue();
+    toast(`Added "${track.title}" to queue`);
+}
+
+function playNext() {
+    if (state.queue.length === 0) return;
+    if (state.repeat) {
+        playQueueIndex(state.queueIndex);
+        return;
+    }
+    if (state.shuffle && state.queue.length > 1) {
+        let next = state.queueIndex;
+        while (next === state.queueIndex) next = Math.floor(Math.random() * state.queue.length);
+        playQueueIndex(next);
+        return;
+    }
+    if (state.queueIndex + 1 < state.queue.length) {
+        playQueueIndex(state.queueIndex + 1);
+    }
+}
+
+function playPrev() {
+    if (state.queue.length === 0) return;
+    if (audioEl.currentTime > 3) {
+        audioEl.currentTime = 0;
+        return;
+    }
+    if (state.queueIndex > 0) playQueueIndex(state.queueIndex - 1);
+    else audioEl.currentTime = 0;
+}
+
+function togglePlayPause() {
+    if (state.isResolving) return;
+    if (!audioEl.src) {
+        if (state.queue.length > 0) playQueueIndex(Math.max(0, state.queueIndex));
+        else if (state.library.likedTracks.length > 0) playTrackList(state.library.likedTracks, 0);
+        else if (state.discover.tracks.length > 0) playTrackList(state.discover.tracks, 0);
+        return;
+    }
+    if (audioEl.paused) audioEl.play().catch((e) => toast(e.message, true));
+    else audioEl.pause();
+}
+
+function highlightPlayingRows() {
+    const activeId = currentTrack()?.id || '';
+    document.querySelectorAll('.track-row').forEach((row) => {
+        const isPlaying = row.dataset.trackId === activeId;
+        row.classList.toggle('playing', isPlaying);
+        const idxCell = row.querySelector('td.idx');
+        if (idxCell) {
+            const existingEq = idxCell.querySelector('.eq-bars');
+            const numSpan = idxCell.querySelector('.idx-num');
+            if (isPlaying && !existingEq) {
+                if (numSpan) numSpan.classList.add('hidden');
+                const eq = el('span', { className: `eq-bars${audioEl.paused ? ' paused' : ''}`, 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span'));
+                idxCell.insertBefore(eq, idxCell.firstChild);
+            } else if (!isPlaying && existingEq) {
+                existingEq.remove();
+                if (numSpan) numSpan.classList.remove('hidden');
+            }
+        }
+    });
+}
+
+function renderSidebar() {
+    const likedCount = state.library.likedTracks?.length || 0;
+    likedSubEl.textContent = `Playlist • ${likedCount} ${likedCount === 1 ? 'song' : 'songs'}`;
+    document.getElementById('btn-nav-liked').classList.toggle('active', state.view === 'liked');
+    document.getElementById('btn-home-round').classList.toggle('active', state.view === 'home');
+
+    sidebarPlaylists.textContent = '';
+    for (const pl of state.library.playlists || []) {
+        const thumb = el('span', { className: 'lib-thumb' });
+        if (pl.image) thumb.appendChild(el('img', { src: pl.image, alt: '', loading: 'lazy' }));
+        else thumb.textContent = pl.name.slice(0, 2).toUpperCase();
+
+        sidebarPlaylists.appendChild(
+            el(
+                'button',
+                {
+                    className: `lib-row${state.view === 'playlist' && state.activePlaylistId === pl.id ? ' active' : ''}`,
+                    type: 'button',
+                    title: pl.name,
+                    onclick: () => navigate('playlist', pl.id),
+                },
+                thumb,
+                el(
+                    'span',
+                    { className: 'lib-row-text' },
+                    el('span', { className: 'lib-row-name', text: pl.name }),
+                    el('span', { className: 'lib-row-sub', text: `Playlist • ${pl.tracks?.length || 0} songs` })
+                )
+            )
+        );
+    }
+
+    const accName = document.getElementById('account-name');
+    const accSub = document.getElementById('account-sub');
+    accName.textContent = state.library.profile?.displayName || 'PulsePlay Ad-Free';
+    accSub.textContent = state.ytDlp.available
+        ? `Stream ready • yt-dlp ${state.ytDlp.version}`
+        : `${state.localTrackCount} local tracks`;
+
+    requestAnimationFrame(renderSidebarSuggestions);
+}
+
+let lastSuggKey = '';
+
+function buildSidebarSuggestionPool() {
+    const ownedNames = new Set((state.library.playlists || []).map((p) => (p.name || '').trim().toLowerCase()));
+    const seenArtists = new Set();
+    const mixes = (state.discover.topMixes || []).filter((m) => m && m.artistName);
+    const stations = (state.discover.stations || []).filter((s) => s && s.artistName);
+    const artists = (state.discover.favoriteArtists || []).filter((a) => a && a.name);
+
+    const pool = [];
+    const pushUnique = (item) => {
+        const artistKey = (item.artistKey || '').toLowerCase();
+        const titleKey = (item.title || '').toLowerCase();
+        if (!titleKey || ownedNames.has(titleKey)) return;
+        if (artistKey && seenArtists.has(artistKey)) return;
+        if (artistKey) seenArtists.add(artistKey);
+        pool.push(item);
+    };
+
+    const maxLen = Math.max(mixes.length, stations.length, artists.length);
+    for (let i = 0; i < maxLen && pool.length < 10; i++) {
+        if (mixes[i]) {
+            const m = mixes[i];
+            pushUnique({
+                kind: 'mix',
+                id: m.id,
+                artistId: m.artistId,
+                artistName: m.artistName,
+                artistKey: m.artistId || m.artistName,
+                title: m.title,
+                subtitle: 'Mix • For you',
+                image: m.image,
+                circle: false,
+            });
+        }
+        if (artists[i]) {
+            const a = artists[i];
+            pushUnique({
+                kind: 'artist',
+                id: a.id,
+                artistId: a.id,
+                artistName: a.name,
+                artistKey: a.id || a.name,
+                title: a.name,
+                subtitle: 'Artist • Recommended',
+                image: a.image,
+                circle: true,
+            });
+        }
+        if (stations[i]) {
+            const s = stations[i];
+            pushUnique({
+                kind: 'radio',
+                id: s.id,
+                artistId: s.artistId,
+                artistName: s.artistName,
+                artistKey: s.artistId || s.artistName,
+                title: `${s.artistName} Radio`,
+                subtitle: 'Radio • Non-stop',
+                image: s.centerImage,
+                circle: true,
+            });
+        }
+    }
+    return pool;
+}
+
+function renderSidebarSuggestions() {
+    if (!sidebarSuggestions || !libScrollEl) return;
+
+    const likedBtn = document.getElementById('btn-nav-liked');
+    const availableH = libScrollEl.clientHeight;
+    const usedH = (likedBtn ? likedBtn.offsetHeight : 60) + sidebarPlaylists.offsetHeight + 16;
+    const freeH = availableH - usedH;
+
+    // Never interrupt or add scroll when playlists already fill (or nearly fill) the library area.
+    const HEADER_H = 52;
+    const ROW_H = 54;
+    const maxSlots = Math.min(6, Math.floor((freeH - HEADER_H) / ROW_H));
+
+    if (maxSlots < 1 || !state.discover.loaded) {
+        if (!sidebarSuggestions.classList.contains('hidden')) {
+            sidebarSuggestions.classList.add('hidden');
+            sidebarSuggestions.textContent = '';
+            lastSuggKey = '';
+        }
+        return;
+    }
+
+    const items = buildSidebarSuggestionPool().slice(0, maxSlots);
+    if (items.length === 0) {
+        sidebarSuggestions.classList.add('hidden');
+        sidebarSuggestions.textContent = '';
+        lastSuggKey = '';
+        return;
+    }
+
+    const renderKey = `${items.map((x) => `${x.kind}:${x.id}`).join('|')}@${maxSlots}`;
+    if (renderKey === lastSuggKey && !sidebarSuggestions.classList.contains('hidden')) {
+        return;
+    }
+    lastSuggKey = renderKey;
+
+    sidebarSuggestions.textContent = '';
+    sidebarSuggestions.classList.remove('hidden');
+
+    sidebarSuggestions.appendChild(
+        el(
+            'div',
+            { className: 'lib-sugg-head' },
+            el('span', { className: 'lib-sugg-label', text: 'Made for you' }),
+            el('button', {
+                className: 'lib-sugg-tune',
+                type: 'button',
+                title: 'Tune recommendations',
+                text: 'Tune',
+                onclick: () => openOnboarding(),
+            })
+        )
+    );
+
+    for (const item of items) {
+        const thumb = el('span', { className: `lib-sugg-thumb${item.circle ? ' circle' : ''}` });
+        if (item.image) {
+            thumb.appendChild(el('img', { src: item.image, alt: '', loading: 'lazy' }));
+        } else {
+            thumb.textContent = item.title.slice(0, 2).toUpperCase();
+        }
+
+        const openItem = () => {
+            if (item.kind === 'artist') {
+                openArtistPage({ id: item.artistId, name: item.artistName });
+            } else {
+                openStationPage({ artistId: item.artistId, name: item.artistName, kind: item.kind });
+            }
+        };
+
+        const quickPlay = async (ev) => {
+            ev.stopPropagation();
+            if (item.kind === 'artist') {
+                try {
+                    const res = await api(`/api/artist?id=${encodeURIComponent(item.artistId)}&name=${encodeURIComponent(item.artistName)}`);
+                    if (res.artist?.topTracks?.length > 0) {
+                        playTrackList(res.artist.topTracks, 0);
+                        return;
+                    }
+                } catch {}
+                openItem();
+            } else {
+                openStationPage({ artistId: item.artistId, name: item.artistName, kind: item.kind, autoPlay: true });
+            }
+        };
+
+        sidebarSuggestions.appendChild(
+            el(
+                'div',
+                { className: 'lib-sugg-row' },
+                el(
+                    'button',
+                    {
+                        className: 'lib-sugg-main',
+                        type: 'button',
+                        title: item.title,
+                        onclick: openItem,
+                    },
+                    thumb,
+                    el(
+                        'span',
+                        { className: 'lib-row-text' },
+                        el('span', { className: 'lib-row-name', text: item.title }),
+                        el('span', { className: 'lib-row-sub', text: item.subtitle })
+                    )
+                ),
+                el(
+                    'button',
+                    {
+                        className: 'lib-sugg-play',
+                        type: 'button',
+                        title: `Play ${item.title}`,
+                        'aria-label': `Play ${item.title}`,
+                        onclick: quickPlay,
+                    },
+                    svgPlay(13)
+                )
+            )
+        );
+    }
+}
+
+if (typeof ResizeObserver !== 'undefined' && libScrollEl) {
+    new ResizeObserver(() => renderSidebarSuggestions()).observe(libScrollEl);
+}
+
+function buildArtistCard(artist) {
+    const art = el('div', { className: 'sp-card-art circle' });
+    if (artist.image) art.appendChild(el('img', { src: artist.image, alt: artist.name, loading: 'lazy' }));
+    else art.textContent = artist.name.slice(0, 2).toUpperCase();
+
+    const fab = el(
+        'button',
+        {
+            className: 'hover-play-fab',
+            type: 'button',
+            title: `Play ${artist.name}`,
+            onclick: async (ev) => {
+                ev.stopPropagation();
+                try {
+                    const res = await api(`/api/artist?id=${encodeURIComponent(artist.id)}&name=${encodeURIComponent(artist.name)}`);
+                    if (res.artist?.topTracks?.length > 0) {
+                        playTrackList(res.artist.topTracks, 0);
+                    } else {
+                        openArtistPage(artist);
+                    }
+                } catch {
+                    openArtistPage(artist);
+                }
+            },
+        },
+        svgPlay(18)
+    );
+
+    return el(
+        'div',
+        {
+            className: 'sp-card',
+            role: 'button',
+            tabindex: '0',
+            onclick: () => openArtistPage(artist),
+            onkeydown: (ev) => {
+                if (ev.key === 'Enter') openArtistPage(artist);
+            },
+        },
+        el('div', { className: 'sp-card-art-wrap' }, art, fab),
+        el('div', { className: 'sp-card-title', title: artist.name, text: artist.name }),
+        el('div', { className: 'sp-card-sub', text: artist.fans > 0 ? `Artist • ${formatFans(artist.fans)}` : 'Artist' })
+    );
+}
+
+function buildAlbumCard(album) {
+    const art = el('div', { className: 'sp-card-art' });
+    if (album.image) art.appendChild(el('img', { src: album.image, alt: album.title, loading: 'lazy' }));
+    else art.textContent = album.title.slice(0, 2).toUpperCase();
+
+    const fab = el(
+        'button',
+        {
+            className: 'hover-play-fab',
+            type: 'button',
+            title: `Play ${album.title}`,
+            onclick: async (ev) => {
+                ev.stopPropagation();
+                try {
+                    const res = await api(`/api/album?id=${encodeURIComponent(album.id)}`);
+                    if (res.album?.tracks?.length > 0) playTrackList(res.album.tracks, 0);
+                } catch (e) {
+                    toast(e.message, true);
+                }
+            },
+        },
+        svgPlay(18)
+    );
+
+    return el(
+        'div',
+        {
+            className: 'sp-card',
+            role: 'button',
+            tabindex: '0',
+            onclick: () => openAlbumPage(album.id),
+            onkeydown: (ev) => {
+                if (ev.key === 'Enter') openAlbumPage(album.id);
+            },
+        },
+        el('div', { className: 'sp-card-art-wrap' }, art, fab),
+        el('div', { className: 'sp-card-title', title: album.title, text: album.title }),
+        el('div', { className: 'sp-card-sub', title: album.artist, text: album.artist })
+    );
+}
+
+function buildTrackTable(tracks, compact = false) {
+    const activeId = currentTrack()?.id || '';
+    const table = el('table', { className: 'track-table' });
+    if (!compact) {
+        table.appendChild(
+            el(
+                'thead',
+                {},
+                el(
+                    'tr',
+                    {},
+                    el('th', { className: 'idx', text: '#' }),
+                    el('th', { text: 'Title' }),
+                    el('th', { text: 'Album' }),
+                    el('th', { className: 'tr-actions', text: '' }),
+                    el('th', { className: 'num', text: 'Time' })
+                )
+            )
+        );
+    }
+    const tbody = el('tbody');
+
+    tracks.forEach((t, idx) => {
+        const thumb = el('div', { className: 'tr-thumb' });
+        if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy' }));
+        else thumb.textContent = String(idx + 1);
+
+        const liked = isTrackLiked(t.id);
+        const heartBtn = el(
+            'button',
+            {
+                className: `icon-btn sm heart-btn${liked ? ' liked' : ''}`,
+                'data-track-id': t.id,
+                type: 'button',
+                title: liked ? 'Remove from Liked Songs' : 'Save to Liked Songs',
+                onclick: (ev) => {
+                    ev.stopPropagation();
+                    toggleLikeTrack(t);
+                },
+            },
+            svgHeart(15, liked)
+        );
+
+        const queueBtn = el(
+            'button',
+            {
+                className: 'icon-btn sm',
+                type: 'button',
+                title: 'Add to Queue',
+                onclick: (ev) => {
+                    ev.stopPropagation();
+                    enqueueTrack(t);
+                },
+            },
+            '+'
+        );
+
+        const artistBtn = el('button', {
+            className: 'artist-inline-btn',
+            type: 'button',
+            title: `Open artist ${t.artist}`,
+            text: t.artist,
+            onclick: (ev) => {
+                ev.stopPropagation();
+                openArtistPage({ id: t.artistId, name: t.artist });
+            },
+        });
+
+        const row = el(
+            'tr',
+            {
+                className: `track-row${t.id === activeId ? ' playing' : ''}`,
+                'data-track-id': t.id,
+                tabindex: '0',
+                onpointerenter: () => scheduleHoverPrefetch(t),
+                onpointerleave: () => cancelHoverPrefetch(t),
+                onfocus: () => scheduleHoverPrefetch(t, 120),
+                onclick: () => playTrackList(tracks, idx),
+                onkeydown: (ev) => {
+                    if (ev.key === 'Enter') playTrackList(tracks, idx);
+                },
+            },
+            !compact
+                ? el(
+                      'td',
+                      { className: 'idx' },
+                      t.id === activeId
+                          ? el('span', { className: `eq-bars${audioEl.paused ? ' paused' : ''}`, 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span'))
+                          : null,
+                      el('span', { className: `idx-num${t.id === activeId ? ' hidden' : ''}`, text: String(idx + 1) }),
+                      el('span', { className: 'idx-play' }, svgPlay(13))
+                  )
+                : null,
+            el(
+                'td',
+                {},
+                el(
+                    'div',
+                    { className: 'tr-main' },
+                    thumb,
+                    el('div', { className: 'tr-text' }, el('div', { className: 'tr-title', title: t.title, text: t.title }), artistBtn)
+                )
+            ),
+            !compact ? el('td', { className: 'tr-album', title: t.album || '', text: t.album || '—' }) : null,
+            el('td', { className: 'tr-actions' }, heartBtn, queueBtn),
+            el('td', { className: 'num', text: t.durationMs ? formatMs(t.durationMs) : '—' })
+        );
+        tbody.appendChild(row);
+    });
+
+    table.appendChild(tbody);
+    prewarmVisibleTracks(tracks);
+    return table;
+}
+
+async function openArtistPage({ id = '', name = '' }) {
+    state.view = 'artist';
+    state.activeArtistLoading = true;
+    state.activeArtist = { id, name: String(name || '').split(',')[0].trim(), image: '', fans: 0, topTracks: [], albums: [] };
+    renderSidebar();
+    renderView();
+    try {
+        const qs = id ? `id=${encodeURIComponent(id)}` : `name=${encodeURIComponent(state.activeArtist.name)}`;
+        const res = await api(`/api/artist?${qs}`);
+        state.activeArtist = res.artist;
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        state.activeArtistLoading = false;
+        if (state.view === 'artist') renderView();
+    }
+}
+
+async function openAlbumPage(albumId) {
+    state.view = 'album';
+    state.activeAlbumLoading = true;
+    state.activeAlbum = null;
+    renderSidebar();
+    renderView();
+    try {
+        const res = await api(`/api/album?id=${encodeURIComponent(albumId)}`);
+        state.activeAlbum = res.album;
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        state.activeAlbumLoading = false;
+        if (state.view === 'album') renderView();
+    }
+}
+
+async function openStationPage({ artistId, name = '', kind = 'radio', autoPlay = false }) {
+    if (!autoPlay) {
+        state.view = 'station';
+        state.activeStationLoading = true;
+        state.activeStation = { title: kind === 'mix' ? `${name} Mix` : `${name} Radio`, subtitle: 'Loading tracks...', tracks: [] };
+        renderSidebar();
+        renderView();
+    }
+    try {
+        const qs = `artistId=${encodeURIComponent(artistId || '')}&name=${encodeURIComponent(name || '')}&kind=${encodeURIComponent(kind)}`;
+        const res = await api(`/api/radio?${qs}`);
+        state.activeStation = res.station;
+        if (autoPlay && res.station?.tracks?.length > 0) {
+            playTrackList(res.station.tracks, 0);
+            return;
+        }
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        state.activeStationLoading = false;
+        if (!autoPlay && state.view === 'station') renderView();
+    }
+}
+
+function buildHorizontalShelf({ id, kicker = '', title, cards }) {
+    if (!cards || cards.length === 0) return null;
+    const expanded = state.expandedShelves.has(id);
+
+    const shelf = el('div', { className: `h-shelf${expanded ? ' expanded' : ''}` }, ...cards);
+
+    const headRow = el(
+        'div',
+        { className: 'shelf-head-row' },
+        el(
+            'div',
+            {},
+            kicker ? el('div', { className: 'shelf-kicker', text: kicker }) : null,
+            el('h2', { className: 'shelf-title', text: title })
+        ),
+        cards.length > 4
+            ? el('button', {
+                  className: 'show-all-btn',
+                  type: 'button',
+                  text: expanded ? 'Show less' : 'Show all',
+                  onclick: () => {
+                      if (state.expandedShelves.has(id)) state.expandedShelves.delete(id);
+                      else state.expandedShelves.add(id);
+                      renderView();
+                  },
+              })
+            : null
+    );
+
+    const wrap = el('div', { className: 'h-shelf-wrap' }, shelf);
+    if (!expanded) {
+        wrap.appendChild(
+            el('button', {
+                className: 'shelf-scroll-btn left',
+                type: 'button',
+                title: 'Scroll left',
+                text: '‹',
+                onclick: () => shelf.scrollBy({ left: -560, behavior: 'smooth' }),
+            })
+        );
+        wrap.appendChild(
+            el('button', {
+                className: 'shelf-scroll-btn right',
+                type: 'button',
+                title: 'Scroll right',
+                text: '›',
+                onclick: () => shelf.scrollBy({ left: 560, behavior: 'smooth' }),
+            })
+        );
+    }
+
+    return el('section', { className: 'shelf-section' }, headRow, wrap);
+}
+
+function buildMixCard(mix) {
+    const cover = el(
+        'div',
+        { className: 'mix-cover', style: `--mix-color:${mix.accentColor || '#4ade80'}` },
+        mix.image ? el('img', { src: mix.image, alt: mix.title, loading: 'lazy' }) : null,
+        el('span', { className: 'mix-stripe' }),
+        el('div', { className: 'mix-ribbon', text: mix.title })
+    );
+
+    const fab = el(
+        'button',
+        {
+            className: 'hover-play-fab',
+            type: 'button',
+            title: `Play ${mix.title}`,
+            onclick: (ev) => {
+                ev.stopPropagation();
+                openStationPage({ artistId: mix.artistId, name: mix.artistName, kind: 'mix', autoPlay: true });
+            },
+        },
+        svgPlay(18)
+    );
+
+    return el(
+        'div',
+        {
+            className: 'sp-card',
+            role: 'button',
+            tabindex: '0',
+            onclick: () => openStationPage({ artistId: mix.artistId, name: mix.artistName, kind: 'mix' }),
+            onkeydown: (ev) => {
+                if (ev.key === 'Enter') openStationPage({ artistId: mix.artistId, name: mix.artistName, kind: 'mix' });
+            },
+        },
+        el('div', { className: 'sp-card-art-wrap' }, cover, fab),
+        el('div', { className: 'sp-card-sub-2', title: mix.subtitle, text: mix.subtitle })
+    );
+}
+
+function buildRadioStationCard(st) {
+    const trio = el(
+        'div',
+        { className: 'radio-trio' },
+        st.leftImage ? el('img', { className: 'radio-circle side left', src: st.leftImage, alt: '', loading: 'lazy' }) : null,
+        st.rightImage ? el('img', { className: 'radio-circle side right', src: st.rightImage, alt: '', loading: 'lazy' }) : null,
+        st.centerImage ? el('img', { className: 'radio-circle main', src: st.centerImage, alt: st.title, loading: 'lazy' }) : null
+    );
+
+    const cover = el(
+        'div',
+        { className: 'radio-cover', style: `--radio-bg:${st.bgColor || '#b8b8ff'}` },
+        el('div', { className: 'radio-top' }, el('span', { className: 'radio-dot' }), el('span', { className: 'radio-tag', text: 'RADIO' })),
+        trio,
+        el('div', { className: 'radio-name', title: st.title, text: st.title })
+    );
+
+    const fab = el(
+        'button',
+        {
+            className: 'hover-play-fab',
+            type: 'button',
+            title: `Play ${st.title} Radio`,
+            onclick: (ev) => {
+                ev.stopPropagation();
+                openStationPage({ artistId: st.artistId, name: st.artistName, kind: 'radio', autoPlay: true });
+            },
+        },
+        svgPlay(18)
+    );
+
+    return el(
+        'div',
+        {
+            className: 'sp-card',
+            role: 'button',
+            tabindex: '0',
+            onclick: () => openStationPage({ artistId: st.artistId, name: st.artistName, kind: 'radio' }),
+            onkeydown: (ev) => {
+                if (ev.key === 'Enter') openStationPage({ artistId: st.artistId, name: st.artistName, kind: 'radio' });
+            },
+        },
+        el('div', { className: 'sp-card-art-wrap' }, cover, fab),
+        el('div', { className: 'sp-card-sub-2', title: st.subtitle, text: st.subtitle })
+    );
+}
+
+function buildTrackSquareCard(track, list, index) {
+    const art = el('div', { className: 'sp-card-art' });
+    if (track.image) art.appendChild(el('img', { src: track.image, alt: track.title, loading: 'lazy' }));
+    else art.textContent = track.title.slice(0, 2).toUpperCase();
+
+    const fab = el(
+        'button',
+        {
+            className: 'hover-play-fab',
+            type: 'button',
+            title: `Play ${track.title}`,
+            onclick: (ev) => {
+                ev.stopPropagation();
+                playTrackList(list, index);
+            },
+        },
+        svgPlay(18)
+    );
+
+    return el(
+        'div',
+        {
+            className: 'sp-card',
+            role: 'button',
+            tabindex: '0',
+            onpointerenter: () => scheduleHoverPrefetch(track),
+            onpointerleave: () => cancelHoverPrefetch(track),
+            onfocus: () => scheduleHoverPrefetch(track, 120),
+            onclick: () => playTrackList(list, index),
+            onkeydown: (ev) => {
+                if (ev.key === 'Enter') playTrackList(list, index);
+            },
+        },
+        el('div', { className: 'sp-card-art-wrap' }, art, fab),
+        el('div', { className: 'sp-card-title', title: track.title, text: track.title }),
+        el('button', {
+            className: 'artist-inline-btn',
+            type: 'button',
+            title: track.artist,
+            text: track.artist,
+            onclick: (ev) => {
+                ev.stopPropagation();
+                openArtistPage({ id: track.artistId, name: track.artist });
+            },
+        })
+    );
+}
+
+function buildShowcaseCard(item) {
+    return el(
+        'div',
+        {
+            className: 'showcase-card',
+            role: 'button',
+            tabindex: '0',
+            onclick: () => openStationPage({ artistId: item.artistId, name: item.title, kind: item.kind }),
+        },
+        item.image ? el('img', { className: 'showcase-bg', src: item.image, alt: '', loading: 'lazy' }) : null,
+        el('div', { className: 'showcase-scrim' }),
+        el(
+            'div',
+            { className: 'showcase-top' },
+            item.image ? el('img', { className: 'showcase-mini', src: item.image, alt: '' }) : null,
+            el(
+                'div',
+                {},
+                el('div', { className: 'showcase-kicker', text: item.kicker }),
+                el('div', { className: 'showcase-title', text: item.title })
+            )
+        ),
+        el(
+            'div',
+            { className: 'showcase-bottom' },
+            el('div', { className: 'showcase-sub', text: item.subtitle }),
+            el(
+                'button',
+                {
+                    className: 'showcase-play',
+                    type: 'button',
+                    title: `Play ${item.title}`,
+                    onclick: (ev) => {
+                        ev.stopPropagation();
+                        openStationPage({ artistId: item.artistId, name: item.title, kind: item.kind, autoPlay: true });
+                    },
+                },
+                svgPlay(20)
+            )
+        )
+    );
+}
+
+function renderStationView() {
+    const st = state.activeStation;
+    if (!st) {
+        navigate('home');
+        return;
+    }
+    const tracks = st.tracks || [];
+    const art = el('div', { className: 'hero-art' });
+    if (st.image) art.appendChild(el('img', { src: st.image, alt: st.title }));
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            art,
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: st.kind === 'mix' ? 'Personalized Mix' : 'Artist Radio' }),
+                el('h1', { className: 'hero-title', text: st.title }),
+                el('div', { className: 'hero-sub', text: state.activeStationLoading ? 'Building station...' : `${st.subtitle} • ${tracks.length} songs` })
+            )
+        )
+    );
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'action-bar' },
+            el(
+                'button',
+                {
+                    className: 'big-play-btn',
+                    type: 'button',
+                    disabled: tracks.length === 0 ? 'true' : null,
+                    onclick: () => playTrackList(tracks, 0),
+                },
+                svgPlay(24)
+            ),
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Shuffle',
+                disabled: tracks.length === 0 ? 'true' : null,
+                onclick: () => {
+                    state.shuffle = true;
+                    document.getElementById('btn-shuffle').classList.add('active');
+                    playTrackList(tracks, Math.floor(Math.random() * tracks.length));
+                },
+            }),
+            st.artistId
+                ? el('button', {
+                      className: 'btn ghost',
+                      type: 'button',
+                      text: `Open ${st.artistName || 'Artist'}`,
+                      onclick: () => openArtistPage({ id: st.artistId, name: st.artistName }),
+                  })
+                : null
+        )
+    );
+
+    if (tracks.length > 0) {
+        viewRoot.appendChild(buildTrackTable(tracks));
+    }
+}
+
+function renderHome() {
+    const wash = el('div', { className: 'home-header-wash' });
+
+    // Top Spotify filter pills
+    const filters = [
+        { id: 'all', label: 'All' },
+        { id: 'arab', label: 'Arab Trending' },
+        { id: 'global', label: 'Global' },
+        { id: 'mixes', label: 'Top Mixes' },
+        { id: 'radio', label: 'Radio Stations' },
+        { id: 'artists', label: 'Artists' },
+    ];
+    const chips = el('div', { className: 'filter-chips' });
+    for (const f of filters) {
+        chips.appendChild(
+            el('button', {
+                className: `chip-btn${state.homeFilter === f.id ? ' active' : ''}`,
+                type: 'button',
+                text: f.label,
+                onclick: () => {
+                    state.homeFilter = f.id;
+                    renderView();
+                },
+            })
+        );
+    }
+    wash.appendChild(chips);
+    wash.appendChild(el('h1', { className: 'greeting-h1', text: greetingText() }));
+
+    // Spotify 2x3 quick-access horizontal grid
+    const quickGrid = el('div', { className: 'quick-grid' });
+    const quickItems = [
+        {
+            title: 'Liked Songs',
+            isLiked: true,
+            tracks: state.library.likedTracks || [],
+            onOpen: () => navigate('liked'),
+        },
+    ];
+    for (const pl of (state.library.playlists || []).slice(0, 3)) {
+        quickItems.push({ title: pl.name, image: pl.image, tracks: pl.tracks || [], onOpen: () => navigate('playlist', pl.id) });
+    }
+    for (const mix of (state.discover.topMixes || [])) {
+        if (quickItems.length >= 6) break;
+        quickItems.push({
+            title: mix.title,
+            image: mix.image,
+            onOpen: () => openStationPage({ artistId: mix.artistId, name: mix.artistName, kind: 'mix' }),
+            onPlay: () => openStationPage({ artistId: mix.artistId, name: mix.artistName, kind: 'mix', autoPlay: true }),
+        });
+    }
+
+    for (const item of quickItems.slice(0, 6)) {
+        const art = el('div', { className: `quick-tile-art${item.isLiked ? ' liked-grad' : ''}` });
+        if (item.isLiked) art.appendChild(svgHeart(20, true));
+        else if (item.image) art.appendChild(el('img', { src: item.image, alt: '' }));
+        else art.textContent = item.title.slice(0, 2).toUpperCase();
+
+        const fab = el(
+            'button',
+            {
+                className: 'hover-play-fab',
+                type: 'button',
+                title: `Play ${item.title}`,
+                onclick: (ev) => {
+                    ev.stopPropagation();
+                    if (item.onPlay) item.onPlay();
+                    else if (item.tracks?.length) playTrackList(item.tracks, 0);
+                    else item.onOpen();
+                },
+            },
+            svgPlay(16)
+        );
+        quickGrid.appendChild(
+            el('div', { className: 'quick-tile', role: 'button', tabindex: '0', onclick: item.onOpen }, art, el('span', { className: 'quick-tile-title', text: item.title }), fab)
+        );
+    }
+    wash.appendChild(quickGrid);
+    viewRoot.appendChild(wash);
+
+    if (!state.discover.loaded) {
+        viewRoot.appendChild(createPulseLoader('Tuning your mixes, Arab trending, and live stations...'));
+        return;
+    }
+
+    const flt = state.homeFilter;
+    const matchRegion = (region) => flt === 'all' || flt === region;
+
+    // 1. Your top mixes
+    if (flt === 'all' || flt === 'mixes' || flt === 'arab' || flt === 'global') {
+        const mixes = (state.discover.topMixes || []).filter((m) => flt === 'mixes' || matchRegion(m.region));
+        const sec = buildHorizontalShelf({
+            id: 'top-mixes',
+            title: 'Your top mixes',
+            cards: mixes.map(buildMixCard),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 2. Recommended Stations (3-portrait pastel RADIO cards!)
+    if (flt === 'all' || flt === 'radio' || flt === 'arab' || flt === 'global') {
+        const stations = (state.discover.stations || []).filter((s) => flt === 'radio' || matchRegion(s.region));
+        const sec = buildHorizontalShelf({
+            id: 'stations',
+            kicker: 'Non-stop music based on your favorite songs and artists.',
+            title: 'Recommended Stations',
+            cards: stations.map(buildRadioStationCard),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 3. Arab Trending
+    if (flt === 'all' || flt === 'arab') {
+        const arab = state.discover.arabTrending || [];
+        const sec = buildHorizontalShelf({
+            id: 'arab-trending',
+            kicker: 'Top hits from AL SHAMI, Amr Diab, Siilawy, Marwan Pablo & more',
+            title: 'Arab Trending',
+            cards: arab.map((t, i) => buildTrackSquareCard(t, arab, i)),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 4. Your favorite artists (circular portraits)
+    if (flt === 'all' || flt === 'artists' || flt === 'arab' || flt === 'global') {
+        const arts = state.discover.favoriteArtists || [];
+        const sec = buildHorizontalShelf({
+            id: 'fav-artists',
+            title: 'Your favorite artists',
+            cards: arts.map(buildArtistCard),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 5. Recommended for today
+    if (flt === 'all' || flt === 'arab' || flt === 'global') {
+        const rec = state.discover.recommendedToday || [];
+        const sec = buildHorizontalShelf({
+            id: 'rec-today',
+            kicker: 'Inspired by your recent activity',
+            title: 'Recommended for today',
+            cards: rec.map((t, i) => buildTrackSquareCard(t, rec, i)),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 6. Made for you (tall showcase cards)
+    if ((flt === 'all' || flt === 'mixes' || flt === 'arab' || flt === 'global') && state.discover.madeForYou?.length > 0) {
+        const items = state.discover.madeForYou.filter((m) => flt === 'mixes' || matchRegion(m.region));
+        if (items.length > 0) {
+            viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Made for you' })));
+            viewRoot.appendChild(el('div', { className: 'showcase-grid' }, ...items.map(buildShowcaseCard)));
+        }
+    }
+
+    // 7. Global Charts & New Songs
+    if (flt === 'all' || flt === 'global') {
+        const glob = state.discover.globalTracks || [];
+        const sec = buildHorizontalShelf({
+            id: 'global-trending',
+            kicker: 'World top charts & new releases',
+            title: 'Global Trending',
+            cards: glob.map((t, i) => buildTrackSquareCard(t, glob, i)),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+
+    // 8. User's own imported playlists
+    if (flt === 'all' && state.library.playlists?.length > 0) {
+        const pls = state.library.playlists;
+        const sec = buildHorizontalShelf({
+            id: 'user-playlists',
+            title: 'Your imported playlists',
+            cards: pls.map((pl) => {
+                const art = el('div', { className: 'sp-card-art' });
+                if (pl.image) art.appendChild(el('img', { src: pl.image, alt: '', loading: 'lazy' }));
+                else art.textContent = pl.name.slice(0, 2).toUpperCase();
+                const fab = el(
+                    'button',
+                    {
+                        className: 'hover-play-fab',
+                        type: 'button',
+                        onclick: (ev) => {
+                            ev.stopPropagation();
+                            if (pl.tracks?.length) playTrackList(pl.tracks, 0);
+                        },
+                    },
+                    svgPlay(18)
+                );
+                return el(
+                    'div',
+                    { className: 'sp-card', role: 'button', tabindex: '0', onclick: () => navigate('playlist', pl.id) },
+                    el('div', { className: 'sp-card-art-wrap' }, art, fab),
+                    el('div', { className: 'sp-card-title', text: pl.name }),
+                    el('div', { className: 'sp-card-sub', text: `${pl.tracks?.length || 0} songs` })
+                );
+            }),
+        });
+        if (sec) viewRoot.appendChild(sec);
+    }
+}
+
+function renderPlaylistView(playlist) {
+    if (!playlist) {
+        navigate('home');
+        return;
+    }
+    const tracks = playlist.tracks || [];
+    const isLiked = playlist.id === '__liked__';
+
+    const art = el('div', { className: `hero-art${isLiked ? ' liked-grad' : ''}` });
+    if (isLiked) art.appendChild(svgHeart(64, true));
+    else if (playlist.image) art.appendChild(el('img', { src: playlist.image, alt: '' }));
+    else art.textContent = playlist.name.slice(0, 2).toUpperCase();
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            art,
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: 'Playlist' }),
+                el('h1', { className: 'hero-title', text: playlist.name }),
+                el('div', { className: 'hero-sub', text: `${playlist.owner || 'PulsePlay'} • ${tracks.length} songs, ${formatTotalDuration(tracks)}` })
+            )
+        )
+    );
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'action-bar' },
+            el(
+                'button',
+                {
+                    className: 'big-play-btn',
+                    type: 'button',
+                    title: 'Play all',
+                    disabled: tracks.length === 0 ? 'true' : null,
+                    onclick: () => playTrackList(tracks, 0),
+                },
+                svgPlay(24)
+            ),
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Shuffle',
+                disabled: tracks.length === 0 ? 'true' : null,
+                onclick: () => {
+                    state.shuffle = true;
+                    document.getElementById('btn-shuffle').classList.add('active');
+                    playTrackList(tracks, Math.floor(Math.random() * tracks.length));
+                },
+            }),
+            !isLiked
+                ? el('button', {
+                      className: 'btn danger',
+                      type: 'button',
+                      text: 'Delete Playlist',
+                      onclick: async () => {
+                          const res = await api('/api/playlist/delete', {
+                              method: 'POST',
+                              body: JSON.stringify({ id: playlist.id }),
+                          });
+                          state.library = res.library;
+                          renderSidebar();
+                          navigate('home');
+                          toast(`Removed "${playlist.name}"`);
+                      },
+                  })
+                : el('button', {
+                      className: 'btn ghost',
+                      type: 'button',
+                      text: 'Import Liked Songs',
+                      onclick: () => navigate('import'),
+                  })
+        )
+    );
+
+    if (tracks.length === 0) {
+        viewRoot.appendChild(
+            el(
+                'div',
+                { className: 'empty-box' },
+                el('h3', { text: isLiked ? 'No Liked Songs yet' : 'This playlist is empty' }),
+                el('p', { text: isLiked ? 'Heart any song while searching, or open Import Spotify and paste Ctrl+A -> Ctrl+C from your Spotify Liked Songs.' : 'Add tracks via Import Spotify.' })
+            )
+        );
+        return;
+    }
+    viewRoot.appendChild(buildTrackTable(tracks));
+}
+
+function renderArtistView() {
+    const a = state.activeArtist;
+    if (!a) {
+        navigate('home');
+        return;
+    }
+
+    const art = el('div', { className: 'hero-art circle' });
+    if (a.image) art.appendChild(el('img', { src: a.image, alt: a.name }));
+    else art.textContent = (a.name || '?').slice(0, 2).toUpperCase();
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            art,
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker' }, el('span', { className: 'verified-dot', text: '✓' }), 'Verified Artist'),
+                el('h1', { className: 'hero-title', text: a.name || 'Artist' }),
+                el('div', { className: 'hero-sub', text: state.activeArtistLoading ? 'Loading artist profile...' : (formatFans(a.fans) || 'Artist catalog') })
+            )
+        )
+    );
+
+    const tracks = a.topTracks || [];
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'action-bar' },
+            el(
+                'button',
+                {
+                    className: 'big-play-btn',
+                    type: 'button',
+                    title: `Play ${a.name}`,
+                    disabled: tracks.length === 0 ? 'true' : null,
+                    onclick: () => playTrackList(tracks, 0),
+                },
+                svgPlay(24)
+            ),
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Shuffle',
+                disabled: tracks.length === 0 ? 'true' : null,
+                onclick: () => {
+                    state.shuffle = true;
+                    document.getElementById('btn-shuffle').classList.add('active');
+                    playTrackList(tracks, Math.floor(Math.random() * tracks.length));
+                },
+            }),
+            a.id
+                ? el('button', {
+                      className: 'btn ghost',
+                      type: 'button',
+                      text: 'Start Artist Radio',
+                      onclick: () => openStationPage({ artistId: a.id, name: a.name, kind: 'radio' }),
+                  })
+                : null
+        )
+    );
+
+    if (tracks.length > 0) {
+        viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Popular' })));
+        viewRoot.appendChild(buildTrackTable(tracks));
+    } else if (!state.activeArtistLoading) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('p', { text: 'No catalog tracks returned for this artist. Try searching by song title above.' })));
+    }
+
+    if (a.albums?.length > 0) {
+        viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Discography' })));
+        const shelf = el('div', { className: 'card-shelf' });
+        for (const alb of a.albums) shelf.appendChild(buildAlbumCard(alb));
+        viewRoot.appendChild(shelf);
+    }
+
+    if (a.relatedArtists?.length > 0) {
+        const relSec = buildHorizontalShelf({
+            id: `fans-like-${a.id}`,
+            title: 'Fans also like',
+            cards: a.relatedArtists.map(buildArtistCard),
+        });
+        if (relSec) viewRoot.appendChild(relSec);
+    }
+}
+
+function renderAlbumView() {
+    if (state.activeAlbumLoading) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('p', { text: 'Loading album...' })));
+        return;
+    }
+    const alb = state.activeAlbum;
+    if (!alb) {
+        navigate('home');
+        return;
+    }
+    const tracks = alb.tracks || [];
+    const art = el('div', { className: 'hero-art' });
+    if (alb.image) art.appendChild(el('img', { src: alb.image, alt: alb.title }));
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            art,
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: 'Album' }),
+                el('h1', { className: 'hero-title', text: alb.title }),
+                el(
+                    'div',
+                    { className: 'hero-sub' },
+                    el('button', {
+                        className: 'artist-inline-btn',
+                        style: 'font-weight:700;color:var(--text-primary);font-size:13px;',
+                        type: 'button',
+                        text: alb.artist,
+                        onclick: () => openArtistPage({ id: alb.artistId, name: alb.artist }),
+                    }),
+                    ` • ${alb.releaseDate ? alb.releaseDate.slice(0, 4) + ' • ' : ''}${tracks.length} songs`
+                )
+            )
+        )
+    );
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'action-bar' },
+            el('button', { className: 'big-play-btn', type: 'button', onclick: () => playTrackList(tracks, 0) }, svgPlay(24))
+        )
+    );
+    viewRoot.appendChild(buildTrackTable(tracks));
+}
+
+function renderSearchView() {
+    if (state.searchLoading) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('h3', { text: `Searching "${state.searchQuery}"...` }), el('p', { text: 'Fetching artists, songs, and albums.' })));
+        return;
+    }
+    if (state.searchError) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('p', { style: 'color:var(--danger)', text: state.searchError })));
+        return;
+    }
+    if (!state.searchQuery) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('h3', { text: 'Search for new songs & artists' }), el('p', { text: 'Type any song, artist, or album in the pill search bar above.' })));
+        return;
+    }
+    if (state.searchTracks.length === 0 && state.searchArtists.length === 0) {
+        viewRoot.appendChild(el('div', { className: 'empty-box' }, el('h3', { text: `No results for "${state.searchQuery}"` }), el('p', { text: 'Check spelling or try another track or artist name.' })));
+        return;
+    }
+
+    // Spotify's signature Top Result (left) + Songs (right) split
+    if (state.searchTopResult || state.searchTracks.length > 0) {
+        const split = el('div', { className: 'search-split' });
+
+        if (state.searchTopResult) {
+            const tr = state.searchTopResult;
+            const isArtist = tr.kind === 'artist';
+            const item = tr.item;
+            const art = el('div', { className: `tr-hero-art${isArtist ? ' circle' : ''}` });
+            if (item.image) art.appendChild(el('img', { src: item.image, alt: '' }));
+
+            const fab = el(
+                'button',
+                {
+                    className: 'hover-play-fab',
+                    type: 'button',
+                    title: 'Play',
+                    onclick: async (ev) => {
+                        ev.stopPropagation();
+                        if (isArtist) {
+                            const res = await api(`/api/artist?id=${encodeURIComponent(item.id)}`);
+                            if (res.artist?.topTracks?.length) playTrackList(res.artist.topTracks, 0);
+                        } else {
+                            playTrackList(state.searchTracks, 0);
+                        }
+                    },
+                },
+                svgPlay(18)
+            );
+
+            const leftCol = el(
+                'div',
+                {},
+                el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Top result' })),
+                el(
+                    'div',
+                    {
+                        className: 'top-result-card',
+                        onclick: () => (isArtist ? openArtistPage(item) : playTrackList(state.searchTracks, 0)),
+                    },
+                    art,
+                    el('div', { className: 'tr-hero-name', text: isArtist ? item.name : item.title }),
+                    el(
+                        'div',
+                        { className: 'tr-hero-badge' },
+                        el('span', { className: 'pill-tag', text: isArtist ? 'Artist' : 'Song' }),
+                        el('span', { text: isArtist ? formatFans(item.fans) : item.artist })
+                    ),
+                    fab
+                )
+            );
+            split.appendChild(leftCol);
+        }
+
+        if (state.searchTracks.length > 0) {
+            const rightCol = el(
+                'div',
+                {},
+                el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Songs' })),
+                buildTrackTable(state.searchTracks.slice(0, 4), true)
+            );
+            split.appendChild(rightCol);
+        }
+        viewRoot.appendChild(split);
+    }
+
+    if (state.searchArtists.length > 0) {
+        viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Artists' })));
+        const shelf = el('div', { className: 'card-shelf' });
+        for (const a of state.searchArtists) shelf.appendChild(buildArtistCard(a));
+        viewRoot.appendChild(shelf);
+    }
+
+    if (state.searchAlbums.length > 0) {
+        viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'Albums' })));
+        const shelf = el('div', { className: 'card-shelf' });
+        for (const alb of state.searchAlbums) shelf.appendChild(buildAlbumCard(alb));
+        viewRoot.appendChild(shelf);
+    }
+
+    if (state.searchTracks.length > 4) {
+        viewRoot.appendChild(el('div', { className: 'shelf-head' }, el('h2', { className: 'shelf-title', text: 'All songs' })));
+        viewRoot.appendChild(buildTrackTable(state.searchTracks));
+    }
+}
+
+function renderImportView() {
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: 'Library Sync' }),
+                el('h1', { className: 'hero-title', text: 'Import Spotify' }),
+                el('div', { className: 'hero-sub', text: 'Import your Liked Songs and playlists with zero Premium subscription or API key.' })
+            )
+        )
+    );
+
+    const grid = el('div', { className: 'panel-grid' });
+
+    const urlInput = el('textarea', {
+        className: 'code-area',
+        style: 'min-height: 92px;',
+        placeholder: 'Paste playlist/album URLs OR press Ctrl+A then Ctrl+C in Spotify Liked Songs and paste all track links here...',
+    });
+    const urlBtn = el('button', {
+        className: 'btn primary',
+        type: 'button',
+        text: 'Import Link(s)',
+        onclick: async () => {
+            const urls = urlInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            if (urls.length === 0) return;
+            const trackUrls = urls.filter((u) => /open\.spotify\.com\/track\/|^spotify:track:/i.test(u));
+            const otherUrls = urls.filter((u) => !/open\.spotify\.com\/track\/|^spotify:track:/i.test(u));
+            urlBtn.disabled = true;
+            urlBtn.textContent = trackUrls.length > 0 ? `Importing ${trackUrls.length} track(s)...` : 'Importing...';
+            let lastPl = null;
+            let importedPlaylists = 0;
+            let importedTracks = 0;
+            try {
+                if (trackUrls.length > 0) {
+                    const res = await api('/api/import/tracks', {
+                        method: 'POST',
+                        body: JSON.stringify({ urls: trackUrls }),
+                    });
+                    state.library = res.library;
+                    importedTracks = res.importedCount || 0;
+                }
+                for (const u of otherUrls) {
+                    const res = await api('/api/import/url', {
+                        method: 'POST',
+                        body: JSON.stringify({ url: u }),
+                    });
+                    state.library = res.library;
+                    lastPl = res.playlist;
+                    importedPlaylists++;
+                }
+                renderSidebar();
+                if (importedTracks > 0 && importedPlaylists === 0) {
+                    toast(`Imported ${importedTracks} track(s) into Liked Songs!`);
+                    navigate('liked');
+                } else {
+                    toast(`Imported ${importedPlaylists} playlist(s)${importedTracks > 0 ? ` and ${importedTracks} Liked Songs` : ''}.`);
+                    if (lastPl) navigate('playlist', lastPl.id);
+                    else navigate('liked');
+                }
+            } catch (e) {
+                toast(e.message, true);
+            } finally {
+                urlBtn.disabled = false;
+                urlBtn.textContent = 'Import Link(s)';
+            }
+        },
+    });
+    const pUrl = el(
+        'div',
+        { className: 'panel' },
+        el('h3', { text: '1. Paste Playlist Links or Copied Liked Songs (Free)' }),
+        el('p', { text: 'For Liked Songs: open Liked Songs in Spotify Desktop, press Ctrl+A then Ctrl+C, and paste here. For playlists: Share -> Copy link.' }),
+        el('div', { className: 'field' }, el('label', { text: 'Spotify Link(s) or Copied Track URLs' }), urlInput),
+        el('div', { className: 'row-btns' }, urlBtn)
+    );
+
+    const fileInput = el('input', { className: 'text-input', type: 'file', accept: '.csv,.json', multiple: 'true' });
+    const pFile = el(
+        'div',
+        { className: 'panel' },
+        el('h3', { text: '2. Exportify CSV or Spotify JSON (Free)' }),
+        el('p', { text: 'Select one or more .csv files from exportify.net or Spotify Privacy exports (Playlist1.json, YourLibrary.json).' }),
+        el('div', { className: 'field' }, el('label', { text: 'Choose .csv or .json file(s)' }), fileInput),
+        el(
+            'div',
+            { className: 'row-btns' },
+            el('button', {
+                className: 'btn primary',
+                type: 'button',
+                text: 'Import File(s)',
+                onclick: async () => {
+                    const files = Array.from(fileInput.files || []);
+                    if (files.length === 0) {
+                        toast('Select one or more .csv or .json files first.', true);
+                        return;
+                    }
+                    let totalPl = 0, totalTr = 0, firstPl = null;
+                    try {
+                        for (const file of files) {
+                            const content = await file.text();
+                            const res = await api('/api/import/file', {
+                                method: 'POST',
+                                body: JSON.stringify({ filename: file.name, content }),
+                            });
+                            state.library = res.library;
+                            totalPl += res.playlists.length;
+                            totalTr += res.playlists.reduce((a, p) => a + p.tracks.length, 0);
+                            if (!firstPl && res.playlists[0]) firstPl = res.playlists[0];
+                        }
+                        renderSidebar();
+                        toast(`Imported ${totalPl} playlist(s) (${totalTr} tracks)`);
+                        if (firstPl) navigate('playlist', firstPl.id);
+                    } catch (e) {
+                        toast(e.message, true);
+                    }
+                },
+            })
+        )
+    );
+
+    const clientIdInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: 'Spotify App Client ID (Premium app owner only)',
+        value: state.settings.spotifyClientId || '',
+    });
+    const pOAuth = el(
+        'div',
+        { className: 'panel' },
+        el('h3', { text: '3. Spotify OAuth PKCE (Premium App Owner)' }),
+        el('p', { text: 'Spotify requires an active Premium subscription on the Developer App owner; Free accounts should use Box 1 or Box 2.' }),
+        el('p', {}, 'Redirect URI: ', el('span', { className: 'inline-code', text: state.redirectUri })),
+        el('div', { className: 'field' }, el('label', { text: 'Spotify Client ID' }), clientIdInput),
+        el(
+            'div',
+            { className: 'row-btns' },
+            el('button', {
+                className: 'btn',
+                type: 'button',
+                text: state.connected ? 'Reconnect Spotify' : 'Connect Spotify',
+                onclick: async () => {
+                    try {
+                        const data = await api('/api/spotify/auth-url', {
+                            method: 'POST',
+                            body: JSON.stringify({ clientId: clientIdInput.value }),
+                        });
+                        window.location.href = data.authUrl;
+                    } catch (e) {
+                        toast(e.message, true);
+                    }
+                },
+            }),
+            state.connected ? el('button', { className: 'btn', type: 'button', text: 'Sync Now', onclick: syncSpotifyAccount }) : null
+        )
+    );
+
+    grid.append(pUrl, pFile, pOAuth);
+    viewRoot.appendChild(grid);
+}
+
+function renderThemesView() {
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: 'Customization' }),
+                el('h1', { className: 'hero-title', text: 'Themes & Audio' }),
+                el('div', { className: 'hero-sub', text: 'Switch themes live with zero restarts or link a local music folder.' })
+            )
+        )
+    );
+
+    const grid = el('div', { className: 'panel-grid' });
+    const buildThemeBtn = (th) =>
+        el(
+            'button',
+            {
+                className: `theme-card${state.settings.theme === th.id ? ' active' : ''}`,
+                type: 'button',
+                onclick: async () => {
+                    state.settings.theme = th.id;
+                    applyThemeToDocument(th.id, state.settings.customCss);
+                    await api('/api/settings', { method: 'POST', body: JSON.stringify({ theme: th.id }) });
+                    renderView();
+                    toast(`Theme: ${th.name}`);
+                },
+            },
+            el('span', { className: 'swatch-dot', style: `background:${th.color}` }),
+            el(
+                'span',
+                { className: 'theme-card-meta' },
+                el('span', { className: 'theme-card-name', text: th.name }),
+                th.sub ? el('span', { className: 'theme-card-sub', text: th.sub }) : null
+            ),
+            th.live ? el('span', { className: 'live-badge', text: 'LIVE' }) : null
+        );
+
+    const liveSwatches = el('div', { className: 'theme-swatches' }, ...THEMES.filter((t) => t.live).map(buildThemeBtn));
+    const staticSwatches = el('div', { className: 'theme-swatches' }, ...THEMES.filter((t) => !t.live).map(buildThemeBtn));
+
+    const cssArea = el('textarea', { className: 'code-area', placeholder: ':root { --accent: #ff9900; }' });
+    cssArea.value = state.settings.customCss || '';
+    const pTheme = el(
+        'div',
+        { className: 'panel' },
+        el('h3', { text: 'Live Theme Preset & Custom CSS' }),
+        el('div', { className: 'theme-group-label', text: 'Animated Live Themes' }),
+        liveSwatches,
+        el('div', { className: 'theme-group-label', text: 'Static Themes' }),
+        staticSwatches,
+        el('div', { className: 'field' }, el('label', { text: 'Custom CSS' }), cssArea),
+        el(
+            'div',
+            { className: 'row-btns' },
+            el('button', {
+                className: 'btn primary',
+                type: 'button',
+                text: 'Save Custom CSS',
+                onclick: async () => {
+                    state.settings.customCss = cssArea.value;
+                    applyThemeToDocument(state.settings.theme, state.settings.customCss);
+                    await api('/api/settings', { method: 'POST', body: JSON.stringify({ customCss: cssArea.value }) });
+                    toast('Saved custom CSS.');
+                },
+            })
+        )
+    );
+
+    const dirInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: 'C:\\Users\\you\\Music',
+        value: state.settings.localMusicDir || '',
+    });
+    const pAudio = el(
+        'div',
+        { className: 'panel' },
+        el('h3', { text: 'Ad-Free Audio Engine' }),
+        el('p', {
+            text: state.ytDlp.available
+                ? `yt-dlp ${state.ytDlp.version} active for ad-free full-track streaming.`
+                : 'yt-dlp not found on PATH; configure a local folder below.',
+        }),
+        el('p', { text: `Local indexed files: ${state.localTrackCount}` }),
+        el('div', { className: 'field' }, el('label', { text: 'Local Music Folder' }), dirInput),
+        el(
+            'div',
+            { className: 'row-btns' },
+            el('button', {
+                className: 'btn primary',
+                type: 'button',
+                text: 'Save & Scan Folder',
+                onclick: async () => {
+                    const res = await api('/api/settings', {
+                        method: 'POST',
+                        body: JSON.stringify({ localMusicDir: dirInput.value.trim() }),
+                    });
+                    state.settings = res.settings;
+                    state.localTrackCount = res.localTrackCount;
+                    renderView();
+                    toast(`Indexed ${res.localTrackCount} local audio files.`);
+                },
+            })
+        )
+    );
+
+    grid.append(pTheme, pAudio);
+    viewRoot.appendChild(grid);
+}
+
+function renderView() {
+    viewRoot.textContent = '';
+    viewRoot.classList.remove('view-enter');
+    void viewRoot.offsetWidth;
+    viewRoot.classList.add('view-enter');
+    viewRoot.scrollTop = 0;
+    if (state.view === 'home') renderHome();
+    else if (state.view === 'liked') {
+        renderPlaylistView({
+            id: '__liked__',
+            name: 'Liked Songs',
+            owner: state.library.profile?.displayName || 'You',
+            tracks: state.library.likedTracks || [],
+        });
+    } else if (state.view === 'playlist') {
+        renderPlaylistView((state.library.playlists || []).find((p) => p.id === state.activePlaylistId));
+    } else if (state.view === 'artist') renderArtistView();
+    else if (state.view === 'album') renderAlbumView();
+    else if (state.view === 'station') renderStationView();
+    else if (state.view === 'search') renderSearchView();
+    else if (state.view === 'import') renderImportView();
+    else if (state.view === 'themes') renderThemesView();
+}
+
+function navigate(view, playlistId = null) {
+    state.view = view;
+    state.activePlaylistId = playlistId;
+    renderSidebar();
+    renderView();
+}
+
+async function syncSpotifyAccount() {
+    if (!state.connected) {
+        navigate('import');
+        return;
+    }
+    toast('Syncing Spotify library...');
+    try {
+        const res = await api('/api/spotify/sync', { method: 'POST' });
+        state.library = res.library;
+        renderSidebar();
+        renderView();
+        toast(`Synced ${res.library.playlists.length} playlists.`);
+    } catch (e) {
+        toast(e.message, true);
+    }
+}
+
+let searchSeq = 0;
+async function runSearch(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return;
+
+    if (/open\.spotify\.com\/(playlist|album|track)\/|spotify:(playlist|album|track):/i.test(q)) {
+        toast('Importing Spotify link...');
+        try {
+            const isTrack = /open\.spotify\.com\/track\/|^spotify:track:/i.test(q);
+            const res = await api(isTrack ? '/api/import/tracks' : '/api/import/url', {
+                method: 'POST',
+                body: JSON.stringify(isTrack ? { urls: [q] } : { url: q }),
+            });
+            state.library = res.library;
+            renderSidebar();
+            if (isTrack) {
+                toast('Added track to Liked Songs!');
+                navigate('liked');
+            } else {
+                toast(`Imported "${res.playlist.name}" (${res.playlist.tracks.length} tracks)`);
+                navigate('playlist', res.playlist.id);
+            }
+        } catch (e) {
+            toast(e.message, true);
+        }
+        return;
+    }
+
+    const seq = ++searchSeq;
+    state.searchQuery = q;
+    state.searchLoading = true;
+    state.searchError = '';
+    state.searchTopResult = null;
+    state.searchTracks = [];
+    state.searchArtists = [];
+    state.searchAlbums = [];
+    navigate('search');
+
+    try {
+        const res = await api(`/api/search?q=${encodeURIComponent(q)}`);
+        if (seq !== searchSeq) return;
+        state.searchSource = res.source;
+        state.searchTopResult = res.topResult || null;
+        state.searchTracks = res.tracks || [];
+        state.searchArtists = res.artists || [];
+        state.searchAlbums = res.albums || [];
+    } catch (e) {
+        if (seq !== searchSeq) return;
+        state.searchError = e.message;
+    } finally {
+        if (seq === searchSeq) {
+            state.searchLoading = false;
+            if (state.view === 'search') renderView();
+        }
+    }
+}
+
+// Bindings
+document.getElementById('btn-brand-home').addEventListener('click', () => navigate('home'));
+document.getElementById('btn-home-round').addEventListener('click', () => navigate('home'));
+document.getElementById('btn-nav-liked').addEventListener('click', () => navigate('liked'));
+document.getElementById('btn-topbar-import').addEventListener('click', () => navigate('import'));
+document.getElementById('btn-lib-import').addEventListener('click', () => navigate('import'));
+document.getElementById('btn-topbar-themes').addEventListener('click', () => navigate('themes'));
+document.getElementById('btn-sync-quick').addEventListener('click', syncSpotifyAccount);
+
+document.getElementById('tab-nowplaying').addEventListener('click', () => setRightPanel(true, 'nowplaying'));
+document.getElementById('tab-queue').addEventListener('click', () => setRightPanel(true, 'queue'));
+document.getElementById('btn-close-right').addEventListener('click', () => setRightPanel(false));
+document.getElementById('btn-toggle-np').addEventListener('click', () => {
+    if (state.rightPanelOpen && state.rightTab === 'nowplaying') setRightPanel(false);
+    else setRightPanel(true, 'nowplaying');
+});
+document.getElementById('btn-toggle-queue').addEventListener('click', () => {
+    if (state.rightPanelOpen && state.rightTab === 'queue') setRightPanel(false);
+    else setRightPanel(true, 'queue');
+});
+
+document.getElementById('np-artist').addEventListener('click', () => {
+    const t = currentTrack();
+    if (t) openArtistPage({ id: t.artistId, name: t.artist });
+});
+document.getElementById('btn-np-like').addEventListener('click', () => {
+    const t = currentTrack();
+    if (t) toggleLikeTrack(t);
+});
+
+let searchDebounce = null;
+document.getElementById('topbar-search-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    clearTimeout(searchDebounce);
+    runSearch(searchInput.value);
+});
+searchInput.addEventListener('input', () => {
+    clearTimeout(searchDebounce);
+    const val = searchInput.value.trim();
+    if (val.length < 2) return;
+    if (/open\.spotify\.com\//i.test(val)) return;
+    searchDebounce = setTimeout(() => runSearch(val), 360);
+});
+
+document.getElementById('btn-play').addEventListener('click', togglePlayPause);
+document.getElementById('btn-next').addEventListener('click', playNext);
+document.getElementById('btn-prev').addEventListener('click', playPrev);
+document.getElementById('btn-shuffle').addEventListener('click', (ev) => {
+    state.shuffle = !state.shuffle;
+    ev.currentTarget.classList.toggle('active', state.shuffle);
+});
+document.getElementById('btn-repeat').addEventListener('click', (ev) => {
+    state.repeat = !state.repeat;
+    ev.currentTarget.classList.toggle('active', state.repeat);
+});
+
+document.getElementById('btn-mute').addEventListener('click', () => {
+    state.isMuted = !state.isMuted;
+    audioEl.volume = state.isMuted ? 0 : state.settings.volume;
+    volumeBar.value = String(Math.round((state.isMuted ? 0 : state.settings.volume) * 100));
+});
+volumeBar.addEventListener('input', () => {
+    const v = Math.max(0, Math.min(1, Number(volumeBar.value) / 100));
+    state.isMuted = v === 0;
+    state.settings.volume = v;
+    audioEl.volume = v;
+});
+volumeBar.addEventListener('change', () => {
+    api('/api/settings', { method: 'POST', body: JSON.stringify({ volume: state.settings.volume }) }).catch(() => {});
+});
+
+// --- Onboarding Flow ("Tune Your Pulse") ---
+function openOnboarding() {
+    state.obStep = 0;
+    state.obSelectedGenres = new Set(state.settings.favoriteGenres || []);
+    state.obSelectedArtists = new Set(state.settings.favoriteArtists || []);
+    document.getElementById('onboarding-modal').classList.remove('hidden');
+    renderOnboardingStep();
+}
+
+function closeOnboarding(markDone = false) {
+    document.getElementById('onboarding-modal').classList.add('hidden');
+    if (markDone && !state.settings.onboardingComplete) {
+        state.settings.onboardingComplete = true;
+        api('/api/settings', { method: 'POST', body: JSON.stringify({ onboardingComplete: true }) }).catch(() => {});
+    }
+}
+
+function renderOnboardingStep() {
+    const titleEl = document.getElementById('ob-title');
+    const subEl = document.getElementById('ob-sub');
+    const bodyEl = document.getElementById('ob-body');
+    const countEl = document.getElementById('ob-count');
+    const backBtn = document.getElementById('btn-ob-back');
+    const nextBtn = document.getElementById('btn-ob-next');
+
+    bodyEl.textContent = '';
+    if (state.obStep === 0) {
+        titleEl.textContent = 'Pick your genres & vibes';
+        subEl.textContent = 'Tap what moves you — Pulse Play tunes your Home mixes and trending shelves around your taste.';
+        backBtn.classList.add('hidden');
+        nextBtn.textContent = 'Next: Pick Artists';
+        countEl.textContent = `${state.obSelectedGenres.size} genre${state.obSelectedGenres.size === 1 ? '' : 's'} selected`;
+
+        const grid = el('div', { className: 'ob-genre-grid' });
+        for (const g of ONBOARDING_GENRES) {
+            const selected = state.obSelectedGenres.has(g);
+            grid.appendChild(
+                el('button', {
+                    className: `ob-genre-pill${selected ? ' selected' : ''}`,
+                    type: 'button',
+                    text: g,
+                    onclick: () => {
+                        if (state.obSelectedGenres.has(g)) state.obSelectedGenres.delete(g);
+                        else state.obSelectedGenres.add(g);
+                        renderOnboardingStep();
+                    },
+                })
+            );
+        }
+        bodyEl.appendChild(grid);
+    } else {
+        titleEl.textContent = 'Pick your favorite artists';
+        subEl.textContent = 'We build personalized Mixes and 3-portrait Radio Stations from the artists you choose.';
+        backBtn.classList.remove('hidden');
+        nextBtn.textContent = 'Start Listening';
+        countEl.textContent = `${state.obSelectedArtists.size} artist${state.obSelectedArtists.size === 1 ? '' : 's'} selected`;
+
+        const artists = state.discover.favoriteArtists || [];
+        if (artists.length === 0) {
+            bodyEl.appendChild(createPulseLoader('Loading artists...'));
+            return;
+        }
+        const grid = el('div', { className: 'ob-artist-grid' });
+        for (const a of artists) {
+            const selected = state.obSelectedArtists.has(a.name);
+            const pic = el('div', { className: 'ob-artist-pic' });
+            if (a.image) pic.appendChild(el('img', { src: a.image, alt: a.name, loading: 'lazy' }));
+            grid.appendChild(
+                el(
+                    'button',
+                    {
+                        className: `ob-artist-item${selected ? ' selected' : ''}`,
+                        type: 'button',
+                        onclick: () => {
+                            if (state.obSelectedArtists.has(a.name)) state.obSelectedArtists.delete(a.name);
+                            else state.obSelectedArtists.add(a.name);
+                            renderOnboardingStep();
+                        },
+                    },
+                    pic,
+                    el('span', { className: 'ob-artist-name', text: a.name })
+                )
+            );
+        }
+        bodyEl.appendChild(grid);
+    }
+}
+
+document.getElementById('btn-open-onboarding').addEventListener('click', openOnboarding);
+document.getElementById('btn-ob-skip').addEventListener('click', () => closeOnboarding(true));
+document.getElementById('btn-ob-back').addEventListener('click', () => {
+    state.obStep = 0;
+    renderOnboardingStep();
+});
+document.getElementById('btn-ob-next').addEventListener('click', async () => {
+    if (state.obStep === 0) {
+        state.obStep = 1;
+        renderOnboardingStep();
+        return;
+    }
+    const favoriteGenres = [...state.obSelectedGenres];
+    const favoriteArtists = [...state.obSelectedArtists];
+    try {
+        const res = await api('/api/settings', {
+            method: 'POST',
+            body: JSON.stringify({ onboardingComplete: true, favoriteGenres, favoriteArtists }),
+        });
+        state.settings = res.settings;
+        closeOnboarding(true);
+        toast('Your Pulse Play feed has been tuned!');
+        state.discover.loaded = false;
+        if (state.view === 'home') renderView();
+        await loadDiscover();
+    } catch (e) {
+        toast(e.message, true);
+    }
+});
+
+// Full-Screen Pulse View bindings
+function togglePulseOverlay(open) {
+    pulseOverlay.classList.toggle('hidden', !open);
+    if (open) updatePulseOverlayUi(currentTrack());
+}
+document.getElementById('np-cover').addEventListener('click', () => togglePulseOverlay(true));
+document.getElementById('btn-expand-pulse').addEventListener('click', () => togglePulseOverlay(pulseOverlay.classList.contains('hidden')));
+document.getElementById('btn-close-pulse').addEventListener('click', () => togglePulseOverlay(false));
+document.getElementById('pv-play').addEventListener('click', togglePlayPause);
+document.getElementById('pv-next').addEventListener('click', playNext);
+document.getElementById('pv-prev').addEventListener('click', playPrev);
+document.getElementById('pv-artist').addEventListener('click', () => {
+    const t = currentTrack();
+    if (t) {
+        togglePulseOverlay(false);
+        openArtistPage({ id: t.artistId, name: t.artist });
+    }
+});
+
+// Initialize Beat Engine + Heartbeat Waveform Scrubber + Tap Ripples
+attachTapRipple(document);
+const pulseEngine = new PulseEngine({
+    audioEl,
+    waveCanvas,
+    waveScrubber,
+    visualizerCanvas: pvVisualizer,
+    playAnchors: [
+        document.getElementById('play-ring-anchor'),
+        document.getElementById('pv-play-anchor'),
+    ],
+    onSeekRatio: (ratio) => {
+        if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+            audioEl.currentTime = ratio * audioEl.duration;
+        }
+    },
+});
+const themeBackdrop = new ThemeBackdrop(
+    document.getElementById('cosmic-canvas'),
+    () => pulseEngine.energy
+);
+
+audioEl.addEventListener('play', () => {
+    pulseEngine.ensureAudioGraph();
+    updatePlayButtonUi();
+    syncEqualizerState();
+});
+audioEl.addEventListener('pause', () => {
+    updatePlayButtonUi();
+    syncEqualizerState();
+});
+audioEl.addEventListener('ended', playNext);
+audioEl.addEventListener('error', () => {
+    if (!audioEl.src || state.isResolving) return;
+    const t = currentTrack();
+    if (!t) return;
+    updatePlayButtonUi();
+    updateNowPlayingBar(t, 'Error');
+    toast(`Playback interrupted for "${t.title}". Try clicking Play again.`, true);
+});
+audioEl.addEventListener('timeupdate', () => {
+    const cur = audioEl.currentTime || 0;
+    const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+    timeCurEl.textContent = formatMs(cur * 1000);
+    timeDurEl.textContent = formatMs(dur * 1000);
+    if (dur > 0) {
+        const ratio = cur / dur;
+        pulseEngine.setProgress(ratio);
+        waveScrubber.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    }
+});
+
+if ('mediaSession' in navigator) {
+    navigator.mediaSession.setActionHandler('play', () => audioEl.play().catch(() => {}));
+    navigator.mediaSession.setActionHandler('pause', () => audioEl.pause());
+    navigator.mediaSession.setActionHandler('nexttrack', playNext);
+    navigator.mediaSession.setActionHandler('previoustrack', playPrev);
+}
+
+window.addEventListener('keydown', (ev) => {
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        if (ev.key === 'Escape') document.activeElement.blur();
+        return;
+    }
+    if (ev.key === ' ') { ev.preventDefault(); togglePlayPause(); }
+    else if (ev.key === '/') { ev.preventDefault(); searchInput.focus(); }
+    else if (ev.key === 'n' || ev.key === 'N') playNext();
+    else if (ev.key === 'p' || ev.key === 'P') playPrev();
+    else if (ev.key === 'm' || ev.key === 'M') document.getElementById('btn-mute').click();
+    else if (ev.key === 'q' || ev.key === 'Q') document.getElementById('btn-toggle-queue').click();
+    else if (ev.key === 'f' || ev.key === 'F') togglePulseOverlay(pulseOverlay.classList.contains('hidden'));
+    else if (ev.key === 'Escape' && !pulseOverlay.classList.contains('hidden')) togglePulseOverlay(false);
+});
+
+async function loadDiscover() {
+    try {
+        const res = await api('/api/home-feed');
+        state.discover = {
+            topMixes: res.topMixes || [],
+            stations: res.stations || [],
+            favoriteArtists: res.favoriteArtists || [],
+            arabTrending: res.arabTrending || [],
+            recommendedToday: res.recommendedToday || [],
+            madeForYou: res.madeForYou || [],
+            globalTracks: res.globalTracks || [],
+            globalAlbums: res.globalAlbums || [],
+            tracks: res.tracks || [],
+            artists: res.artists || [],
+            albums: res.albums || [],
+            loaded: true,
+        };
+        if (state.view === 'home') renderView();
+        renderSidebarSuggestions();
+        if (!document.getElementById('onboarding-modal').classList.contains('hidden')) {
+            renderOnboardingStep();
+        }
+    } catch {
+        state.discover.loaded = true;
+        if (state.view === 'home') renderView();
+    }
+}
+
+async function bootstrap() {
+    try {
+        const data = await api('/api/state');
+        state.settings = { ...state.settings, ...(data.settings || {}) };
+        state.library = { ...state.library, ...(data.library || {}) };
+        state.connected = Boolean(data.connected);
+        state.redirectUri = data.redirectUri || state.redirectUri;
+        state.ytDlp = data.ytDlp || state.ytDlp;
+        state.localTrackCount = data.localTrackCount || 0;
+
+        applyThemeToDocument(state.settings.theme, state.settings.customCss);
+        audioEl.volume = state.settings.volume;
+        volumeBar.value = String(Math.round(state.settings.volume * 100));
+
+        setRightPanel(window.innerWidth >= 1080, 'nowplaying');
+        renderSidebar();
+        renderQueue();
+        renderRightNowPlaying();
+        renderView();
+        loadDiscover();
+        if (!state.settings.onboardingComplete && (state.library.playlists?.length || 0) === 0 && (state.library.likedTracks?.length || 0) === 0) {
+            openOnboarding();
+        }
+    } catch (e) {
+        toast(`Failed to load PulsePlay: ${e.message}`, true);
+    }
+}
+
+bootstrap();

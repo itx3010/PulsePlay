@@ -1,0 +1,1371 @@
+use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
+use crate::catalog::CatalogClient;
+use crate::models::{History, Library, Playlist, RecentTrack, Session, Settings, TopResult, Track};
+use crate::spotify::{
+    import_bulk_track_urls, import_public_spotify_url, import_spotify_export_file, iso_now,
+    SpotifyClient,
+};
+use crate::store::JsonStore;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
+use url::Url;
+
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+
+const ALLOWED_COVER_HOSTS: &[&str] = &[
+    "cdn-images.dzcdn.net",
+    "e-cdns-images.dzcdn.net",
+    "i.scdn.co",
+    "image-cdn-fa.spotifycdn.com",
+    "image-cdn-ak.spotifycdn.com",
+    "i.ytimg.com",
+];
+
+const EMBED_INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
+const EMBED_STYLES_CSS: &[u8] = include_bytes!("../web/styles.css");
+const EMBED_APP_JS: &[u8] = include_bytes!("../web/app.js");
+const EMBED_PULSE_ENGINE_JS: &[u8] = include_bytes!("../web/pulse-engine.js");
+const EMBED_FAVICON_PNG: &[u8] = include_bytes!("../web/favicon.png");
+const EMBED_FAVICON_ICO: &[u8] = include_bytes!("../web/favicon.ico");
+const EMBED_FAVICON_SVG: &[u8] = include_bytes!("../web/favicon.svg");
+
+pub struct AppState {
+    pub http: Client,
+    pub stream_http: Client,
+    pub cover_http: Client,
+    pub store: Arc<JsonStore>,
+    pub spotify: Arc<SpotifyClient>,
+    pub catalog: Arc<CatalogClient>,
+    pub audio: Arc<AudioResolver>,
+    pub web_dir: PathBuf,
+    pub canon_web_dir: Option<PathBuf>,
+    pub redirect_uri: String,
+    pub store_lock: Mutex<()>,
+}
+
+impl AppState {
+    pub fn new(root_dir: &Path, port: u16) -> Result<Arc<Self>, String> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(12)
+            .build()
+            .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
+
+        // Dedicated streaming client: connect timeout only, no total body timeout so long songs never cut off.
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(8)
+            .build()
+            .map_err(|e| format!("Failed creating stream HTTP client: {e}"))?;
+
+        // Validate every redirect hop BEFORE reqwest connects to it (prevents SSRF redirect bypass).
+        let cover_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                attempt.stop()
+            } else if is_allowed_cover_url(attempt.url().as_str()).is_some() {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let cover_http = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(cover_policy)
+            .build()
+            .map_err(|e| format!("Failed creating cover HTTP client: {e}"))?;
+
+        let data_dir = root_dir.join("data");
+        let web_dir = root_dir.join("web");
+        let canon_web_dir = std::fs::canonicalize(&web_dir).ok();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+        let store = Arc::new(JsonStore::new(data_dir));
+        let spotify = Arc::new(SpotifyClient::new(
+            http.clone(),
+            Arc::clone(&store),
+            redirect_uri.clone(),
+        ));
+        let catalog = Arc::new(CatalogClient::new(http.clone()));
+        let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
+
+        let initial_settings: Settings = store.read("settings.json");
+        if !initial_settings.local_music_dir.trim().is_empty() {
+            audio.index_local_folder(&initial_settings.local_music_dir);
+        }
+
+        Ok(Arc::new(Self {
+            http,
+            stream_http,
+            cover_http,
+            store,
+            spotify,
+            catalog,
+            audio,
+            web_dir,
+            canon_web_dir,
+            redirect_uri,
+            store_lock: Mutex::new(()),
+        }))
+    }
+}
+
+fn is_localhost_origin(origin: &str) -> bool {
+    let Ok(u) = Url::parse(origin) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https")
+        && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+async fn csrf_guard(req: Request, next: Next) -> Response {
+    if req.method() == Method::POST && req.uri().path().starts_with("/api/") {
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            if !is_localhost_origin(origin) {
+                return json_err(StatusCode::FORBIDDEN, "Cross-origin POST rejected.");
+            }
+        }
+        if let Some(sec_site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            if sec_site.eq_ignore_ascii_case("cross-site") {
+                return json_err(StatusCode::FORBIDDEN, "Cross-site POST rejected.");
+            }
+        }
+    }
+    next.run(req).await
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/health", get(handle_health))
+        .route("/api/state", get(handle_state))
+        .route("/api/settings", post(handle_settings))
+        .route("/api/spotify/auth-url", post(handle_spotify_auth_url))
+        .route("/callback", get(handle_callback))
+        .route("/api/spotify/sync", post(handle_spotify_sync))
+        .route("/api/spotify/disconnect", post(handle_spotify_disconnect))
+        .route("/api/import/url", post(handle_import_url))
+        .route("/api/import/tracks", post(handle_import_tracks))
+        .route("/api/import/file", post(handle_import_file))
+        .route("/api/playlist/delete", post(handle_playlist_delete))
+        .route("/api/discover", get(handle_home_feed))
+        .route("/api/home-feed", get(handle_home_feed))
+        .route("/api/cover-proxy", get(handle_cover_proxy))
+        .route("/api/radio", get(handle_radio))
+        .route("/api/history/record", post(handle_history_record))
+        .route("/api/artist", get(handle_artist))
+        .route("/api/album", get(handle_album))
+        .route("/api/liked/toggle", post(handle_liked_toggle))
+        .route("/api/search", get(handle_search))
+        .route("/api/resolve", post(handle_resolve))
+        .route("/api/prefetch", post(handle_prefetch))
+        .route("/api/stream/{id}", get(handle_stream))
+        .fallback(get(handle_static))
+        .layer(middleware::from_fn(csrf_guard))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+fn json_ok(val: Value) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(val),
+    )
+        .into_response()
+}
+
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "ok": false, "error": msg.into() })),
+    )
+        .into_response()
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn merge_imported_playlists(library: &mut Library, incoming: Vec<Playlist>) {
+    for pl in incoming {
+        if let Some(existing) = library.playlists.iter_mut().find(|p| p.id == pl.id) {
+            *existing = pl;
+        } else {
+            library.playlists.insert(0, pl);
+        }
+    }
+    library.last_synced_at = Some(iso_now());
+}
+
+async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
+    let yt = state.audio.check_yt_dlp().await;
+    json_ok(json!({
+        "ok": true,
+        "redirectUri": state.redirect_uri,
+        "ytDlp": yt,
+        "localTrackCount": state.audio.local_track_count(),
+    }))
+}
+
+async fn handle_state(State(state): State<Arc<AppState>>) -> Response {
+    let settings: Settings = state.store.read("settings.json");
+    let library: Library = state.store.read("library.json");
+    let session: Session = state.store.read("session.json");
+    let yt = state.audio.check_yt_dlp().await;
+    json_ok(json!({
+        "settings": settings,
+        "library": library,
+        "connected": !session.access_token.is_empty(),
+        "redirectUri": state.redirect_uri,
+        "ytDlp": yt,
+        "localTrackCount": state.audio.local_track_count(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SettingsPatch {
+    spotify_client_id: Option<String>,
+    local_music_dir: Option<String>,
+    theme: Option<String>,
+    custom_css: Option<String>,
+    volume: Option<f64>,
+    onboarding_complete: Option<bool>,
+    favorite_genres: Option<Vec<String>>,
+    favorite_artists: Option<Vec<String>>,
+}
+
+async fn handle_settings(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SettingsPatch>,
+) -> Response {
+    let dir_changed = body.local_music_dir.is_some();
+    let next = {
+        let _guard = state.store_lock.lock().await;
+        let mut next: Settings = match state.store.read_strict("settings.json") {
+            Ok(s) => s,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+
+        if let Some(v) = body.spotify_client_id {
+            next.spotify_client_id = v.trim().to_string();
+        }
+        if let Some(v) = body.local_music_dir {
+            next.local_music_dir = v.trim().to_string();
+        }
+        if let Some(v) = body.theme {
+            next.theme = v.trim().to_string();
+        }
+        if let Some(v) = body.custom_css {
+            next.custom_css = v;
+        }
+        if let Some(v) = body.volume {
+            next.volume = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.85
+            };
+        }
+        if let Some(v) = body.onboarding_complete {
+            next.onboarding_complete = v;
+        }
+        if let Some(list) = body.favorite_genres {
+            next.favorite_genres = list
+                .into_iter()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .take(16)
+                .collect();
+        }
+        if let Some(list) = body.favorite_artists {
+            next.favorite_artists = list
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .take(24)
+                .collect();
+        }
+
+        if let Err(e) = state.store.write("settings.json", &next) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        next
+    };
+
+    // Only re-scan local music folder when localMusicDir was actually updated, off the async worker.
+    let local_track_count = if dir_changed {
+        let audio = Arc::clone(&state.audio);
+        let dir = next.local_music_dir.clone();
+        tokio::task::spawn_blocking(move || audio.index_local_folder(&dir))
+            .await
+            .unwrap_or_else(|_| state.audio.local_track_count())
+    } else {
+        state.audio.local_track_count()
+    };
+
+    json_ok(json!({
+        "ok": true,
+        "settings": next,
+        "localTrackCount": local_track_count,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuthUrlBody {
+    client_id: Option<String>,
+}
+
+async fn handle_spotify_auth_url(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AuthUrlBody>,
+) -> Response {
+    let client_id = {
+        let _guard = state.store_lock.lock().await;
+        let mut settings: Settings = match state.store.read_strict("settings.json") {
+            Ok(s) => s,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let requested = body
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cid = requested
+            .unwrap_or(settings.spotify_client_id.trim())
+            .to_string();
+        if !cid.is_empty() && cid != settings.spotify_client_id {
+            settings.spotify_client_id = cid.clone();
+            if let Err(e) = state.store.write("settings.json", &settings) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        }
+        cid
+    };
+
+    match state.spotify.create_auth_url(&client_id) {
+        Ok(auth_url) => json_ok(json!({
+            "ok": true,
+            "authUrl": auth_url,
+            "redirectUri": state.redirect_uri,
+        })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(err_param) = params.get("error") {
+        let safe_err = html_escape(err_param);
+        let html = format!(
+            "<!doctype html><body style=\"background:#0d1015;color:#f3f4f6;font-family:system-ui;padding:32px\"><h2>Spotify connection canceled</h2><p>{safe_err}</p><p><a href=\"/\" style=\"color:#1ed760\">Return to PulsePlay</a></p></body>"
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            )],
+            html,
+        )
+            .into_response();
+    }
+
+    let code = params.get("code").map(String::as_str).unwrap_or("");
+    let st = params.get("state").map(String::as_str).unwrap_or("");
+    if let Err(e) = state.spotify.exchange_code(code, st).await {
+        return json_err(StatusCode::BAD_REQUEST, e);
+    }
+
+    let settings: Settings = state.store.read("settings.json");
+    match state.spotify.sync_account(&settings.spotify_client_id).await {
+        Ok(mut synced) => {
+            let _guard = state.store_lock.lock().await;
+            let existing: Library = match state.store.read_strict("library.json") {
+                Ok(lib) => lib,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let manual: Vec<Playlist> = existing
+                .playlists
+                .into_iter()
+                .filter(|p| p.origin != "spotify-oauth")
+                .collect();
+            synced.playlists.extend(manual);
+            if let Err(e) = state.store.write("library.json", &synced) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            Redirect::to("/?connected=1").into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_spotify_sync(State(state): State<Arc<AppState>>) -> Response {
+    let settings: Settings = state.store.read("settings.json");
+    match state.spotify.sync_account(&settings.spotify_client_id).await {
+        Ok(mut synced) => {
+            let _guard = state.store_lock.lock().await;
+            let existing: Library = match state.store.read_strict("library.json") {
+                Ok(lib) => lib,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let manual: Vec<Playlist> = existing
+                .playlists
+                .into_iter()
+                .filter(|p| p.origin != "spotify-oauth")
+                .collect();
+            synced.playlists.extend(manual);
+            if let Err(e) = state.store.write("library.json", &synced) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            json_ok(json!({ "ok": true, "library": synced }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_spotify_disconnect(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.store_lock.lock().await;
+    if let Err(e) = state.store.write("session.json", &Session::default()) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct ImportUrlBody {
+    #[serde(default)]
+    url: String,
+}
+
+async fn handle_import_url(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportUrlBody>,
+) -> Response {
+    match import_public_spotify_url(&state.http, &body.url).await {
+        Ok(playlist) => {
+            let _guard = state.store_lock.lock().await;
+            let mut library: Library = match state.store.read_strict("library.json") {
+                Ok(lib) => lib,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            merge_imported_playlists(&mut library, vec![playlist.clone()]);
+            if let Err(e) = state.store.write("library.json", &library) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            json_ok(json!({ "ok": true, "playlist": playlist, "library": library }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ImportTracksBody {
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+async fn handle_import_tracks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportTracksBody>,
+) -> Response {
+    match import_bulk_track_urls(&state.http, &body.urls).await {
+        Ok(tracks) => {
+            let _guard = state.store_lock.lock().await;
+            let mut library: Library = match state.store.read_strict("library.json") {
+                Ok(lib) => lib,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let existing_ids: HashSet<String> =
+                library.liked_tracks.iter().map(|t| t.id.clone()).collect();
+            let imported_count = tracks.len();
+            let mut added: Vec<Track> = tracks
+                .into_iter()
+                .filter(|t| !existing_ids.contains(&t.id))
+                .collect();
+            let added_count = added.len();
+            added.extend(library.liked_tracks);
+            library.liked_tracks = added;
+            library.last_synced_at = Some(iso_now());
+            if let Err(e) = state.store.write("library.json", &library) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            json_ok(json!({
+                "ok": true,
+                "importedCount": imported_count,
+                "addedCount": added_count,
+                "library": library,
+            }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ImportFileBody {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    content: String,
+}
+
+async fn handle_import_file(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportFileBody>,
+) -> Response {
+    let fname = if body.filename.trim().is_empty() {
+        "Imported.csv"
+    } else {
+        body.filename.as_str()
+    };
+    match import_spotify_export_file(fname, &body.content) {
+        Ok(playlists) => {
+            let _guard = state.store_lock.lock().await;
+            let mut library: Library = match state.store.read_strict("library.json") {
+                Ok(lib) => lib,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            merge_imported_playlists(&mut library, playlists.clone());
+            if let Err(e) = state.store.write("library.json", &library) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            json_ok(json!({ "ok": true, "playlists": playlists, "library": library }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DeletePlaylistBody {
+    #[serde(default)]
+    id: String,
+}
+
+async fn handle_playlist_delete(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DeletePlaylistBody>,
+) -> Response {
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(lib) => lib,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    library.playlists.retain(|p| p.id != body.id);
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({ "ok": true, "library": library }))
+}
+
+async fn handle_home_feed(State(state): State<Arc<AppState>>) -> Response {
+    let library: Library = state.store.read("library.json");
+    let history: History = state.store.read("history.json");
+    let settings: Settings = state.store.read("settings.json");
+
+    match state.catalog.get_home_feed(&library, &history, &settings).await {
+        Ok(feed) => {
+            let mut val = serde_json::to_value(feed).unwrap_or_else(|_| json!({}));
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ok".to_string(), Value::Bool(true));
+            }
+            json_ok(val)
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub fn is_allowed_cover_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_lowercase();
+    if ALLOWED_COVER_HOSTS.iter().any(|h| *h == host) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn sanitize_cover_content_type(raw: Option<&str>) -> Option<&'static str> {
+    let ct = raw.unwrap_or("image/jpeg").split(';').next()?.trim().to_lowercase();
+    match ct.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        "image/avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+async fn handle_cover_proxy(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let raw = params.get("url").map(String::as_str).unwrap_or("");
+    let Some(parsed) = is_allowed_cover_url(raw) else {
+        return (StatusCode::BAD_REQUEST, "Disallowed cover host").into_response();
+    };
+
+    let Ok(up) = state.cover_http.get(parsed).send().await else {
+        return (StatusCode::BAD_GATEWAY, "Cover fetch failed").into_response();
+    };
+    if !up.status().is_success() {
+        return (StatusCode::BAD_GATEWAY, "Cover fetch failed").into_response();
+    }
+    if is_allowed_cover_url(up.url().as_str()).is_none() {
+        return (StatusCode::BAD_REQUEST, "Disallowed redirect host").into_response();
+    }
+    if let Some(len) = up.content_length() {
+        if len as usize > MAX_COVER_BYTES {
+            return (StatusCode::BAD_GATEWAY, "Cover image too large").into_response();
+        }
+    }
+
+    let raw_ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let Some(content_type) = sanitize_cover_content_type(raw_ct) else {
+        return (StatusCode::BAD_GATEWAY, "Unsupported cover content type").into_response();
+    };
+
+    // Stream and bound body incrementally so chunked responses cannot OOM the server.
+    let mut buf = Vec::with_capacity(
+        up.content_length()
+            .map(|n| (n as usize).min(MAX_COVER_BYTES))
+            .unwrap_or(65_536),
+    );
+    let mut stream = up.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            return (StatusCode::BAD_GATEWAY, "Cover read failed").into_response();
+        };
+        if buf.len().saturating_add(bytes.len()) > MAX_COVER_BYTES {
+            return (StatusCode::BAD_GATEWAY, "Cover image too large").into_response();
+        }
+        buf.extend_from_slice(&bytes);
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CONTENT_LENGTH, buf.len())
+        .body(Body::from(buf))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_radio(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let id = params
+        .get("artistId")
+        .or_else(|| params.get("id"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let name = params.get("name").map(String::as_str).unwrap_or("");
+    let kind = if params.get("kind").map(String::as_str) == Some("mix") {
+        "mix"
+    } else {
+        "radio"
+    };
+
+    match state.catalog.get_artist_radio(id, name, kind).await {
+        Ok(station) => json_ok(json!({ "ok": true, "station": station })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct HistoryRecordBody {
+    track: Option<Track>,
+}
+
+async fn handle_history_record(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<HistoryRecordBody>,
+) -> Response {
+    if let Some(track) = body.track {
+        if !track.title.is_empty() && !track.artist.is_empty() {
+            let _guard = state.store_lock.lock().await;
+            let mut history: History = match state.store.read_strict("history.json") {
+                Ok(h) => h,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            history.recent_tracks.retain(|t| t.id != track.id);
+            history.recent_tracks.insert(
+                0,
+                RecentTrack {
+                    id: track.id,
+                    title: track.title,
+                    artist: track.artist,
+                    artist_id: track.artist_id,
+                    image: track.image,
+                    played_at: iso_now(),
+                },
+            );
+            history.recent_tracks.truncate(80);
+            if let Err(e) = state.store.write("history.json", &history) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        }
+    }
+    json_ok(json!({ "ok": true }))
+}
+
+async fn handle_artist(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let id = params.get("id").map(String::as_str).unwrap_or("");
+    let name = params.get("name").map(String::as_str).unwrap_or("");
+    match state.catalog.get_artist_profile(id, name).await {
+        Ok(artist) => json_ok(json!({ "ok": true, "artist": artist })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_album(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let id = params.get("id").map(String::as_str).unwrap_or("");
+    match state.catalog.get_album_details(id).await {
+        Ok(album) => json_ok(json!({ "ok": true, "album": album })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LikedToggleBody {
+    track: Option<Track>,
+}
+
+async fn handle_liked_toggle(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LikedToggleBody>,
+) -> Response {
+    let Some(track) = body.track else {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid track payload.");
+    };
+    if track.id.is_empty() || track.title.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid track payload.");
+    }
+
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(lib) => lib,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let liked = if let Some(idx) = library.liked_tracks.iter().position(|t| t.id == track.id) {
+        library.liked_tracks.remove(idx);
+        false
+    } else {
+        library.liked_tracks.insert(0, track);
+        true
+    };
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    json_ok(json!({ "ok": true, "liked": liked, "library": library }))
+}
+
+async fn handle_search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let q = params.get("q").map(|s| s.trim()).unwrap_or("");
+    if q.is_empty() {
+        return json_ok(json!({
+            "ok": true,
+            "source": "none",
+            "topResult": null,
+            "tracks": [],
+            "artists": [],
+            "albums": [],
+        }));
+    }
+
+    if let Ok(cat) = state.catalog.search_catalog(q).await {
+        if !cat.tracks.is_empty() || !cat.artists.is_empty() || !cat.albums.is_empty() {
+            let mut val = serde_json::to_value(cat).unwrap_or_else(|_| json!({}));
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ok".to_string(), Value::Bool(true));
+            }
+            return json_ok(val);
+        }
+    }
+
+    let settings: Settings = state.store.read("settings.json");
+    if let Some(sp_tracks) = state
+        .spotify
+        .search_spotify(q, &settings.spotify_client_id)
+        .await
+    {
+        if !sp_tracks.is_empty() {
+            let top = serde_json::to_value(&sp_tracks[0]).ok().map(|item| TopResult {
+                kind: "track".to_string(),
+                item,
+            });
+            return json_ok(json!({
+                "ok": true,
+                "source": "spotify",
+                "topResult": top,
+                "tracks": sp_tracks,
+                "artists": [],
+                "albums": [],
+            }));
+        }
+    }
+
+    match state.audio.search_tracks_yt_dlp(q, 12).await {
+        Ok(yt_tracks) => {
+            let top = yt_tracks
+                .first()
+                .and_then(|t| serde_json::to_value(t).ok())
+                .map(|item| TopResult {
+                    kind: "track".to_string(),
+                    item,
+                });
+            json_ok(json!({
+                "ok": true,
+                "source": "youtube",
+                "topResult": top,
+                "tracks": yt_tracks,
+                "artists": [],
+                "albums": [],
+            }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ResolveBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    youtube_id: String,
+}
+
+async fn handle_resolve(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ResolveBody>,
+) -> Response {
+    match state
+        .audio
+        .resolve_track(ResolveInput {
+            id: body.id,
+            title: body.title,
+            artist: body.artist,
+            youtube_id: body.youtube_id,
+        })
+        .await
+    {
+        Ok(resolved) => {
+            let encoded = encode_path_segment(&resolved.id);
+            json_ok(json!({
+                "ok": true,
+                "streamUrl": format!("/api/stream/{encoded}"),
+                "sourceType": resolved.kind,
+                "sourceTitle": resolved.source_title,
+                "durationMs": resolved.duration_ms,
+            }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PrefetchBody {
+    #[serde(default)]
+    tracks: Vec<ResolveBody>,
+}
+
+async fn handle_prefetch(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PrefetchBody>,
+) -> Response {
+    let items: Vec<ResolveInput> = body
+        .tracks
+        .into_iter()
+        .take(6)
+        .map(|t| ResolveInput {
+            id: t.id,
+            title: t.title,
+            artist: t.artist,
+            youtube_id: t.youtube_id,
+        })
+        .collect();
+    let queued = items.len();
+    let audio = Arc::clone(&state.audio);
+    tokio::spawn(async move {
+        let _ = audio.prefetch_tracks(items).await;
+    });
+    json_ok(json!({ "ok": true, "queued": queued }))
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn parse_byte_range(range_header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let trimmed = range_header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = &trimmed[6..];
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+
+    if start_s.is_empty() {
+        // Suffix byte range: bytes=-N
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn serve_local_audio(
+    entry: &StreamEntry,
+    range_str: Option<&str>,
+    is_head: bool,
+) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(&entry.file_path).await else {
+        return (StatusCode::NOT_FOUND, "Local file missing").into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return (StatusCode::NOT_FOUND, "Local file unreadable").into_response();
+    };
+    let total = meta.len();
+
+    if let Some(rh) = range_str {
+        let Some((start, end)) = parse_byte_range(rh, total) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        };
+        let len = end - start + 1;
+        let body = if is_head {
+            Body::empty()
+        } else {
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Body::from_stream(ReaderStream::new(file.take(len)))
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, &entry.mime_type)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, len)
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        let body = if is_head {
+            Body::empty()
+        } else {
+            Body::from_stream(ReaderStream::new(file))
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, &entry.mime_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total)
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
+async fn handle_stream(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    AxumPath(track_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let is_head = method == Method::HEAD;
+    let q_title = params.get("title").cloned().unwrap_or_default();
+    let q_artist = params.get("artist").cloned().unwrap_or_default();
+    let q_yt_id = params.get("youtubeId").cloned().unwrap_or_default();
+
+    let mut entry = state.audio.get_cached(&track_id);
+    if entry.is_none() && (!q_title.is_empty() || !q_artist.is_empty() || !q_yt_id.is_empty()) {
+        match state
+            .audio
+            .resolve_track(ResolveInput {
+                id: track_id.clone(),
+                title: q_title.clone(),
+                artist: q_artist.clone(),
+                youtube_id: q_yt_id.clone(),
+            })
+            .await
+        {
+            Ok(resolved) => entry = Some(resolved),
+            Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
+        }
+    }
+
+    let Some(mut entry) = entry else {
+        return (StatusCode::NOT_FOUND, "Track not resolved").into_response();
+    };
+
+    let range_str = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if entry.kind == "local" {
+        return serve_local_audio(&entry, range_str.as_deref(), is_head).await;
+    }
+
+    // Remote audio stream proxy using stream_http (no total body timeout) with safe header forwarding.
+    let fetch_upstream = |target: &StreamEntry| {
+        let mut req = if is_head {
+            state.stream_http.head(&target.url)
+        } else {
+            state.stream_http.get(&target.url)
+        };
+        for (k, v) in &target.http_headers {
+            if matches!(
+                k.to_lowercase().as_str(),
+                "user-agent" | "referer" | "accept-language"
+            ) {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        if let Some(ref rh) = range_str {
+            req = req.header(header::RANGE, rh);
+        }
+        req.send()
+    };
+
+    let mut upstream = match fetch_upstream(&entry).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Stream failed: {e}")).into_response(),
+    };
+
+    if matches!(upstream.status().as_u16(), 403 | 410) {
+        let stale_url = entry.url.clone();
+        drop(upstream);
+        state.audio.invalidate_stream(&track_id, Some(&stale_url));
+
+        let refreshed = match state
+            .audio
+            .resolve_track(ResolveInput {
+                id: track_id.clone(),
+                title: if !q_title.is_empty() {
+                    q_title
+                } else {
+                    entry.title.clone()
+                },
+                artist: if !q_artist.is_empty() {
+                    q_artist
+                } else {
+                    entry.artist.clone()
+                },
+                youtube_id: if !q_yt_id.is_empty() {
+                    q_yt_id
+                } else {
+                    entry.youtube_id.clone()
+                },
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("Stream re-resolve failed: {e}"))
+                    .into_response();
+            }
+        };
+        if refreshed.kind == "local" {
+            return serve_local_audio(&refreshed, range_str.as_deref(), is_head).await;
+        }
+        entry = refreshed;
+        upstream = match fetch_upstream(&entry).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("Stream retry failed: {e}"))
+                    .into_response();
+            }
+        };
+    }
+
+    let up_status = upstream.status();
+    if up_status == StatusCode::RANGE_NOT_SATISFIABLE {
+        let mut builder = Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE);
+        if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+            builder = builder.header(header::CONTENT_RANGE, cr);
+        }
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+    }
+    if !up_status.is_success() && up_status != StatusCode::PARTIAL_CONTENT {
+        return (StatusCode::BAD_GATEWAY, "Upstream audio error").into_response();
+    }
+
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&entry.mime_type)
+        .to_string();
+
+    let mut builder = Response::builder()
+        .status(up_status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+
+    if let Some(cl) = upstream.headers().get(header::CONTENT_LENGTH) {
+        builder = builder.header(header::CONTENT_LENGTH, cl);
+    }
+    if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from_stream(upstream.bytes_stream())
+    };
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn mime_for_static(path: &str) -> &'static str {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn embedded_static(rel: &str) -> Option<(&'static [u8], &'static str)> {
+    match rel {
+        "index.html" => Some((EMBED_INDEX_HTML, "text/html; charset=utf-8")),
+        "styles.css" => Some((EMBED_STYLES_CSS, "text/css; charset=utf-8")),
+        "app.js" => Some((EMBED_APP_JS, "text/javascript; charset=utf-8")),
+        "pulse-engine.js" => Some((EMBED_PULSE_ENGINE_JS, "text/javascript; charset=utf-8")),
+        "favicon.png" => Some((EMBED_FAVICON_PNG, "image/png")),
+        "favicon.ico" => Some((EMBED_FAVICON_ICO, "image/x-icon")),
+        "favicon.svg" => Some((EMBED_FAVICON_SVG, "image/svg+xml")),
+        _ => None,
+    }
+}
+
+async fn handle_static(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let raw_path = uri.path();
+    let rel = if raw_path == "/" || raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path.trim_start_matches('/')
+    };
+
+    // Reject path separators, null bytes, and Windows NTFS alternate data stream ':' syntax.
+    if rel.contains('\\') || rel.contains('\0') || rel.contains(':') {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
+        }
+    }
+
+    // Prefer on-disk web/ files (using cached canonical root + async canonicalize), fall back to embedded assets.
+    if let Some(ref canon_root) = state.canon_web_dir {
+        let candidate = state.web_dir.join(rel_path);
+        if let Ok(canon_file) = tokio::fs::canonicalize(&candidate).await {
+            if canon_file.starts_with(canon_root) {
+                if let Ok(meta) = tokio::fs::metadata(&canon_file).await {
+                    if meta.is_file() {
+                        if let Ok(bytes) = tokio::fs::read(&canon_file).await {
+                            let mime = mime_for_static(rel);
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, mime)
+                                .header(header::CACHE_CONTROL, "no-cache")
+                                .header(header::CONTENT_LENGTH, bytes.len())
+                                .body(Body::from(bytes))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((bytes, mime)) = embedded_static(rel) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{is_valid_youtube_id, make_yt_lookup_key, normalize_key, sanitize_youtube_id};
+    use crate::spotify::{import_spotify_export_file, parse_csv_rows, parse_spotify_url};
+
+    #[test]
+    fn test_byte_range_parsing() {
+        assert_eq!(parse_byte_range("bytes=0-1023", 5000), Some((0, 1023)));
+        assert_eq!(parse_byte_range("BYTES=0-1023", 5000), Some((0, 1023)));
+        assert_eq!(parse_byte_range("bytes=100-", 5000), Some((100, 4999)));
+        assert_eq!(parse_byte_range("bytes=0-99999", 5000), Some((0, 4999)));
+        assert_eq!(parse_byte_range("bytes=-500", 5000), Some((4500, 4999)));
+        assert_eq!(parse_byte_range("bytes=-99999", 5000), Some((0, 4999)));
+        assert_eq!(parse_byte_range("bytes=-0", 5000), None);
+        assert_eq!(parse_byte_range("bytes=0-10", 0), None);
+        assert_eq!(parse_byte_range("bytes=5000-5005", 5000), None);
+        assert_eq!(parse_byte_range("bytes=500-100", 5000), None);
+    }
+
+    #[test]
+    fn test_cover_host_allowlist_and_ct() {
+        assert!(is_allowed_cover_url("https://cdn-images.dzcdn.net/images/cover/abc.jpg").is_some());
+        assert!(is_allowed_cover_url("https://i.scdn.co/image/123").is_some());
+        assert!(is_allowed_cover_url("http://i.scdn.co/image/123").is_none());
+        assert!(is_allowed_cover_url("https://evil.com/i.scdn.co/x.jpg").is_none());
+        assert!(is_allowed_cover_url("https://127.0.0.1:43821/api/state").is_none());
+        assert_eq!(sanitize_cover_content_type(Some("image/jpeg; charset=binary")), Some("image/jpeg"));
+        assert_eq!(sanitize_cover_content_type(Some("image/svg+xml")), None);
+        assert_eq!(sanitize_cover_content_type(Some("text/html")), None);
+    }
+
+    #[test]
+    fn test_youtube_id_and_keys() {
+        assert!(is_valid_youtube_id("dQw4w9WgXcQ"));
+        assert!(is_valid_youtube_id("abc_123-XYZ"));
+        assert!(!is_valid_youtube_id("--exec=calc"));
+        assert!(!is_valid_youtube_id("short"));
+        assert!(!is_valid_youtube_id("dQw4w9WgXcQ?x=1"));
+        assert_eq!(sanitize_youtube_id("", "yt_dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+        assert_eq!(sanitize_youtube_id("--bad-flag!", "yt_short"), "");
+        // Multi-artist split matches legacy yt-map.json keys
+        assert_eq!(
+            make_yt_lookup_key("Marwan Pablo, Lege-Cy, HatemBas", "Shoft Kalam"),
+            "marwan pablo::shoft kalam"
+        );
+        // Arabic diacritics stripped without splitting words
+        assert_eq!(normalize_key("عُيُونِي"), "عيوني");
+    }
+
+    #[test]
+    fn test_spotify_url_host_validation() {
+        assert!(parse_spotify_url("https://open.spotify.com/track/3aNRHLEMMq3c42TnHAZfxE").is_some());
+        assert!(parse_spotify_url("https://evilspotify.com/track/3aNRHLEMMq3c42TnHAZfxE").is_none());
+        assert!(parse_spotify_url("https://spotify.com.attacker.com/track/3aNRHLEMMq3c42TnHAZfxE").is_none());
+        assert!(parse_spotify_url("ftp://open.spotify.com/track/3aNRHLEMMq3c42TnHAZfxE").is_none());
+    }
+
+    #[test]
+    fn test_csv_import() {
+        let csv = "Track Name,Artist Name(s),Album Name,Duration (ms)\r\n\"Blinding Lights\",\"The Weeknd\",\"After Hours\",200040\r\n";
+        let rows = parse_csv_rows(csv);
+        assert_eq!(rows.len(), 2);
+        let playlists = import_spotify_export_file("Favorites.csv", csv).expect("csv parse");
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].tracks.len(), 1);
+        assert_eq!(playlists[0].tracks[0].title, "Blinding Lights");
+        assert_eq!(playlists[0].tracks[0].artist, "The Weeknd");
+        assert_eq!(playlists[0].tracks[0].duration_ms, 200040);
+    }
+}

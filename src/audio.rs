@@ -1,0 +1,1009 @@
+use crate::models::Track;
+use crate::store::JsonStore;
+
+use futures_util::future::join_all;
+use regex::Regex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use tokio::sync::{watch, Mutex};
+use url::Url;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const MAX_YT_MAP_ENTRIES: usize = 2000;
+const MAX_STREAM_CACHE_ENTRIES: usize = 500;
+const MAX_PREFETCH_BATCH: usize = 4;
+const STREAM_EXPIRY_SAFETY_MS: u64 = 5 * 60 * 1000;
+const DEFAULT_STREAM_TTL_MS: u64 = 3 * 60 * 60 * 1000;
+const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(15);
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn sanitize_youtube_id(raw: &str, track_id: &str) -> String {
+    let candidate = if !raw.is_empty() {
+        raw
+    } else {
+        track_id.strip_prefix("yt_").unwrap_or_default()
+    };
+    if is_valid_youtube_id(candidate) {
+        candidate.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+    )
+}
+
+pub fn normalize_key(input: &str) -> String {
+    static PAREN_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PAREN_RE.get_or_init(|| Regex::new(r"\([^)]*\)|\[[^\]]*\]").unwrap());
+    let lower = input.to_lowercase();
+    let stripped = re.replace_all(&lower, " ");
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = true;
+    for ch in stripped.chars() {
+        if is_combining_mark(ch) {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn make_track_key(id: &str, artist: &str, title: &str) -> String {
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    let digest = Sha256::digest(format!("{artist}::{title}").as_bytes());
+    let mut hex = String::with_capacity(24);
+    for b in digest.iter().take(12) {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+pub fn make_yt_lookup_key(artist: &str, title: &str) -> String {
+    let primary_artist = artist.split(',').next().unwrap_or(artist);
+    format!("{}::{}", normalize_key(primary_artist), normalize_key(title))
+}
+
+fn mime_from_ext(ext: &str) -> &'static str {
+    match ext.to_lowercase().as_str() {
+        "webm" | ".webm" => "audio/webm",
+        "opus" | ".opus" | "ogg" | ".ogg" => "audio/ogg",
+        "mp3" | ".mp3" => "audio/mpeg",
+        "flac" | ".flac" => "audio/flac",
+        "wav" | ".wav" => "audio/wav",
+        _ => "audio/mp4",
+    }
+}
+
+fn parse_stream_expiry_ms(raw_url: &str) -> u64 {
+    let fallback = now_ms() + DEFAULT_STREAM_TTL_MS;
+    if let Ok(u) = Url::parse(raw_url) {
+        for (k, v) in u.query_pairs() {
+            if k == "expire" {
+                if let Ok(sec) = v.parse::<u64>() {
+                    let exp_ms = sec.saturating_mul(1000).saturating_sub(STREAM_EXPIRY_SAFETY_MS);
+                    if exp_ms > now_ms() {
+                        return exp_ms;
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn default_stream_headers() -> HashMap<String, String> {
+    let mut h = HashMap::new();
+    h.insert("User-Agent".to_string(), BROWSER_UA.to_string());
+    h
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDlpStatus {
+    pub available: bool,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String, // "local" | "remote"
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub http_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub youtube_id: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct YtMapEntry {
+    #[serde(default)]
+    youtube_id: String,
+    #[serde(default)]
+    source_title: String,
+    #[serde(default)]
+    updated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LocalAudioItem {
+    file_path: PathBuf,
+    mime_type: String,
+    title: String,
+    norm_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct ExtractedItem {
+    youtube_id: String,
+    ext: String,
+    duration_ms: u64,
+    url: String,
+    source_title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolveInput {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub youtube_id: String,
+}
+
+type InflightResult = Option<Result<StreamEntry, String>>;
+type InflightMap = HashMap<String, watch::Receiver<InflightResult>>;
+
+struct InflightGuard {
+    map: Arc<StdMutex<InflightMap>>,
+    key: String,
+    tx: Option<watch::Sender<InflightResult>>,
+}
+
+impl InflightGuard {
+    fn complete(mut self, result: Result<StreamEntry, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err("Audio resolution task aborted.".to_string())));
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+struct CachedYtDlp {
+    status: YtDlpStatus,
+    checked_at: Instant,
+}
+
+pub struct AudioResolver {
+    http: Client,
+    store: Option<Arc<JsonStore>>,
+    yt_dlp_status: Mutex<Option<CachedYtDlp>>,
+    stream_cache: RwLock<HashMap<String, StreamEntry>>,
+    yt_map: RwLock<HashMap<String, YtMapEntry>>,
+    local_index: RwLock<Vec<LocalAudioItem>>,
+    inflight: Arc<StdMutex<InflightMap>>,
+}
+
+impl AudioResolver {
+    pub fn new(http: Client, store: Option<Arc<JsonStore>>) -> Self {
+        let mut yt_map = HashMap::new();
+        let mut stream_cache = HashMap::new();
+
+        if let Some(st) = &store {
+            let saved_yt: HashMap<String, YtMapEntry> = st.read("yt-map.json");
+            for (k, v) in saved_yt.into_iter().take(MAX_YT_MAP_ENTRIES) {
+                // Skip legacy keys with empty title after "::"
+                let has_title = k
+                    .split_once("::")
+                    .map(|(_, t)| !t.trim().is_empty())
+                    .unwrap_or(false);
+                if has_title && is_valid_youtube_id(&v.youtube_id) {
+                    yt_map.insert(k, v);
+                }
+            }
+
+            let now = now_ms();
+            let saved_streams: HashMap<String, StreamEntry> = st.read("stream-cache.json");
+            for (k, mut v) in saved_streams.into_iter().take(MAX_STREAM_CACHE_ENTRIES) {
+                if v.kind == "remote" && !v.url.is_empty() && v.expires_at > now {
+                    if v.http_headers.is_empty() {
+                        v.http_headers = default_stream_headers();
+                    }
+                    stream_cache.insert(k, v);
+                }
+            }
+        }
+
+        Self {
+            http,
+            store,
+            yt_dlp_status: Mutex::new(None),
+            stream_cache: RwLock::new(stream_cache),
+            yt_map: RwLock::new(yt_map),
+            local_index: RwLock::new(Vec::new()),
+            inflight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn check_yt_dlp(&self) -> YtDlpStatus {
+        let mut guard = self.yt_dlp_status.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.status.available || cached.checked_at.elapsed() < NEGATIVE_YTDLP_TTL {
+                return cached.status.clone();
+            }
+        }
+        let mut cmd = Command::new("yt-dlp");
+        cmd.arg("--version")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let status = match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => YtDlpStatus {
+                available: true,
+                version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            },
+            _ => YtDlpStatus {
+                available: false,
+                version: String::new(),
+            },
+        };
+        *guard = Some(CachedYtDlp {
+            status: status.clone(),
+            checked_at: Instant::now(),
+        });
+        status
+    }
+
+    pub fn local_track_count(&self) -> usize {
+        self.local_index.read().map(|v| v.len()).unwrap_or(0)
+    }
+
+    pub fn index_local_folder(&self, folder_path: &str) -> usize {
+        let trimmed = folder_path.trim();
+        let mut items = Vec::new();
+        if !trimmed.is_empty() {
+            let root = Path::new(trimmed);
+            if root.is_dir() {
+                walk_audio_dir(root, 0, &mut items);
+            }
+        }
+        let count = items.len();
+        if let Ok(mut guard) = self.local_index.write() {
+            *guard = items;
+        }
+        count
+    }
+
+    fn find_local_match(&self, artist: &str, title: &str) -> Option<LocalAudioItem> {
+        let norm_title = normalize_key(title);
+        if norm_title.is_empty() {
+            return None;
+        }
+        let primary_artist = artist.split(',').next().unwrap_or(artist);
+        let norm_artist = normalize_key(primary_artist);
+
+        let guard = self.local_index.read().ok()?;
+        let mut best: Option<LocalAudioItem> = None;
+        let mut best_score = 0u32;
+        for item in guard.iter() {
+            if !item.norm_name.contains(&norm_title) {
+                continue;
+            }
+            let mut score = 2u32;
+            if !norm_artist.is_empty() && item.norm_name.contains(&norm_artist) {
+                score += 3;
+            }
+            if !norm_artist.is_empty() && item.norm_name == format!("{norm_artist} {norm_title}") {
+                score += 2;
+            }
+            if score > best_score {
+                best_score = score;
+                best = Some(item.clone());
+            }
+        }
+        best
+    }
+
+    fn persist_yt_map(&self) {
+        let Some(store) = &self.store else { return };
+        let snapshot: HashMap<String, YtMapEntry> = match self.yt_map.write() {
+            Ok(mut guard) => {
+                if guard.len() > MAX_YT_MAP_ENTRIES {
+                    let mut all: Vec<(String, YtMapEntry)> = guard.drain().collect();
+                    all.sort_by_key(|(_, v)| std::cmp::Reverse(v.updated_at));
+                    all.truncate(MAX_YT_MAP_ENTRIES);
+                    for (k, v) in all {
+                        guard.insert(k, v);
+                    }
+                }
+                guard.clone()
+            }
+            Err(_) => return,
+        };
+        let store = Arc::clone(store);
+        tokio::task::spawn_blocking(move || {
+            let _ = store.write("yt-map.json", &snapshot);
+        });
+    }
+
+    fn persist_stream_cache(&self) {
+        let Some(store) = &self.store else { return };
+        let now = now_ms();
+        let snapshot: HashMap<String, StreamEntry> = match self.stream_cache.write() {
+            Ok(mut guard) => {
+                guard.retain(|_, v| v.expires_at > now);
+                let mut remotes: Vec<(String, StreamEntry)> = guard
+                    .iter()
+                    .filter(|(_, v)| v.kind == "remote" && !v.url.is_empty())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if remotes.len() > MAX_STREAM_CACHE_ENTRIES {
+                    remotes.sort_by_key(|(_, v)| std::cmp::Reverse(v.expires_at));
+                    let drop_keys: Vec<String> = remotes
+                        .iter()
+                        .skip(MAX_STREAM_CACHE_ENTRIES)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in drop_keys {
+                        guard.remove(&k);
+                    }
+                    remotes.truncate(MAX_STREAM_CACHE_ENTRIES);
+                }
+                remotes.into_iter().collect()
+            }
+            Err(_) => return,
+        };
+        let store = Arc::clone(store);
+        tokio::task::spawn_blocking(move || {
+            let _ = store.write("stream-cache.json", &snapshot);
+        });
+    }
+
+    pub async fn lookup_youtube_id(&self, artist: &str, title: &str) -> Option<String> {
+        let lookup_key = make_yt_lookup_key(artist, title);
+        let has_title = lookup_key
+            .split_once("::")
+            .map(|(_, t)| !t.is_empty())
+            .unwrap_or(false);
+        if !has_title {
+            return None;
+        }
+        if let Ok(guard) = self.yt_map.read() {
+            if let Some(hit) = guard.get(&lookup_key) {
+                if is_valid_youtube_id(&hit.youtube_id) {
+                    return Some(hit.youtube_id.clone());
+                }
+            }
+        }
+
+        let query = format!("{artist} - {title} audio").trim().to_string();
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": query
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.http
+                .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", BROWSER_UA)
+                .json(&body)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        if !res.status().is_success() {
+            return None;
+        }
+        let json: Value = res.json().await.ok()?;
+        let (yt_id, src_title) = find_first_video_renderer(&json)?;
+        if !is_valid_youtube_id(&yt_id) {
+            return None;
+        }
+
+        if let Ok(mut guard) = self.yt_map.write() {
+            guard.insert(
+                lookup_key,
+                YtMapEntry {
+                    youtube_id: yt_id.clone(),
+                    source_title: src_title,
+                    updated_at: now_ms(),
+                },
+            );
+        }
+        self.persist_yt_map();
+        Some(yt_id)
+    }
+
+    async fn extract_with_yt_dlp(&self, targets: &[String]) -> Result<Vec<ExtractedItem>, String> {
+        let status = self.check_yt_dlp().await;
+        if !status.available {
+            return Err("yt-dlp is required to stream audio tracks (or configure a Local Music Folder in Settings).".to_string());
+        }
+
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args([
+            "--no-playlist",
+            "--no-warnings",
+            "--ignore-config",
+            "--extractor-args",
+            "youtube:skip=hls,dash,translated_subs",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+            "--print",
+            "%(id)s\t%(ext)s\t%(duration)s\t%(url)s\t%(title)s",
+        ])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true);
+        if targets.len() > 1 {
+            cmd.arg("--ignore-errors");
+        }
+        cmd.arg("--");
+        for t in targets {
+            cmd.arg(t);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+            .await
+            .map_err(|_| "yt-dlp timed out while resolving audio stream.".to_string())?
+            .map_err(|e| format!("Failed launching yt-dlp: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.status.success() && !(targets.len() > 1 && !stdout.trim().is_empty()) {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("yt-dlp exited with {}", output.status)
+            } else {
+                stderr
+            });
+        }
+
+        let mut parsed = Vec::new();
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 4 || !parts[3].starts_with("http") {
+                continue;
+            }
+            let dur_ms = parts[2]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1000.0).round() as u64)
+                .unwrap_or(0);
+            parsed.push(ExtractedItem {
+                youtube_id: parts[0].to_string(),
+                ext: parts[1].to_string(),
+                duration_ms: dur_ms,
+                url: parts[3].to_string(),
+                source_title: if parts.len() > 4 {
+                    parts[4..].join("\t")
+                } else {
+                    String::new()
+                },
+            });
+        }
+        Ok(parsed)
+    }
+
+    fn insert_remote_entry(
+        &self,
+        key: &str,
+        extracted: &ExtractedItem,
+        title: &str,
+        artist: &str,
+        fallback_yt_id: &str,
+    ) -> StreamEntry {
+        let entry = StreamEntry {
+            id: key.to_string(),
+            kind: "remote".to_string(),
+            url: extracted.url.clone(),
+            http_headers: default_stream_headers(),
+            file_path: String::new(),
+            mime_type: mime_from_ext(&extracted.ext).to_string(),
+            duration_ms: extracted.duration_ms,
+            source_title: if !extracted.source_title.is_empty() {
+                extracted.source_title.clone()
+            } else {
+                title.to_string()
+            },
+            youtube_id: if !extracted.youtube_id.is_empty() {
+                extracted.youtube_id.clone()
+            } else {
+                fallback_yt_id.to_string()
+            },
+            artist: artist.to_string(),
+            title: title.to_string(),
+            expires_at: parse_stream_expiry_ms(&extracted.url),
+        };
+        if let Ok(mut guard) = self.stream_cache.write() {
+            guard.insert(key.to_string(), entry.clone());
+        }
+        entry
+    }
+
+    pub async fn search_tracks_yt_dlp(&self, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let status = self.check_yt_dlp().await;
+        if !status.available {
+            return Err("yt-dlp is not available on PATH for live search.".to_string());
+        }
+        let safe_limit = limit.clamp(1, 20);
+        let search_arg = format!("ytsearch{safe_limit}:{}", query.trim());
+
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args([
+            "--flat-playlist",
+            "--no-warnings",
+            "--ignore-config",
+            "--dump-single-json",
+            "--",
+            &search_arg,
+        ])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| "yt-dlp search timed out".to_string())?
+            .map_err(|e| format!("yt-dlp search failed: {e}"))?;
+        if !out.status.success() {
+            return Err("yt-dlp search returned non-zero status".to_string());
+        }
+
+        let data: Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
+        let entries = data
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(entries
+            .into_iter()
+            .filter_map(|e| {
+                let id = e.get("id")?.as_str()?.to_string();
+                let title = e.get("title")?.as_str()?.to_string();
+                let thumb = e
+                    .get("thumbnails")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|t| t.get("url"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+                let dur = e
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .map(|s| (s * 1000.0).round() as u64)
+                    .unwrap_or(0);
+                Some(Track {
+                    id: format!("yt_{id}"),
+                    title,
+                    artist: e
+                        .get("channel")
+                        .or_else(|| e.get("uploader"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("YouTube Audio")
+                        .to_string(),
+                    album: "Search Result".to_string(),
+                    duration_ms: dur,
+                    image: thumb,
+                    youtube_id: id,
+                    source: "youtube".to_string(),
+                    ..Track::default()
+                })
+            })
+            .collect())
+    }
+
+    async fn resolve_uncached(&self, key: &str, input: ResolveInput) -> Result<StreamEntry, String> {
+        let mut clean_yt_id = sanitize_youtube_id(&input.youtube_id, &input.id);
+        if clean_yt_id.is_empty() && (!input.title.is_empty() || !input.artist.is_empty()) {
+            if let Some(found) = self.lookup_youtube_id(&input.artist, &input.title).await {
+                clean_yt_id = found;
+            }
+        }
+
+        let mut extracted = None;
+        if !clean_yt_id.is_empty() {
+            let target = format!("https://www.youtube.com/watch?v={clean_yt_id}");
+            if let Ok(list) = self.extract_with_yt_dlp(&[target]).await {
+                extracted = list.into_iter().next();
+            }
+        }
+
+        if extracted.is_none() {
+            let search_target = format!("ytsearch1:{} - {} audio", input.artist, input.title);
+            let list = self.extract_with_yt_dlp(&[search_target]).await?;
+            extracted = list.into_iter().next();
+            if let Some(ref ex) = extracted {
+                let lookup_key = make_yt_lookup_key(&input.artist, &input.title);
+                let has_title = lookup_key
+                    .split_once("::")
+                    .map(|(_, t)| !t.is_empty())
+                    .unwrap_or(false);
+                if has_title && is_valid_youtube_id(&ex.youtube_id) {
+                    if let Ok(mut guard) = self.yt_map.write() {
+                        guard.insert(
+                            lookup_key,
+                            YtMapEntry {
+                                youtube_id: ex.youtube_id.clone(),
+                                source_title: ex.source_title.clone(),
+                                updated_at: now_ms(),
+                            },
+                        );
+                    }
+                    self.persist_yt_map();
+                }
+            }
+        }
+
+        let ex = extracted.ok_or_else(|| {
+            format!(
+                "No audio stream found for \"{} - {}\".",
+                input.artist, input.title
+            )
+        })?;
+        let entry = self.insert_remote_entry(key, &ex, &input.title, &input.artist, &clean_yt_id);
+        self.persist_stream_cache();
+        Ok(entry)
+    }
+
+    pub async fn resolve_track(self: &Arc<Self>, input: ResolveInput) -> Result<StreamEntry, String> {
+        let key = make_track_key(&input.id, &input.artist, &input.title);
+
+        if let Some(local) = self.find_local_match(&input.artist, &input.title) {
+            let entry = StreamEntry {
+                id: key.clone(),
+                kind: "local".to_string(),
+                url: String::new(),
+                http_headers: HashMap::new(),
+                file_path: local.file_path.to_string_lossy().to_string(),
+                mime_type: local.mime_type,
+                duration_ms: 0,
+                source_title: local.title,
+                youtube_id: String::new(),
+                artist: input.artist,
+                title: input.title,
+                expires_at: now_ms() + 24 * 60 * 60 * 1000,
+            };
+            if let Ok(mut guard) = self.stream_cache.write() {
+                guard.insert(key, entry.clone());
+            }
+            return Ok(entry);
+        }
+
+        if let Some(cached) = self.get_cached(&key) {
+            return Ok(cached);
+        }
+
+        // Cancellation-safe, lost-wakeup-free inflight deduplication via watch channel + spawned task.
+        let mut rx = {
+            let mut map = self
+                .inflight
+                .lock()
+                .map_err(|_| "Inflight lock poisoned".to_string())?;
+            if let Some(existing_rx) = map.get(&key) {
+                existing_rx.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx.clone());
+                let resolver = Arc::clone(self);
+                let inflight_map = Arc::clone(&self.inflight);
+                let key_clone = key.clone();
+                tokio::spawn(async move {
+                    let guard = InflightGuard {
+                        map: inflight_map,
+                        key: key_clone.clone(),
+                        tx: Some(tx),
+                    };
+                    let res = resolver.resolve_uncached(&key_clone, input).await;
+                    guard.complete(res);
+                });
+                rx
+            }
+        };
+
+        let val = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .map_err(|_| "Audio resolution channel closed.".to_string())?
+            .clone();
+        val.unwrap_or_else(|| Err("Audio resolution failed.".to_string()))
+    }
+
+    pub async fn prefetch_tracks(self: &Arc<Self>, tracks: Vec<ResolveInput>) -> usize {
+        if tracks.is_empty() {
+            return 0;
+        }
+
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        for t in tracks {
+            if t.id.is_empty() && t.title.is_empty() {
+                continue;
+            }
+            let key = make_track_key(&t.id, &t.artist, &t.title);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if self.get_cached(&key).is_some() {
+                continue;
+            }
+            if self.find_local_match(&t.artist, &t.title).is_some() {
+                let _ = self.resolve_track(t).await;
+                continue;
+            }
+            pending.push((t, key));
+            if pending.len() >= MAX_PREFETCH_BATCH {
+                break;
+            }
+        }
+        if pending.is_empty() {
+            return 0;
+        }
+
+        let with_ids = join_all(pending.into_iter().map(|(t, key)| async move {
+            let mut yt_id = sanitize_youtube_id(&t.youtube_id, &t.id);
+            if yt_id.is_empty() && (!t.title.is_empty() || !t.artist.is_empty()) {
+                if let Some(found) = self.lookup_youtube_id(&t.artist, &t.title).await {
+                    yt_id = found;
+                }
+            }
+            (t, key, yt_id)
+        }))
+        .await;
+
+        let mut batch_items: Vec<(ResolveInput, String, String, InflightGuard)> = Vec::new();
+        if let Ok(mut map) = self.inflight.lock() {
+            for (t, key, yt_id) in with_ids {
+                if yt_id.is_empty() || self.get_cached(&key).is_some() || map.contains_key(&key) {
+                    continue;
+                }
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx);
+                let guard = InflightGuard {
+                    map: Arc::clone(&self.inflight),
+                    key: key.clone(),
+                    tx: Some(tx),
+                };
+                batch_items.push((t, key, yt_id, guard));
+            }
+        }
+
+        if batch_items.is_empty() {
+            return 0;
+        }
+
+        let urls: Vec<String> = batch_items
+            .iter()
+            .map(|(_, _, yt_id, _)| format!("https://www.youtube.com/watch?v={yt_id}"))
+            .collect();
+
+        let extracted_res = self.extract_with_yt_dlp(&urls).await;
+        let mut by_id: HashMap<String, ExtractedItem> = match extracted_res {
+            Ok(list) => list.into_iter().map(|e| (e.youtube_id.clone(), e)).collect(),
+            Err(_) => HashMap::new(),
+        };
+
+        let mut ok_count = 0usize;
+        for (t, key, yt_id, guard) in batch_items {
+            if let Some(ex) = by_id.remove(&yt_id) {
+                let entry = self.insert_remote_entry(&key, &ex, &t.title, &t.artist, &yt_id);
+                ok_count += 1;
+                guard.complete(Ok(entry));
+            } else {
+                guard.complete(Err(format!(
+                    "Prefetch did not resolve \"{} - {}\".",
+                    t.artist, t.title
+                )));
+            }
+        }
+        if ok_count > 0 {
+            self.persist_stream_cache();
+        }
+        ok_count
+    }
+
+    pub fn invalidate_stream(&self, id: &str, expected_url: Option<&str>) {
+        if id.is_empty() {
+            return;
+        }
+        let removed = if let Ok(mut guard) = self.stream_cache.write() {
+            let should_remove = match guard.get(id) {
+                Some(entry) => match expected_url {
+                    Some(exp) => entry.url == exp,
+                    None => true,
+                },
+                None => false,
+            };
+            if should_remove {
+                guard.remove(id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            self.persist_stream_cache();
+        }
+    }
+
+    pub fn get_cached(&self, id: &str) -> Option<StreamEntry> {
+        let guard = self.stream_cache.read().ok()?;
+        let entry = guard.get(id)?;
+        if now_ms() >= entry.expires_at {
+            return None;
+        }
+        Some(entry.clone())
+    }
+}
+
+fn walk_audio_dir(dir: &Path, depth: usize, out: &mut Vec<LocalAudioItem>) {
+    if depth > 6 || out.len() >= 10_000 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if out.len() >= 10_000 {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk_audio_dir(&path, depth + 1, out);
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| format!(".{}", s.to_lowercase()))
+                .unwrap_or_default();
+            if matches!(
+                ext.as_str(),
+                ".mp3" | ".m4a" | ".mp4" | ".flac" | ".wav" | ".ogg" | ".opus" | ".webm"
+            ) {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let norm_name = normalize_key(&stem);
+                out.push(LocalAudioItem {
+                    file_path: path,
+                    mime_type: mime_from_ext(&ext).to_string(),
+                    title: stem,
+                    norm_name,
+                });
+            }
+        }
+    }
+}
+
+fn find_first_video_renderer(val: &Value) -> Option<(String, String)> {
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
+                    if is_valid_youtube_id(vid) {
+                        let title = vr
+                            .pointer("/title/runs/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        return Some((vid.to_string(), title));
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(hit) = find_first_video_renderer(v) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(hit) = find_first_video_renderer(v) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}

@@ -1,0 +1,49 @@
+# PulsePlay
+
+Standalone ad-free desktop music player for Windows 11 written in **Rust** (`axum` + `tokio` + `reqwest` + native Win32 system tray, Minimize-to-Tray, and Maximize-to-Borderless-Fullscreen) with Spotify library import, live catalog discovery, beat-reactive Pulse UI, animated live themes, and full-track ad-free audio playback.
+
+## Highlights
+
+- **Single self-contained native binary (`PulsePlay.exe`)** — zero `node.exe` or Electron runtime required (~6.6 MB). Embeds the multi-resolution Windows icon (`assets/pulseplay.ico`) and fallback `web/` assets.
+- **6 Animated Live Themes + 6 Static Themes:**
+  - **Live Themes (beat-reactive canvas behind frosted dark-glass panels, 0% CPU when hidden):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, and `Abyssal Biolume`.
+  - **Static Themes:** `Pulse Coral`, `Acid Lime`, `Hot Magenta`, `Spotify Dark`, `Midnight Mint`, `Catppuccin Rose`, plus a live **Custom CSS** editor.
+- **Beat-Reactive UI & Live Pulse View:**
+  - Web Audio API bass-reactive heartbeat waveform scrubber, beat rings, 48-bar full-screen **Live Pulse View**, space-aware `Made for you` sidebar recommendations, Artist pages (`Fans also like`), Album pages, and Personalized Mixes & Radio Stations.
+- **Spotify Library Import (3 ways — no Premium required):**
+  1. **Public Spotify URLs & Bulk `Ctrl+A` → `Ctrl+C` paste** (zero API key).
+  2. **Exportify `.csv` / Spotify GDPR `.json`** (`Playlist1.json`, `YourLibrary.json`).
+  3. **Official Spotify OAuth 2.0 PKCE** (`Redirect URI: http://127.0.0.1:43821/callback`).
+- **Ad-Free Full-Track Playback:**
+  - Matches an optional **Local Music Folder** (`MP3`, `FLAC`, `M4A`, `WAV`, `OGG`, `OPUS`, `WEBM`) first.
+  - Otherwise resolves ad-free audio via InnerTube + `yt-dlp` with persistent local caching, hover/queue prefetching, HTTP `Range` streaming, and automatic `403`/`410` URL refresh.
+- **Native Win32 Desktop Integration:**
+  - **Minimize-to-Tray** keeps audio playing in the background (click tray icon to show/hide, right-click for menu, re-launching `PulsePlay.exe` restores the running window).
+  - **Hide Top Bar on Fullscreen** turns clicking the Maximize `□` square into borderless fullscreen (press `F11` to exit).
+
+## Requirements
+
+- Windows 10/11 (x64)
+- A Chromium browser installed (Brave, Edge, or Chrome — used in frameless `--app` mode)
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH` for online streaming (optional if using a Local Music Folder)
+- Rust toolchain (`cargo`) to build from source
+
+## Build & Run
+
+```powershell
+# Build optimized release binary (outputs target\release\PulsePlay.exe)
+cargo build --release
+
+# Run tests
+cargo test
+
+# Launch desktop app
+.\target\release\PulsePlay.exe
+
+# Or run headless HTTP server only (default port 43821, override via PULSEPLAY_PORT)
+.\target\release\PulsePlay.exe --server-only
+```
+
+## Privacy & Local Data
+
+All user settings, imported playlists, listening history, caches, and OAuth tokens are stored strictly locally in `data/` (excluded via `.gitignore`) and never leave your machine.

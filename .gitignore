@@ -1,0 +1,16 @@
+# Personal user data, Spotify OAuth tokens, playlists, listening history, and browser profile
+data/
+
+# Rust & CMake build outputs
+target/
+build/
+*.exe
+*.pdb
+
+# Legacy Node/C++ prototype files (superseded by single-binary Rust rewrite)
+server/
+launcher/
+package.json
+
+# Local temp files
+*.tmp
