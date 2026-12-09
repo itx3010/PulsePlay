@@ -94,6 +94,15 @@ Open **[https://itx3010.github.io/PulsePlay/](https://itx3010.github.io/PulsePla
 - **100% Standalone in Safari:** Deezer catalog discovery (Arab + Global Home Feed, Search, Artist Profiles with *Fans Also Like*, Albums, Artist Radio), full-length native `<audio>` M4A streaming with iOS Lock Screen & Control Center (`MediaSession`), automatic YouTube IFrame + Deezer Preview fallback, all 12 themes (6 Live GPU Canvas + 6 Static), 72-bar heartbeat waveform scrubber, 48-bar beat visualizer, and local Spotify import (Exportify `.csv`, Spotify GDPR `.json`, Bulk Track Links).
 - Deployed automatically to GitHub Pages via `.github/workflows/pages-pwa.yml`.
 
+## How to Upload Your Spotify Playlists (Using Exportify — Free, No Premium Needed)
+
+Works on **iPhone Safari Web App, iOS, Android, and Windows**:
+
+1. Open **[Exportify](https://exportify.net/)** (or [watsonbox.github.io/exportify](https://watsonbox.github.io/exportify/)) in your browser and sign in with your Spotify account.
+2. Click **Export** next to any playlist (or **Export All**) to download the `.csv` file to your device (on iPhone, it saves to the **Files** app under **Downloads**).
+3. Open **PulsePlay** → tap **Import** (or **Library → Spotify Import**) → tap **Choose File** and pick your downloaded `.csv` file.
+4. Your entire playlist imports instantly and stays saved locally on your device.
+
 ## Privacy & Local Data
 
 All user settings, imported playlists, listening history, caches, and OAuth tokens are stored strictly locally in `data/` (excluded via `.gitignore`) and never leave your machine.
