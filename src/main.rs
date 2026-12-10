@@ -16,6 +16,7 @@ mod spotify;
 mod store;
 mod tray;
 mod ui;
+mod updater;
 mod webview_host;
 
 use std::net::SocketAddr;
@@ -62,6 +63,9 @@ fn main() {
     let gpui_mode = args.iter().any(|a| a == "--gpui");
     let port = resolve_port();
     let root_dir = find_root_dir();
+
+    updater::wait_for_previous_instance(&args);
+    updater::cleanup_old_binaries(&root_dir);
 
     if server_only {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -155,6 +159,11 @@ fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleI
     rt.spawn(async move {
         let _ = audio_warm.check_yt_dlp().await;
     });
+    let updater_warm = Arc::clone(&state.updater);
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let _ = updater_warm.check_for_updates(false).await;
+    });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match rt.block_on(tokio::net::TcpListener::bind(addr)) {
@@ -230,6 +239,11 @@ fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInst
     let audio_warm = Arc::clone(&state.audio);
     rt.spawn(async move {
         let _ = audio_warm.check_yt_dlp().await;
+    });
+    let updater_warm = Arc::clone(&state.updater);
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let _ = updater_warm.check_for_updates(false).await;
     });
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
