@@ -95,6 +95,9 @@ const state = {
         loaded: false,
     },
     connected: false,
+    appVersion: '1.2.0',
+    updateStatus: null,
+    updateToastDismissedVersion: '',
     redirectUri: 'http://127.0.0.1:43821/callback',
     ytDlp: { available: false, version: '', bundled: false },
     localTrackCount: 0,
@@ -663,6 +666,161 @@ function toast(message, isError = false) {
     const item = el('div', { className: `toast${isError ? ' error' : ''}`, text: message });
     toastStack.appendChild(item);
     setTimeout(() => item.remove(), isError ? 5200 : 3000);
+}
+
+let updatePollTimer = null;
+
+function formatUpdateMb(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function stopUpdatePoll() {
+    if (updatePollTimer) {
+        clearInterval(updatePollTimer);
+        updatePollTimer = null;
+    }
+}
+
+function syncUpdateToast() {
+    const existing = document.getElementById('pulseplay-update-toast');
+    const st = state.updateStatus;
+    if (!st || (st.state !== 'available' && st.state !== 'ready')) {
+        if (existing) existing.remove();
+        return;
+    }
+    const ver = st.latestVersion || '';
+    if (!ver || state.updateToastDismissedVersion === ver) {
+        if (existing) existing.remove();
+        return;
+    }
+    const isReady = st.state === 'ready' || st.stagedReady;
+    const card = el(
+        'div',
+        { className: 'toast update-toast', id: 'pulseplay-update-toast', role: 'status' },
+        el(
+            'div',
+            { className: 'update-toast-head' },
+            el('span', { className: 'update-ver-pill', text: `v${ver}` }),
+            el('span', {
+                className: 'update-toast-title',
+                text: isReady ? 'Update verified & ready' : 'Update available',
+            }),
+            el('button', {
+                className: 'icon-btn sm',
+                type: 'button',
+                title: 'Dismiss',
+                'aria-label': 'Dismiss update notification',
+                text: '×',
+                onclick: () => {
+                    state.updateToastDismissedVersion = ver;
+                    card.remove();
+                },
+            })
+        ),
+        el(
+            'div',
+            { className: 'update-toast-actions' },
+            el('button', {
+                className: 'btn primary sm',
+                type: 'button',
+                text: isReady ? 'Update & Restart' : 'Download Update',
+                onclick: () => {
+                    if (isReady) applyStagedUpdate();
+                    else startUpdateDownload();
+                },
+            }),
+            el('button', {
+                className: 'btn ghost sm',
+                type: 'button',
+                text: 'Details',
+                onclick: () => {
+                    state.view = 'themes';
+                    renderView();
+                },
+            })
+        )
+    );
+    if (existing) existing.replaceWith(card);
+    else toastStack.appendChild(card);
+}
+
+async function fetchUpdateStatus(autoToast = false) {
+    try {
+        const res = await api('/api/update/status');
+        state.updateStatus = res.status || null;
+        if (state.updateStatus?.currentVersion) {
+            state.appVersion = state.updateStatus.currentVersion;
+        }
+        if (state.updateStatus?.state === 'downloading') {
+            ensureUpdatePoll();
+        } else {
+            stopUpdatePoll();
+        }
+        if (autoToast || document.getElementById('pulseplay-update-toast')) {
+            syncUpdateToast();
+        }
+        if (state.view === 'themes') renderView();
+    } catch {
+        stopUpdatePoll();
+    }
+}
+
+function ensureUpdatePoll() {
+    if (updatePollTimer) return;
+    updatePollTimer = setInterval(() => {
+        fetchUpdateStatus(true);
+    }, 450);
+}
+
+async function checkForUpdatesManual() {
+    state.updateStatus = {
+        ...(state.updateStatus || { currentVersion: state.appVersion }),
+        state: 'checking',
+        error: null,
+    };
+    if (state.view === 'themes') renderView();
+    try {
+        const res = await api('/api/update/check', { method: 'POST' });
+        state.updateStatus = res.status || null;
+        syncUpdateToast();
+        if (state.view === 'themes') renderView();
+        const st = state.updateStatus;
+        if (st?.state === 'up_to_date') {
+            toast(`PulsePlay v${st.currentVersion} is up to date.`);
+        } else if (st?.state === 'available') {
+            toast(`PulsePlay v${st.latestVersion} is available.`);
+        } else if (st?.state === 'ready') {
+            toast(`PulsePlay v${st.latestVersion} is ready to install.`);
+        } else if (st?.error) {
+            toast(st.error, true);
+        }
+    } catch (e) {
+        toast(e.message || 'Update check failed.', true);
+        if (state.view === 'themes') renderView();
+    }
+}
+
+async function startUpdateDownload() {
+    try {
+        const res = await api('/api/update/download', { method: 'POST' });
+        state.updateStatus = res.status || null;
+        ensureUpdatePoll();
+        syncUpdateToast();
+        if (state.view === 'themes') renderView();
+        toast('Downloading verified update in background...');
+    } catch (e) {
+        toast(e.message || 'Could not start update download.', true);
+    }
+}
+
+async function applyStagedUpdate() {
+    try {
+        toast('Installing update and restarting PulsePlay...');
+        await api('/api/update/apply', { method: 'POST' });
+    } catch (e) {
+        toast(e.message || 'Could not install update.', true);
+    }
 }
 
 async function api(path, options = {}) {
@@ -3924,7 +4082,116 @@ function renderThemesView() {
         )
     );
 
-    grid.append(pEq, pSync, pTheme, pAudio);
+    const upd = state.updateStatus || {
+        currentVersion: state.appVersion,
+        state: 'idle',
+        latestVersion: null,
+        releaseNotes: '',
+        assetSize: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        sha256: null,
+        stagedReady: false,
+        error: null,
+    };
+    const isChecking = upd.state === 'checking';
+    const isDownloading = upd.state === 'downloading';
+    const isReady = upd.state === 'ready' || upd.stagedReady;
+    const isAvailable = upd.state === 'available';
+    const pct =
+        upd.totalBytes > 0
+            ? Math.min(100, Math.round((upd.downloadedBytes / upd.totalBytes) * 100))
+            : 0;
+    const statusText = isChecking
+        ? 'Checking GitHub Releases...'
+        : isDownloading
+          ? `Downloading v${upd.latestVersion || ''} (${pct}% • ${formatUpdateMb(upd.downloadedBytes)} / ${formatUpdateMb(upd.totalBytes)})`
+          : isReady
+            ? `v${upd.latestVersion || ''} verified with SHA-256 and staged.`
+            : isAvailable
+              ? `PulsePlay v${upd.latestVersion || ''} (${formatUpdateMb(upd.assetSize)}) is available.`
+              : upd.state === 'up_to_date'
+                ? 'You are running the latest release.'
+                : upd.state === 'error'
+                  ? upd.error || 'Could not check for updates.'
+                  : 'Automatic startup checks run quietly via GitHub Releases.';
+    const statusPillText = isReady
+        ? 'READY'
+        : isDownloading
+          ? `${pct}%`
+          : isAvailable
+            ? `v${upd.latestVersion}`
+            : upd.state === 'up_to_date'
+              ? 'UP TO DATE'
+              : `v${upd.currentVersion || state.appVersion}`;
+    const pUpdate = el(
+        'div',
+        { className: 'panel update-panel' },
+        el(
+            'div',
+            { className: 'audio-pop-row' },
+            el('h3', { style: 'margin:0;', text: 'App Updates' }),
+            el('span', {
+                className: `update-status-pill${isReady || isAvailable ? ' accent' : ''}`,
+                text: statusPillText,
+            })
+        ),
+        el('p', {
+            className: `sync-desc${upd.state === 'error' ? ' error-text' : ''}`,
+            text: `Installed v${upd.currentVersion || state.appVersion} • ${statusText}`,
+        }),
+        isDownloading
+            ? el(
+                  'div',
+                  { className: 'update-progress-track', role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+                  el('div', { className: 'update-progress-fill', style: `width:${pct}%` })
+              )
+            : null,
+        (isAvailable || isReady) && upd.sha256
+            ? el('div', {
+                  className: 'update-sha-row',
+                  text: `SHA-256: ${upd.sha256.slice(0, 16)}...${upd.sha256.slice(-12)}`,
+              })
+            : null,
+        (isAvailable || isReady) && upd.releaseNotes
+            ? el('div', {
+                  className: 'update-notes-box',
+                  text: upd.releaseNotes.slice(0, 420),
+              })
+            : null,
+        el(
+            'div',
+            { className: 'row-btns' },
+            isReady
+                ? el('button', {
+                      className: 'btn primary',
+                      type: 'button',
+                      text: `Update & Restart (v${upd.latestVersion || ''})`,
+                      onclick: applyStagedUpdate,
+                  })
+                : isAvailable
+                  ? el('button', {
+                        className: 'btn primary',
+                        type: 'button',
+                        text: `Download v${upd.latestVersion || ''}`,
+                        onclick: startUpdateDownload,
+                    })
+                  : null,
+            el('button', {
+                className: isReady || isAvailable ? 'btn ghost' : 'btn primary',
+                type: 'button',
+                disabled: isChecking || isDownloading,
+                text: isChecking ? 'Checking...' : 'Check for Updates',
+                onclick: checkForUpdatesManual,
+            })
+        )
+    );
+
+    if (isAvailable || isDownloading || isReady) {
+        grid.append(pUpdate, pEq, pSync, pTheme, pAudio);
+    } else {
+        grid.append(pEq, pSync, pUpdate, pTheme, pAudio);
+    }
     viewRoot.appendChild(grid);
     updateSleepTimerUi();
 }
@@ -4682,6 +4949,7 @@ async function bootstrap() {
         state.settings = { ...state.settings, ...(data.settings || {}) };
         state.library = { ...state.library, ...(data.library || {}) };
         state.connected = Boolean(data.connected);
+        if (data.appVersion) state.appVersion = data.appVersion;
         state.redirectUri = data.redirectUri || state.redirectUri;
         state.ytDlp = data.ytDlp || state.ytDlp;
         state.localTrackCount = data.localTrackCount || 0;
@@ -4700,6 +4968,8 @@ async function bootstrap() {
         renderRightNowPlaying();
         renderView();
         loadDiscover();
+        fetchUpdateStatus(true);
+        setTimeout(() => fetchUpdateStatus(true), 6500);
         if (!state.settings.onboardingComplete && (state.library.playlists?.length || 0) === 0 && (state.library.likedTracks?.length || 0) === 0) {
             openOnboarding();
         }

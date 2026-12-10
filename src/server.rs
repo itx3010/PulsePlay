@@ -16,6 +16,7 @@ use crate::spotify::{
     SpotifyClient,
 };
 use crate::store::JsonStore;
+use crate::updater::{UpdateManager, APP_VERSION};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
@@ -69,6 +70,7 @@ pub struct AppState {
     pub downloads: Arc<DownloadManager>,
     pub lan_sync: Arc<LanSyncManager>,
     pub discord_rpc: Arc<DiscordRpcManager>,
+    pub updater: Arc<UpdateManager>,
     pub audio: Arc<AudioResolver>,
     pub web_dir: PathBuf,
     pub canon_web_dir: Option<PathBuf>,
@@ -124,6 +126,7 @@ impl AppState {
         let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
         let downloads = Arc::new(DownloadManager::new(&data_dir, Arc::clone(&store)));
         let lan_sync = Arc::new(LanSyncManager::new());
+        let updater = Arc::new(UpdateManager::new(&data_dir)?);
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
 
         let initial_settings: Settings = store.read("settings.json");
@@ -146,6 +149,7 @@ impl AppState {
             downloads,
             lan_sync,
             discord_rpc,
+            updater,
             audio,
             web_dir,
             canon_web_dir,
@@ -226,6 +230,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/lan-sync/start", post(handle_lan_sync_start))
         .route("/api/lan-sync/stop", post(handle_lan_sync_stop))
         .route("/api/presence", post(handle_presence))
+        .route("/api/update/status", get(handle_update_status))
+        .route("/api/update/check", post(handle_update_check))
+        .route("/api/update/download", post(handle_update_download))
+        .route("/api/update/apply", post(handle_update_apply))
         .route("/api/resolve", post(handle_resolve))
         .route("/api/prefetch", post(handle_prefetch))
         .route("/api/stream/{id}", get(handle_stream))
@@ -277,6 +285,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     let yt = state.audio.check_yt_dlp().await;
     json_ok(json!({
         "ok": true,
+        "appVersion": APP_VERSION,
         "redirectUri": state.redirect_uri,
         "ytDlp": yt,
         "localTrackCount": state.audio.local_track_count(),
@@ -291,6 +300,7 @@ async fn handle_state(State(state): State<Arc<AppState>>) -> Response {
     let (offline_ids, offline_bytes) = state.downloads.offline_ids_and_bytes();
     let offline_count = offline_ids.len();
     json_ok(json!({
+        "appVersion": APP_VERSION,
         "settings": settings,
         "library": library,
         "connected": !session.access_token.is_empty(),
@@ -1428,6 +1438,40 @@ async fn handle_downloads_clear(State(state): State<Arc<AppState>>) -> Response 
             "totalBytes": 0,
         })),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_update_status(State(state): State<Arc<AppState>>) -> Response {
+    let status = state.updater.status().await;
+    json_ok(json!({ "ok": true, "status": status }))
+}
+
+async fn handle_update_check(State(state): State<Arc<AppState>>) -> Response {
+    let status = state.updater.check_for_updates(true).await;
+    json_ok(json!({ "ok": true, "status": status }))
+}
+
+async fn handle_update_download(State(state): State<Arc<AppState>>) -> Response {
+    match state.updater.start_download().await {
+        Ok(status) => json_ok(json!({ "ok": true, "status": status })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_update_apply(State(state): State<Arc<AppState>>) -> Response {
+    match state.updater.apply_and_restart().await {
+        Ok(version) => {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(350));
+                std::process::exit(0);
+            });
+            json_ok(json!({
+                "ok": true,
+                "restarting": true,
+                "version": version,
+            }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
 }
 

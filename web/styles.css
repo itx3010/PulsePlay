@@ -2263,6 +2263,112 @@ html.window-maximized .win-icon-max {
     min-height: 16px;
 }
 
+.update-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.update-status-pill,
+.update-ver-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+    background: var(--bg-elevated);
+    border: 1px solid var(--stroke-strong);
+    color: var(--text-secondary);
+}
+
+.update-status-pill.accent,
+.update-ver-pill {
+    background: var(--accent-tint);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.update-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--stroke);
+    overflow: hidden;
+}
+
+.update-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 180ms ease;
+}
+
+.update-sha-row {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.update-notes-box {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+    padding: 10px 12px;
+    max-height: 112px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+}
+
+.sync-desc.error-text {
+    color: var(--danger);
+}
+
+.toast.update-toast {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 268px;
+    max-width: 340px;
+    padding: 12px 14px;
+    border-color: var(--accent);
+}
+
+.update-toast-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.update-toast-title {
+    flex: 1;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.update-toast-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.btn.sm {
+    padding: 6px 12px;
+    font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .update-progress-fill { transition: none; }
+}
+
 body.mini-player-mode .sp-topbar,
 body.mini-player-mode .sp-workspace,
 body.mini-player-mode .pulse-overlay,
