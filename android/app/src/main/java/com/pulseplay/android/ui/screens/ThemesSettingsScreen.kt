@@ -23,7 +23,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -38,6 +45,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pulseplay.android.data.model.AppSettings
+import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.ui.theme.LocalPulseTheme
 import com.pulseplay.android.ui.theme.PulseThemeSpec
 import com.pulseplay.android.ui.theme.PulseThemes
@@ -46,8 +55,16 @@ import com.pulseplay.android.ui.theme.PulseThemes
 fun ThemesSettingsScreen(
     settings: AppSettings,
     cacheStats: Pair<Int, Int>,
+    updateState: UpdateUiState,
     onSelectTheme: (String) -> Unit,
     onToggleLiveMotion: (Boolean) -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onToggleSponsorblock: (Boolean) -> Unit,
+    onToggleLoudnessNorm: (Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadInstallUpdate: () -> Unit,
+    onInstallReadyUpdate: () -> Unit,
+    onOpenInstallPermission: () -> Unit,
     onClearAudioCache: () -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
@@ -56,7 +73,9 @@ fun ThemesSettingsScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = 16.dp, end = 16.dp, top = 10.dp,
+            start = 16.dp,
+            end = 16.dp,
+            top = 10.dp,
             bottom = bottomPadding.calculateBottomPadding() + 24.dp
         ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -73,35 +92,42 @@ fun ThemesSettingsScreen(
             }
         }
 
-        // Live Motion Toggle Card
-        item(key = "motion_toggle") {
+        item(key = "playback_audio_card") {
             Surface(
                 color = active.bgCard,
                 border = BorderStroke(1.dp, active.stroke),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Live Backdrop Animation", style = MaterialTheme.typography.titleMedium, color = active.textPrimary)
-                        Text(
-                            "Pauses automatically in background for 0% idle battery drain.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = active.textSecondary
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text("Playback & Audio", style = MaterialTheme.typography.titleMedium, color = active.textPrimary)
+                    Spacer(Modifier.height(10.dp))
+                    SettingsToggleRow(
+                        title = "Endless Radio (Autoplay)",
+                        subtitle = "Automatically queue similar tracks when your queue ends.",
+                        checked = settings.autoplayEnabled,
+                        onCheckedChange = onToggleAutoplay
+                    )
+                    HorizontalDivider(color = active.stroke, modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "SponsorBlock Auto-Skip",
+                        subtitle = "Skip non-music intros, outros, and sponsor segments with Undo.",
+                        checked = settings.sponsorblockEnabled,
+                        onCheckedChange = onToggleSponsorblock
+                    )
+                    HorizontalDivider(color = active.stroke, modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "Volume Normalization",
+                        subtitle = "Even out quiet tracks via Android LoudnessEnhancer.",
+                        checked = settings.loudnessNormEnabled,
+                        onCheckedChange = onToggleLoudnessNorm
+                    )
+                    HorizontalDivider(color = active.stroke, modifier = Modifier.padding(vertical = 8.dp))
+                    SettingsToggleRow(
+                        title = "Live Backdrop Animation",
+                        subtitle = "Pauses automatically in background for 0% idle battery drain.",
                         checked = settings.liveMotionEnabled,
-                        onCheckedChange = onToggleLiveMotion,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = active.accentFg,
-                            checkedTrackColor = active.accent
-                        )
+                        onCheckedChange = onToggleLiveMotion
                     )
                 }
             }
@@ -123,7 +149,6 @@ fun ThemesSettingsScreen(
             )
         }
 
-        // 6 Static Themes
         item(key = "static_hdr") {
             Text("Static Dark Themes (6)", style = MaterialTheme.typography.titleLarge, color = active.textPrimary)
         }
@@ -136,7 +161,115 @@ fun ThemesSettingsScreen(
             )
         }
 
-        // Audio Engine & Cache Info
+        item(key = "updates_card") {
+            Surface(
+                color = active.bgCard,
+                border = BorderStroke(1.dp, active.stroke),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = active.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("App Updates", style = MaterialTheme.typography.titleMedium, color = active.textPrimary)
+                        }
+                        Text(
+                            text = "v${updateState.currentVersion}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = active.accent
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    val statusLine = when (updateState.status) {
+                        UpdateCheckStatus.CHECKING -> "Checking GitHub Releases..."
+                        UpdateCheckStatus.UP_TO_DATE -> "You're on the latest version (v${updateState.currentVersion})."
+                        UpdateCheckStatus.AVAILABLE -> "Update v${updateState.latestVersion} is ready to download and verify."
+                        UpdateCheckStatus.DOWNLOADING -> "Downloading PulsePlay v${updateState.latestVersion} (${(updateState.downloadProgress * 100f).toInt()}%)..."
+                        UpdateCheckStatus.READY_TO_INSTALL -> "v${updateState.latestVersion} verified with SHA-256 and ready to install."
+                        UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> updateState.errorMessage ?: "Enable Install unknown apps for PulsePlay."
+                        UpdateCheckStatus.ERROR -> updateState.errorMessage ?: "Could not check for updates."
+                        UpdateCheckStatus.IDLE -> "Checks GitHub Releases automatically with SHA-256 verification."
+                    }
+                    Text(
+                        text = statusLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (updateState.status == UpdateCheckStatus.ERROR) active.danger else active.textSecondary
+                    )
+                    if (updateState.status == UpdateCheckStatus.DOWNLOADING) {
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { updateState.downloadProgress },
+                            color = active.accent,
+                            trackColor = active.bgElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = onCheckUpdates,
+                            enabled = updateState.status != UpdateCheckStatus.CHECKING && updateState.status != UpdateCheckStatus.DOWNLOADING,
+                            border = BorderStroke(1.dp, active.strokeStrong)
+                        ) {
+                            if (updateState.status == UpdateCheckStatus.CHECKING) {
+                                CircularProgressIndicator(
+                                    color = active.accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = active.textPrimary, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Check for Updates", color = active.textPrimary)
+                        }
+
+                        when (updateState.status) {
+                            UpdateCheckStatus.AVAILABLE -> {
+                                Button(
+                                    onClick = onDownloadInstallUpdate,
+                                    colors = ButtonDefaults.buttonColors(containerColor = active.accent, contentColor = active.accentFg)
+                                ) {
+                                    Text("Update Now")
+                                }
+                            }
+                            UpdateCheckStatus.READY_TO_INSTALL -> {
+                                Button(
+                                    onClick = onInstallReadyUpdate,
+                                    colors = ButtonDefaults.buttonColors(containerColor = active.accent, contentColor = active.accentFg)
+                                ) {
+                                    Text("Install APK")
+                                }
+                            }
+                            UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> {
+                                Button(
+                                    onClick = onOpenInstallPermission,
+                                    colors = ButtonDefaults.buttonColors(containerColor = active.accent, contentColor = active.accentFg)
+                                ) {
+                                    Text("Allow Install")
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+        }
+
         item(key = "engine_card") {
             Surface(
                 color = active.bgCard,
@@ -170,6 +303,35 @@ fun ThemesSettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val active = LocalPulseTheme.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = active.textPrimary)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = active.textSecondary)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = active.accentFg,
+                checkedTrackColor = active.accent
+            )
+        )
     }
 }
 
@@ -221,7 +383,6 @@ private fun ThemePreviewCard(
             .clickable(onClick = onClick)
             .padding(11.dp)
     ) {
-        // Palette preview strip
         Box(
             modifier = Modifier
                 .fillMaxWidth()

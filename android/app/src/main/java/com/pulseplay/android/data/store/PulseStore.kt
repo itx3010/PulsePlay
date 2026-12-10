@@ -8,6 +8,9 @@ import com.pulseplay.android.data.model.Playlist
 import com.pulseplay.android.data.model.RecentTrack
 import com.pulseplay.android.data.model.SavedAlbum
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.stats.ListeningEvent
+import com.pulseplay.android.data.stats.ListeningStatsData
+import com.pulseplay.android.data.stats.ListeningStatsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +36,7 @@ class PulseStore(private val baseDir: File) {
     private val historyFile = File(baseDir, "history.json")
     private val settingsFile = File(baseDir, "settings.json")
     private val audioCacheFile = File(baseDir, "audio_cache.json")
+    private val listeningStatsFile = File(baseDir, "listening_stats.json")
 
     private val _library = MutableStateFlow(readOrDefault(libraryFile, LibraryData.serializer(), LibraryData()))
     val library: StateFlow<LibraryData> = _library.asStateFlow()
@@ -42,6 +46,11 @@ class PulseStore(private val baseDir: File) {
 
     private val _settings = MutableStateFlow(readOrDefault(settingsFile, AppSettings.serializer(), AppSettings()))
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _listeningStats = MutableStateFlow(
+        readOrDefault(listeningStatsFile, ListeningStatsData.serializer(), ListeningStatsData())
+    )
+    val listeningStats: StateFlow<ListeningStatsData> = _listeningStats.asStateFlow()
 
     init {
         baseDir.mkdirs()
@@ -179,6 +188,44 @@ class PulseStore(private val baseDir: File) {
     suspend fun setLiveMotionEnabled(enabled: Boolean) {
         mutateSettings { current ->
             current.copy(liveMotionEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun setAutoplayEnabled(enabled: Boolean) {
+        mutateSettings { current ->
+            current.copy(autoplayEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun setSponsorblockEnabled(enabled: Boolean) {
+        mutateSettings { current ->
+            current.copy(sponsorblockEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun setLoudnessNormEnabled(enabled: Boolean) {
+        mutateSettings { current ->
+            current.copy(loudnessNormEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun recordListeningEvent(event: ListeningEvent) {
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                val updated = ListeningStatsEngine.upsertEvent(_listeningStats.value, event)
+                _listeningStats.value = updated
+                writeFileAtomically(listeningStatsFile, ListeningStatsData.serializer(), updated)
+            }
+        }
+    }
+
+    suspend fun clearListeningStats() {
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                val empty = ListeningStatsData()
+                _listeningStats.value = empty
+                writeFileAtomically(listeningStatsFile, ListeningStatsData.serializer(), empty)
+            }
         }
     }
 

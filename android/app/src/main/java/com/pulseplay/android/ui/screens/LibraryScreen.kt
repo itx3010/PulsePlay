@@ -24,6 +24,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Link
@@ -59,6 +61,9 @@ import com.pulseplay.android.data.model.HistoryData
 import com.pulseplay.android.data.model.LibraryData
 import com.pulseplay.android.data.model.Playlist
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.stats.ListeningStatsData
+import com.pulseplay.android.data.stats.ListeningStatsEngine
+import com.pulseplay.android.data.stats.StatsRange
 import com.pulseplay.android.playback.PlaybackUiState
 import com.pulseplay.android.ui.components.ArtworkImage
 import com.pulseplay.android.ui.components.PulseFilterChip
@@ -69,6 +74,7 @@ import com.pulseplay.android.ui.theme.LocalPulseTheme
 fun LibraryScreen(
     library: LibraryData,
     history: HistoryData,
+    listeningStats: ListeningStatsData,
     playback: PlaybackUiState,
     likedIds: Set<String>,
     isImporting: Boolean,
@@ -79,9 +85,11 @@ fun LibraryScreen(
     onPlayTracks: (List<Track>, Int) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartRadio: (Track) -> Unit,
     onOpenPlaylist: (Playlist) -> Unit,
     onDeletePlaylist: (String) -> Unit,
     onOpenAlbum: (String) -> Unit,
+    onOpenWrapped: () -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
     val theme = LocalPulseTheme.current
@@ -162,6 +170,65 @@ fun LibraryScreen(
             item { PulseFilterChip("Albums (${library.savedAlbums.size})", activeTab == "albums", { activeTab = "albums" }) }
             item { PulseFilterChip("Recent (${history.recentTracks.size})", activeTab == "recent", { activeTab = "recent" }) }
             item { PulseFilterChip("Import", activeTab == "import", { activeTab = "import" }) }
+        }
+
+        val weekSummary = remember(listeningStats.events) {
+            ListeningStatsEngine.computeSummary(listeningStats.events, StatsRange.WEEK)
+        }
+
+        Surface(
+            onClick = onOpenWrapped,
+            color = theme.bgCard,
+            border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.40f)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = theme.accentTint,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.BarChart,
+                            contentDescription = null,
+                            tint = theme.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pulse Wrapped",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = theme.textPrimary
+                    )
+                    val subtitle = if (weekSummary.totalPlays > 0) {
+                        "${ListeningStatsEngine.formatListeningTime(weekSummary.totalSeconds)} this week · ${weekSummary.currentStreakDays}d streak · Share card"
+                    } else {
+                        "Local listening stats, top artists & share card"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = theme.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "Open Pulse Wrapped",
+                    tint = theme.accent
+                )
+            }
         }
 
         if (!importStatus.isNullOrBlank()) {
@@ -425,7 +492,8 @@ fun LibraryScreen(
                                     isLiked = true,
                                     onClick = { onPlayTracks(library.likedTracks, idx) },
                                     onToggleLike = { onToggleLike(track) },
-                                    onQueueClick = { onAddToQueue(track) }
+                                    onQueueClick = { onAddToQueue(track) },
+                                    onStartRadio = { onStartRadio(track) }
                                 )
                             }
                         }
@@ -481,7 +549,8 @@ fun LibraryScreen(
                                     isLiked = likedIds.contains(track.id),
                                     onClick = { onPlayTracks(tracks, idx) },
                                     onToggleLike = { onToggleLike(track) },
-                                    onQueueClick = { onAddToQueue(track) }
+                                    onQueueClick = { onAddToQueue(track) },
+                                    onStartRadio = { onStartRadio(track) }
                                 )
                             }
                         }

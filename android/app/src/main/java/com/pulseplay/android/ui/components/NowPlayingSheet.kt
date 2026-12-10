@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
@@ -42,6 +43,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +72,7 @@ fun NowPlayingOverlay(
     telemetry: BeatTelemetry,
     isLiked: Boolean,
     likedIds: Set<String>,
+    autoplayEnabled: Boolean,
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
@@ -77,6 +81,10 @@ fun NowPlayingOverlay(
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleLike: (Track) -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onStartRadio: (Track) -> Unit,
+    onUndoSponsorSkip: () -> Unit,
+    onDismissSponsorSkip: () -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     onSelectQueueIndex: (Int) -> Unit
 ) {
@@ -171,13 +179,44 @@ fun NowPlayingOverlay(
             Spacer(Modifier.height(10.dp))
 
             if (showQueue) {
-                // Up Next Queue Panel
-                Text(
-                    text = "Up Next (${playback.queue.size})",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = theme.textPrimary,
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text(
+                            text = "Up Next (${playback.queue.size})",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = theme.textPrimary
+                        )
+                        if (playback.isAutoplayLoading) {
+                            Text(
+                                text = "Finding similar radio tracks...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = dynamicAccent
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Autoplay",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (autoplayEnabled) dynamicAccent else theme.textMuted
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = autoplayEnabled,
+                            onCheckedChange = onToggleAutoplay,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = theme.accentFg,
+                                checkedTrackColor = dynamicAccent
+                            )
+                        )
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
@@ -192,6 +231,7 @@ fun NowPlayingOverlay(
                             isLiked = likedIds.contains(item.id),
                             onClick = { onSelectQueueIndex(idx) },
                             onToggleLike = { onToggleLike(item) },
+                            onStartRadio = { onStartRadio(item) },
                             indexLabel = idx + 1
                         )
                     }
@@ -301,12 +341,31 @@ fun NowPlayingOverlay(
                         }
                     )
                 }
+                IconButton(onClick = { onStartRadio(track) }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Radio,
+                        contentDescription = "Start radio from this song",
+                        tint = theme.textSecondary,
+                        modifier = Modifier.size(23.dp)
+                    )
+                }
                 IconButton(onClick = { onToggleLike(track) }) {
                     Icon(
                         imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                         contentDescription = if (isLiked) "Remove like" else "Like song",
                         tint = if (isLiked) dynamicAccent else theme.textSecondary,
                         modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            playback.lastSkippedSegment?.let { notice ->
+                Spacer(Modifier.height(6.dp))
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    SponsorSkipUndoBanner(
+                        notice = notice,
+                        onUndo = onUndoSponsorSkip,
+                        onDismiss = onDismissSponsorSkip
                     )
                 }
             }
@@ -330,13 +389,14 @@ fun NowPlayingOverlay(
 
             Spacer(Modifier.height(14.dp))
 
-            // 72-bar Heartbeat Waveform Scrubber
             HeartbeatWaveformScrubber(
                 trackId = track.id,
                 progress = progress,
                 beatEnergy = telemetry.energy,
                 activeColor = dynamicAccent,
                 headColor = theme.secondary,
+                skipSegments = playback.skipSegments,
+                durationMs = playback.durationMs,
                 onSeekFraction = { frac ->
                     if (playback.durationMs > 0L) {
                         onSeekTo((frac * playback.durationMs).toLong())

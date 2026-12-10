@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,13 +36,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pulseplay.android.data.updater.UpdateCheckStatus
 import com.pulseplay.android.ui.components.MiniPlayerBar
 import com.pulseplay.android.ui.components.NowPlayingOverlay
+import com.pulseplay.android.ui.components.SponsorSkipUndoBanner
+import com.pulseplay.android.ui.components.UpdateAvailableBanner
 import com.pulseplay.android.ui.screens.AlbumDetailScreen
 import com.pulseplay.android.ui.screens.ArtistDetailScreen
 import com.pulseplay.android.ui.screens.HomeScreen
 import com.pulseplay.android.ui.screens.LibraryScreen
 import com.pulseplay.android.ui.screens.PlaylistDetailScreen
+import com.pulseplay.android.ui.screens.PulseWrappedScreen
 import com.pulseplay.android.ui.screens.SearchScreen
 import com.pulseplay.android.ui.screens.StationDetailScreen
 import com.pulseplay.android.ui.screens.ThemesSettingsScreen
@@ -57,6 +60,8 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
     val library by viewModel.library.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val listeningStats by viewModel.listeningStats.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val telemetry by viewModel.beatTelemetry.collectAsStateWithLifecycle()
 
@@ -71,7 +76,6 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
         }
     }
 
-    // Predictable Android back navigation
     BackHandler(enabled = ui.showNowPlaying || ui.detailStack.isNotEmpty() || ui.activeTab != MainTab.HOME) {
         when {
             ui.showNowPlaying -> viewModel.setNowPlayingVisible(false)
@@ -82,7 +86,6 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
 
     PulsePlayTheme(spec = themeSpec) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Full-bleed Live Animated / Ambient Theme Backdrop
             LiveThemeBackdrop(
                 theme = themeSpec,
                 beatEnergy = telemetry.energy,
@@ -90,12 +93,25 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                 dynamicAccent = dynamicAccent
             )
 
-            // Main Shell: Content + MiniPlayer + Bottom Nav
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
             ) {
+                AnimatedVisibility(visible = updateState.shouldShowBanner) {
+                    UpdateAvailableBanner(
+                        updateState = updateState,
+                        onAction = {
+                            when (updateState.status) {
+                                UpdateCheckStatus.READY_TO_INSTALL -> viewModel.installDownloadedUpdate()
+                                UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> viewModel.openInstallPermissionSettings()
+                                else -> viewModel.downloadAndInstallUpdate()
+                            }
+                        },
+                        onDismiss = viewModel::dismissUpdateBanner
+                    )
+                }
+
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val activeDetail = ui.detailStack.lastOrNull()
                     if (activeDetail != null) {
@@ -112,6 +128,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onPlayTracks = viewModel::playTracks,
                                 onToggleLike = viewModel::toggleLike,
                                 onAddToQueue = viewModel::addToQueue,
+                                onStartTrackRadio = viewModel::startTrackRadio,
                                 onOpenArtist = viewModel::openArtist,
                                 onOpenAlbum = viewModel::openAlbum
                             )
@@ -126,6 +143,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onPlayTracks = viewModel::playTracks,
                                 onToggleLike = viewModel::toggleLike,
                                 onAddToQueue = viewModel::addToQueue,
+                                onStartTrackRadio = viewModel::startTrackRadio,
                                 onOpenArtist = viewModel::openArtist
                             )
                             is DetailRoute.Station -> StationDetailScreen(
@@ -136,7 +154,8 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onBack = { viewModel.popDetail() },
                                 onPlayTracks = viewModel::playTracks,
                                 onToggleLike = viewModel::toggleLike,
-                                onAddToQueue = viewModel::addToQueue
+                                onAddToQueue = viewModel::addToQueue,
+                                onStartTrackRadio = viewModel::startTrackRadio
                             )
                             is DetailRoute.PlaylistView -> PlaylistDetailScreen(
                                 playlist = activeDetail.playlist,
@@ -145,7 +164,16 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onBack = { viewModel.popDetail() },
                                 onPlayTracks = viewModel::playTracks,
                                 onToggleLike = viewModel::toggleLike,
-                                onAddToQueue = viewModel::addToQueue
+                                onAddToQueue = viewModel::addToQueue,
+                                onStartTrackRadio = viewModel::startTrackRadio
+                            )
+                            DetailRoute.Wrapped -> PulseWrappedScreen(
+                                statsData = listeningStats,
+                                onBack = { viewModel.popDetail() },
+                                onOpenArtist = viewModel::openArtist,
+                                onPlayTracks = { list, idx -> viewModel.playTracks(list, idx, false) },
+                                onClearStats = viewModel::clearListeningStats,
+                                onToast = viewModel::emitToast
                             )
                         }
                     } else {
@@ -162,6 +190,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onPlayTracks = { list, idx -> viewModel.playTracks(list, idx, false) },
                                 onToggleLike = viewModel::toggleLike,
                                 onAddToQueue = viewModel::addToQueue,
+                                onStartRadio = viewModel::startTrackRadio,
                                 onOpenStation = viewModel::openStation,
                                 onOpenArtist = viewModel::openArtist,
                                 onOpenAlbum = viewModel::openAlbum,
@@ -178,12 +207,14 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onPlayTracks = { list, idx -> viewModel.playTracks(list, idx, false) },
                                 onToggleLike = viewModel::toggleLike,
                                 onAddToQueue = viewModel::addToQueue,
+                                onStartRadio = viewModel::startTrackRadio,
                                 onOpenArtist = viewModel::openArtist,
                                 onOpenAlbum = viewModel::openAlbum
                             )
                             MainTab.LIBRARY -> LibraryScreen(
                                 library = library,
                                 history = history,
+                                listeningStats = listeningStats,
                                 playback = playback,
                                 likedIds = likedIds,
                                 isImporting = ui.isImporting,
@@ -194,16 +225,37 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onPlayTracks = { list, idx -> viewModel.playTracks(list, idx, false) },
                                 onToggleLike = viewModel::toggleLike,
                                 onAddToQueue = viewModel::addToQueue,
+                                onStartRadio = viewModel::startTrackRadio,
                                 onOpenPlaylist = viewModel::openPlaylist,
                                 onDeletePlaylist = viewModel::deletePlaylist,
-                                onOpenAlbum = viewModel::openAlbum
+                                onOpenAlbum = viewModel::openAlbum,
+                                onOpenWrapped = viewModel::openWrapped
                             )
                             MainTab.THEMES -> ThemesSettingsScreen(
                                 settings = settings,
                                 cacheStats = ui.cacheStats,
+                                updateState = updateState,
                                 onSelectTheme = viewModel::selectTheme,
                                 onToggleLiveMotion = viewModel::setLiveMotionEnabled,
+                                onToggleAutoplay = viewModel::setAutoplayEnabled,
+                                onToggleSponsorblock = viewModel::setSponsorblockEnabled,
+                                onToggleLoudnessNorm = viewModel::setLoudnessNormEnabled,
+                                onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
+                                onDownloadInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                onInstallReadyUpdate = viewModel::installDownloadedUpdate,
+                                onOpenInstallPermission = viewModel::openInstallPermissionSettings,
                                 onClearAudioCache = viewModel::clearAudioCache
+                            )
+                        }
+                    }
+
+                    playback.lastSkippedSegment?.let { notice ->
+                        if (!ui.showNowPlaying) {
+                            SponsorSkipUndoBanner(
+                                notice = notice,
+                                onUndo = viewModel::undoLastSponsorSkip,
+                                onDismiss = viewModel::dismissSponsorSkipNotice,
+                                modifier = Modifier.align(Alignment.BottomCenter)
                             )
                         }
                     }
@@ -216,7 +268,6 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     )
                 }
 
-                // Docked Beat-Reactive Mini-Player
                 if (playback.currentTrack != null) {
                     MiniPlayerBar(
                         playback = playback,
@@ -227,7 +278,6 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     )
                 }
 
-                // Bottom Navigation Bar
                 NavigationBar(
                     containerColor = themeSpec.bgPanel.copy(alpha = if (themeSpec.isLive) 0.86f else 0.98f),
                     contentColor = themeSpec.textPrimary,
@@ -276,7 +326,6 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                 }
             }
 
-            // Full-Screen Now Playing Sheet
             AnimatedVisibility(
                 visible = ui.showNowPlaying && playback.currentTrack != null,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -287,6 +336,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     telemetry = telemetry,
                     isLiked = playback.currentTrack?.let { likedIds.contains(it.id) } ?: false,
                     likedIds = likedIds,
+                    autoplayEnabled = settings.autoplayEnabled,
                     onDismiss = { viewModel.setNowPlayingVisible(false) },
                     onTogglePlayPause = viewModel::togglePlayPause,
                     onSkipNext = viewModel::skipNext,
@@ -295,6 +345,10 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     onToggleShuffle = viewModel::toggleShuffle,
                     onCycleRepeat = viewModel::cycleRepeat,
                     onToggleLike = viewModel::toggleLike,
+                    onToggleAutoplay = viewModel::setAutoplayEnabled,
+                    onStartRadio = viewModel::startTrackRadio,
+                    onUndoSponsorSkip = viewModel::undoLastSponsorSkip,
+                    onDismissSponsorSkip = viewModel::dismissSponsorSkipNotice,
                     onOpenArtist = viewModel::openArtist,
                     onSelectQueueIndex = viewModel::selectQueueIndex
                 )

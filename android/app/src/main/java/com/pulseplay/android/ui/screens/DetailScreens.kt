@@ -69,6 +69,7 @@ fun ArtistDetailScreen(
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartTrackRadio: (Track) -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
@@ -183,6 +184,7 @@ fun ArtistDetailScreen(
                         onClick = { onPlayTracks(artist.topTracks, idx, false) },
                         onToggleLike = { onToggleLike(track) },
                         onQueueClick = { onAddToQueue(track) },
+                        onStartRadio = { onStartTrackRadio(track) },
                         indexLabel = idx + 1
                     )
                 }
@@ -235,6 +237,7 @@ fun AlbumDetailScreen(
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartTrackRadio: (Track) -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
@@ -327,6 +330,7 @@ fun AlbumDetailScreen(
                     onClick = { onPlayTracks(alb.tracks, idx, false) },
                     onToggleLike = { onToggleLike(track) },
                     onQueueClick = { onAddToQueue(track) },
+                    onStartRadio = { onStartTrackRadio(track) },
                     indexLabel = idx + 1
                 )
             }
@@ -344,6 +348,7 @@ fun StationDetailScreen(
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartTrackRadio: (Track) -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
     val theme = LocalPulseTheme.current
@@ -413,6 +418,7 @@ fun StationDetailScreen(
                     onClick = { onPlayTracks(st.tracks, idx, false) },
                     onToggleLike = { onToggleLike(track) },
                     onQueueClick = { onAddToQueue(track) },
+                    onStartRadio = { onStartTrackRadio(track) },
                     indexLabel = idx + 1
                 )
             }
@@ -429,6 +435,7 @@ fun PlaylistDetailScreen(
     onPlayTracks: (List<Track>, Int, Boolean) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartTrackRadio: (Track) -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
     val theme = LocalPulseTheme.current
@@ -496,6 +503,7 @@ fun PlaylistDetailScreen(
                     onClick = { onPlayTracks(playlist.tracks, idx, false) },
                     onToggleLike = { onToggleLike(track) },
                     onQueueClick = { onAddToQueue(track) },
+                    onStartRadio = { onStartTrackRadio(track) },
                     indexLabel = idx + 1
                 )
             }

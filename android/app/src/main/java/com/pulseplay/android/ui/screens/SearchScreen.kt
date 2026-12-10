@@ -72,6 +72,7 @@ fun SearchScreen(
     onPlayTracks: (List<Track>, Int) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
+    onStartRadio: (Track) -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
@@ -274,7 +275,8 @@ fun SearchScreen(
                                 isLiked = likedIds.contains(track.id),
                                 onClick = { onPlayTracks(result.tracks, idx) },
                                 onToggleLike = { onToggleLike(track) },
-                                onQueueClick = { onAddToQueue(track) }
+                                onQueueClick = { onAddToQueue(track) },
+                                onStartRadio = { onStartRadio(track) }
                             )
                         }
                     }

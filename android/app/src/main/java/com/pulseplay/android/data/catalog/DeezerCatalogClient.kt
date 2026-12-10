@@ -68,6 +68,54 @@ class DeezerCatalogClient(
 
         fun isValidDeezerId(id: String): Boolean = VALID_ID_REGEX.matches(id.trim())
 
+        fun normalizeTrackSignature(track: Track): String {
+            val primaryArtist = track.artist.split(",", "&", "feat.", "ft.", " x ", ignoreCase = true)
+                .firstOrNull()?.trim().orEmpty().lowercase()
+            val cleanTitle = track.title.replace(Regex("""(\([^)]*\)|\[[^\]]*\])"""), " ")
+                .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+                .trim()
+                .lowercase()
+            return "$primaryArtist::$cleanTitle"
+        }
+
+        fun deduplicateRadioTracks(
+            candidates: List<Track>,
+            excludeTracks: List<Track>,
+            limit: Int = 18
+        ): List<Track> {
+            val excludedIds = excludeTracks.mapTo(HashSet()) { it.id }
+            val excludedSigs = excludeTracks.mapTo(HashSet()) { normalizeTrackSignature(it) }
+            val seenIds = HashSet<String>(excludedIds)
+            val seenSigs = HashSet<String>(excludedSigs)
+            val artistCounts = HashMap<String, Int>()
+            val primaryPass = mutableListOf<Track>()
+            val overflowPass = mutableListOf<Track>()
+
+            for (track in candidates) {
+                if (track.title.isBlank()) continue
+                val sig = normalizeTrackSignature(track)
+                if (!seenIds.add(track.id) || !seenSigs.add(sig)) continue
+                val artistKey = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true)
+                    .firstOrNull()?.trim().orEmpty().lowercase()
+                val count = artistCounts[artistKey] ?: 0
+                if (count < 2) {
+                    artistCounts[artistKey] = count + 1
+                    primaryPass.add(track)
+                } else {
+                    overflowPass.add(track)
+                }
+                if (primaryPass.size >= limit) break
+            }
+
+            if (primaryPass.size < limit) {
+                for (track in overflowPass) {
+                    primaryPass.add(track)
+                    if (primaryPass.size >= limit) break
+                }
+            }
+            return primaryPass.take(limit)
+        }
+
         fun extractUserTopArtists(
             favoriteArtists: List<String>,
             history: HistoryData,
@@ -387,6 +435,63 @@ class DeezerCatalogClient(
             relatedImages = related.mapNotNull { it.image.takeIf(String::isNotBlank) }.take(4),
             subtitle = subtitle,
             tracks = merged.values.toList()
+        )
+    }
+
+    suspend fun getRelatedTracksForSeed(
+        seed: Track,
+        excludeTracks: List<Track> = emptyList(),
+        limit: Int = 18
+    ): List<Track> = coroutineScope {
+        val rawDeezerTrackId = seed.id.removePrefix("dz_").takeIf { isValidDeezerId(it) }
+        val resolvedArtistId = when {
+            isValidDeezerId(seed.artistId) -> seed.artistId.trim()
+            seed.artist.isNotBlank() -> resolveArtistByName(seed.artist)?.id
+            else -> null
+        }
+
+        val trackRelatedDef = async {
+            if (rawDeezerTrackId != null) {
+                parseTrackList(fetchJson("/track/$rawDeezerTrackId/related?limit=20", 1200)?.get("data")?.asArr())
+            } else {
+                emptyList()
+            }
+        }
+        val artistRadioDef = async {
+            if (resolvedArtistId != null && isValidDeezerId(resolvedArtistId)) {
+                parseTrackList(fetchJson("/artist/$resolvedArtistId/radio?limit=25", 1200)?.get("data")?.asArr())
+            } else {
+                emptyList()
+            }
+        }
+        val artistTopDef = async {
+            if (resolvedArtistId != null && isValidDeezerId(resolvedArtistId)) {
+                getArtistTopTracks(resolvedArtistId, limit = 10)
+            } else {
+                emptyList()
+            }
+        }
+
+        val combined = buildList {
+            addAll(trackRelatedDef.await())
+            addAll(artistRadioDef.await())
+            addAll(artistTopDef.await())
+        }
+
+        val deduped = deduplicateRadioTracks(
+            candidates = combined,
+            excludeTracks = listOf(seed) + excludeTracks,
+            limit = limit
+        )
+        if (deduped.isNotEmpty() || seed.artist.isBlank()) {
+            return@coroutineScope deduped
+        }
+
+        val fallback = searchCatalog(seed.artist).tracks
+        deduplicateRadioTracks(
+            candidates = fallback,
+            excludeTracks = listOf(seed) + excludeTracks,
+            limit = limit
         )
     }
 

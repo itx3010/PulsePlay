@@ -13,6 +13,11 @@ import com.pulseplay.android.data.model.SearchResponse
 import com.pulseplay.android.data.model.StationDetails
 import com.pulseplay.android.data.model.TopSearchResult
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.updater.AppUpdater
+import com.pulseplay.android.data.updater.InstallLaunchOutcome
+import com.pulseplay.android.data.updater.ParsedApkRelease
+import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.playback.PulseAudioTelemetry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class MainTab { HOME, SEARCH, LIBRARY, THEMES }
 
@@ -34,6 +40,7 @@ sealed interface DetailRoute {
     data class Album(val albumId: String) : DetailRoute
     data class Station(val artistId: String, val kind: String) : DetailRoute
     data class PlaylistView(val playlist: Playlist) : DetailRoute
+    data object Wrapped : DetailRoute
 }
 
 data class PulseUiState(
@@ -63,16 +70,22 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val library = app.store.library
     val history = app.store.history
     val settings = app.store.settings
+    val listeningStats = app.store.listeningStats
     val playback = app.playbackController.state
     val beatTelemetry = PulseAudioTelemetry.state
 
     private val _ui = MutableStateFlow(PulseUiState(cacheStats = app.audioResolver.cacheStats()))
     val ui: StateFlow<PulseUiState> = _ui.asStateFlow()
 
+    private val _updateState = MutableStateFlow(UpdateUiState())
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
     private var searchJob: Job? = null
+    private var updateJob: Job? = null
+    private var latestReleaseCandidate: ParsedApkRelease? = null
     private var artistRequestToken = 0L
     private var albumRequestToken = 0L
     private var stationRequestToken = 0L
@@ -99,6 +112,11 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     init {
         app.playbackController.connectIfNeeded()
         loadHomeFeed()
+        checkForUpdates(silent = true)
+    }
+
+    fun emitToast(message: String) {
+        _toasts.tryEmit(message)
     }
 
     fun selectTab(tab: MainTab) {
@@ -175,7 +193,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         val finalResult = if (hasDeezerHits && deezer != null) {
             deezer
         } else {
-            // Standalone fallback: direct on-device NewPipeExtractor YouTube search
             val ytTracks = app.audioResolver.searchTracks(query, limit = 14)
             SearchResponse(
                 source = "youtube",
@@ -257,18 +274,34 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(detailStack = it.detailStack + route) }
     }
 
+    fun openWrapped() {
+        val route = DetailRoute.Wrapped
+        _ui.update { it.copy(detailStack = it.detailStack + route) }
+    }
+
     private fun reloadRoute(route: DetailRoute) {
         when (route) {
             is DetailRoute.Artist -> loadArtist(route.artistId, route.artistName)
             is DetailRoute.Album -> loadAlbum(route.albumId)
             is DetailRoute.Station -> loadStation(route.artistId, route.kind)
-            is DetailRoute.PlaylistView -> Unit
+            is DetailRoute.PlaylistView,
+            DetailRoute.Wrapped -> Unit
         }
     }
 
-    // --- Playback Actions ---
     fun playTracks(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
         app.playbackController.playTrackList(tracks, startIndex, shuffle)
+    }
+
+    fun startTrackRadio(track: Track) {
+        _toasts.tryEmit("Starting radio based on \"${track.title}\"...")
+        app.playbackController.startTrackRadio(track) { count ->
+            if (count > 0) {
+                _toasts.tryEmit("Queued $count radio tracks for \"${track.title}\"")
+            } else {
+                _toasts.tryEmit("No additional radio tracks found")
+            }
+        }
     }
 
     fun addToQueue(track: Track) {
@@ -283,8 +316,9 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleShuffle() = app.playbackController.toggleShuffle()
     fun cycleRepeat() = app.playbackController.cycleRepeatMode()
     fun selectQueueIndex(idx: Int) = app.playbackController.playFromQueueIndex(idx)
+    fun undoLastSponsorSkip() = app.playbackController.undoLastSponsorSkip()
+    fun dismissSponsorSkipNotice() = app.playbackController.dismissSponsorSkipNotice()
 
-    // --- Library & Favorites ---
     fun toggleLike(track: Track) {
         viewModelScope.launch {
             val liked = app.store.toggleLikeTrack(track)
@@ -323,7 +357,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Spotify Zero-Premium Import ---
     fun importSpotifyUrl(url: String) {
         viewModelScope.launch {
             _ui.update { it.copy(isImporting = true, importStatus = "Fetching public Spotify metadata...") }
@@ -383,7 +416,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Themes & Settings ---
     fun selectTheme(themeId: String) {
         viewModelScope.launch { app.store.setTheme(themeId) }
     }
@@ -392,11 +424,180 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { app.store.setLiveMotionEnabled(enabled) }
     }
 
+    fun setAutoplayEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            app.store.setAutoplayEnabled(enabled)
+            _toasts.tryEmit(if (enabled) "Endless Radio Autoplay enabled" else "Endless Radio Autoplay off")
+        }
+    }
+
+    fun setSponsorblockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            app.store.setSponsorblockEnabled(enabled)
+            _toasts.tryEmit(if (enabled) "SponsorBlock auto-skip enabled" else "SponsorBlock auto-skip off")
+        }
+    }
+
+    fun setLoudnessNormEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            app.store.setLoudnessNormEnabled(enabled)
+            _toasts.tryEmit(if (enabled) "Volume normalization enabled" else "Volume normalization off")
+        }
+    }
+
+    fun clearListeningStats() {
+        viewModelScope.launch {
+            app.store.clearListeningStats()
+            _toasts.tryEmit("Cleared local listening stats")
+        }
+    }
+
     fun clearAudioCache() {
         viewModelScope.launch {
             app.audioResolver.clearCaches()
             _ui.update { it.copy(cacheStats = app.audioResolver.cacheStats()) }
             _toasts.tryEmit("Cleared audio stream cache")
         }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (_updateState.value.status == UpdateCheckStatus.DOWNLOADING) return
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            val currentVer = AppUpdater.cleanCurrentVersion()
+            if (!silent) {
+                _updateState.update {
+                    it.copy(
+                        currentVersion = currentVer,
+                        status = UpdateCheckStatus.CHECKING,
+                        errorMessage = null
+                    )
+                }
+            }
+            app.appUpdater.fetchLatestRelease(currentVer)
+                .onSuccess { candidate ->
+                    latestReleaseCandidate = candidate
+                    if (candidate == null) {
+                        _updateState.update {
+                            it.copy(
+                                currentVersion = currentVer,
+                                status = UpdateCheckStatus.UP_TO_DATE,
+                                latestVersion = null,
+                                errorMessage = null
+                            )
+                        }
+                        if (!silent) _toasts.tryEmit("PulsePlay v$currentVer is up to date")
+                    } else {
+                        _updateState.update {
+                            it.copy(
+                                currentVersion = currentVer,
+                                status = UpdateCheckStatus.AVAILABLE,
+                                latestVersion = candidate.version,
+                                releaseUrl = candidate.releaseUrl,
+                                releaseNotes = candidate.releaseNotes,
+                                assetSizeBytes = candidate.assetSizeBytes,
+                                downloadedBytes = 0L,
+                                errorMessage = null
+                            )
+                        }
+                        if (!silent) _toasts.tryEmit("Update v${candidate.version} available")
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        val msg = err.localizedMessage ?: "Update check failed"
+                        _updateState.update {
+                            it.copy(
+                                currentVersion = currentVer,
+                                status = UpdateCheckStatus.ERROR,
+                                errorMessage = msg
+                            )
+                        }
+                        _toasts.tryEmit(msg)
+                    }
+                }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val candidate = latestReleaseCandidate
+        if (candidate == null) {
+            checkForUpdates(silent = false)
+            return
+        }
+        if (_updateState.value.status == UpdateCheckStatus.DOWNLOADING) return
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            _updateState.update {
+                it.copy(
+                    status = UpdateCheckStatus.DOWNLOADING,
+                    downloadedBytes = 0L,
+                    assetSizeBytes = candidate.assetSizeBytes,
+                    errorMessage = null
+                )
+            }
+            val result = app.appUpdater.downloadVerifiedApk(candidate) { downloaded, total ->
+                _updateState.update {
+                    it.copy(
+                        downloadedBytes = downloaded,
+                        assetSizeBytes = if (total > 0L) total else it.assetSizeBytes
+                    )
+                }
+            }
+            result.onSuccess { apkFile ->
+                _updateState.update {
+                    it.copy(
+                        status = UpdateCheckStatus.READY_TO_INSTALL,
+                        downloadedApkPath = apkFile.absolutePath,
+                        downloadedBytes = apkFile.length(),
+                        assetSizeBytes = apkFile.length(),
+                        errorMessage = null
+                    )
+                }
+                installDownloadedUpdate()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Update download failed"
+                _updateState.update {
+                    it.copy(
+                        status = UpdateCheckStatus.ERROR,
+                        errorMessage = msg
+                    )
+                }
+                _toasts.tryEmit(msg)
+            }
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val path = _updateState.value.downloadedApkPath ?: return
+        val file = File(path)
+        when (app.appUpdater.launchApkInstaller(file)) {
+            InstallLaunchOutcome.LAUNCHED -> {
+                _updateState.update { it.copy(status = UpdateCheckStatus.READY_TO_INSTALL, errorMessage = null) }
+            }
+            InstallLaunchOutcome.NEEDS_PERMISSION -> {
+                _updateState.update {
+                    it.copy(
+                        status = UpdateCheckStatus.NEEDS_INSTALL_PERMISSION,
+                        errorMessage = "Allow \"Install unknown apps\" for PulsePlay, then tap Install."
+                    )
+                }
+                app.appUpdater.openInstallPermissionSettings()
+            }
+            InstallLaunchOutcome.FAILED -> {
+                val msg = "Could not open Android package installer"
+                _updateState.update { it.copy(status = UpdateCheckStatus.ERROR, errorMessage = msg) }
+                _toasts.tryEmit(msg)
+            }
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        app.appUpdater.openInstallPermissionSettings()
+    }
+
+    fun dismissUpdateBanner() {
+        val version = _updateState.value.latestVersion ?: return
+        _updateState.update { it.copy(dismissedBannerVersion = version) }
     }
 }

@@ -15,9 +15,14 @@ import androidx.media3.session.SessionToken
 import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import com.pulseplay.android.data.audio.SkipSegment
+import com.pulseplay.android.data.audio.SkippedSegmentNotice
+import com.pulseplay.android.data.audio.SponsorBlockClient
 import com.pulseplay.android.data.audio.YouTubeAudioResolver
+import com.pulseplay.android.data.catalog.DeezerCatalogClient
 import com.pulseplay.android.data.model.RepeatMode
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.stats.ListeningStatsEngine
 import com.pulseplay.android.data.store.PulseStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -46,18 +52,23 @@ data class PlaybackUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val isResolving: Boolean = false,
+    val isAutoplayLoading: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val errorMessage: String? = null,
     val dynamicAccentRgb: Triple<Int, Int, Int>? = null,
-    val bitrateKbps: Int = 0
+    val bitrateKbps: Int = 0,
+    val skipSegments: List<SkipSegment> = emptyList(),
+    val lastSkippedSegment: SkippedSegmentNotice? = null
 )
 
 class PlaybackController(
     private val context: Context,
     private val audioResolver: YouTubeAudioResolver,
+    private val catalog: DeezerCatalogClient,
+    private val sponsorBlockClient: SponsorBlockClient,
     private val store: PulseStore,
     private val imageLoader: ImageLoader
 ) {
@@ -71,9 +82,22 @@ class PlaybackController(
     private var resolveJob: Job? = null
     private var connectJob: Job? = null
     private var accentJob: Job? = null
+    private var sponsorJob: Job? = null
+    private var autoplayJob: Job? = null
     private var currentSourceIsPreview: Boolean = false
+    private var playbackToken: Long = 0L
+    private val ignoredSegmentUuids = HashSet<String>()
+
+    private var statsSessionId: String = ""
+    private var statsSessionTrack: Track? = null
+    private var statsAccumulatedMs: Long = 0L
+    private var statsLastTickWallMs: Long = 0L
+    private var statsLastFlushedSec: Int = 0
 
     internal companion object {
+        private const val SKIP_NOTICE_DURATION_MS = 6_000L
+        private const val STATS_CHECKPOINT_INTERVAL_SEC = 20
+
         internal fun selectPreviewFallbackUrl(
             track: Track?,
             currentSourceIsPreview: Boolean
@@ -85,6 +109,10 @@ class PlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) {
+                statsLastTickWallMs = 0L
+                flushListeningSession(force = true)
+            }
             _state.update { it.copy(isPlaying = isPlaying) }
         }
 
@@ -150,12 +178,14 @@ class PlaybackController(
 
     fun playTrackList(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
         if (tracks.isEmpty()) return
+        autoplayJob?.cancel()
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
         _state.update {
             it.copy(
                 queue = tracks,
                 currentIndex = safeIdx,
                 shuffleEnabled = shuffle,
+                isAutoplayLoading = false,
                 errorMessage = null
             )
         }
@@ -170,6 +200,30 @@ class PlaybackController(
         } else {
             val nextQueue = listOf(track) + currentQueue.take(49)
             playTrackList(nextQueue, startIndex = 0, shuffle = _state.value.shuffleEnabled)
+        }
+    }
+
+    fun startTrackRadio(seed: Track, onComplete: (Int) -> Unit = {}) {
+        playTrackList(listOf(seed), startIndex = 0, shuffle = false)
+        val token = playbackToken
+        autoplayJob?.cancel()
+        _state.update { it.copy(isAutoplayLoading = true) }
+        autoplayJob = scope.launch {
+            val related = runCatching {
+                catalog.getRelatedTracksForSeed(seed, listOf(seed), limit = 18)
+            }.getOrDefault(emptyList())
+            if (token != playbackToken) return@launch
+            if (related.isNotEmpty()) {
+                _state.update { current ->
+                    val existingIds = current.queue.mapTo(HashSet()) { it.id }
+                    val unique = related.filter { existingIds.add(it.id) }
+                    current.copy(queue = current.queue + unique, isAutoplayLoading = false)
+                }
+                audioResolver.prefetchTracks(related, maxCount = 2)
+            } else {
+                _state.update { it.copy(isAutoplayLoading = false) }
+            }
+            onComplete(related.size)
         }
     }
 
@@ -205,6 +259,17 @@ class PlaybackController(
         val clamped = positionMs.coerceIn(0L, maxDur)
         mc.seekTo(clamped)
         _state.update { it.copy(positionMs = clamped) }
+    }
+
+    fun undoLastSponsorSkip() {
+        val notice = _state.value.lastSkippedSegment ?: return
+        ignoredSegmentUuids.add(notice.uuid)
+        seekTo(notice.fromPositionMs)
+        _state.update { it.copy(lastSkippedSegment = null) }
+    }
+
+    fun dismissSponsorSkipNotice() {
+        _state.update { it.copy(lastSkippedSegment = null) }
     }
 
     fun skipNext() {
@@ -251,8 +316,12 @@ class PlaybackController(
     }
 
     private fun onTrackEnded() {
+        statsLastTickWallMs = 0L
+        flushListeningSession(force = true)
         val s = _state.value
         if (s.repeatMode == RepeatMode.ONE) {
+            beginListeningSession(s.currentTrack)
+            ignoredSegmentUuids.clear()
             seekTo(0L)
             controller?.play()
             return
@@ -260,6 +329,32 @@ class PlaybackController(
         val nextIdx = computeNextIndex(s, manual = false)
         if (nextIdx != null) {
             loadAndPlayIndex(nextIdx)
+            return
+        }
+        val seed = s.currentTrack
+        if (seed != null && store.settings.value.autoplayEnabled && !s.isAutoplayLoading) {
+            triggerEndlessAutoplay(seed, s.queue)
+        }
+    }
+
+    private fun triggerEndlessAutoplay(seed: Track, snapshotQueue: List<Track>) {
+        val token = playbackToken
+        autoplayJob?.cancel()
+        _state.update { it.copy(isAutoplayLoading = true) }
+        autoplayJob = scope.launch {
+            val fresh = runCatching {
+                catalog.getRelatedTracksForSeed(seed, snapshotQueue, limit = 15)
+            }.getOrDefault(emptyList())
+            if (token != playbackToken) return@launch
+            if (fresh.isEmpty()) {
+                _state.update { it.copy(isAutoplayLoading = false) }
+                return@launch
+            }
+            val startIndex = _state.value.queue.size
+            _state.update { current ->
+                current.copy(queue = current.queue + fresh, isAutoplayLoading = false)
+            }
+            loadAndPlayIndex(startIndex)
         }
     }
 
@@ -285,8 +380,16 @@ class PlaybackController(
         val queue = _state.value.queue
         val track = queue.getOrNull(index) ?: return
 
+        statsLastTickWallMs = 0L
+        flushListeningSession(force = true)
+        beginListeningSession(track)
+
+        val token = ++playbackToken
         resolveJob?.cancel()
+        sponsorJob?.cancel()
+        ignoredSegmentUuids.clear()
         currentSourceIsPreview = false
+
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -295,7 +398,9 @@ class PlaybackController(
                 isBuffering = true,
                 positionMs = 0L,
                 durationMs = track.durationMs,
-                errorMessage = null
+                errorMessage = null,
+                skipSegments = emptyList(),
+                lastSkippedSegment = null
             )
         }
 
@@ -315,8 +420,10 @@ class PlaybackController(
 
             val resolved = audioResolver.resolveTrack(track)
             var isPreviewFallback = false
+            var resolvedVideoId: String? = null
             val (streamUrl, bitrate, resolvedDurMs) = resolved.fold(
                 onSuccess = { stream ->
+                    resolvedVideoId = stream.videoId
                     Triple(
                         stream.streamUrl,
                         stream.bitrateKbps,
@@ -340,13 +447,25 @@ class PlaybackController(
                 }
             )
 
+            if (token != playbackToken) return@launch
             prepareAndPlayMediaItem(mc, track, streamUrl, bitrate, resolvedDurMs, isPreviewFallback)
+
+            val vid = resolvedVideoId
+            if (!isPreviewFallback && !vid.isNullOrBlank() && store.settings.value.sponsorblockEnabled) {
+                sponsorJob = launch {
+                    val segments = sponsorBlockClient.getSegments(vid)
+                    if (token == playbackToken) {
+                        _state.update { it.copy(skipSegments = segments) }
+                    }
+                }
+            }
 
             launch(Dispatchers.IO) { store.recordPlayedTrack(track) }
 
+            val liveQueue = _state.value.queue
             val upcoming = buildList {
-                if (index + 1 < queue.size) add(queue[index + 1])
-                if (index + 2 < queue.size) add(queue[index + 2])
+                if (index + 1 < liveQueue.size) add(liveQueue[index + 1])
+                if (index + 2 < liveQueue.size) add(liveQueue[index + 2])
             }
             audioResolver.prefetchTracks(upcoming, maxCount = 2)
         }
@@ -354,6 +473,7 @@ class PlaybackController(
 
     private fun playPreviewFallback(track: Track, previewUrl: String) {
         resolveJob?.cancel()
+        sponsorJob?.cancel()
         currentSourceIsPreview = true
         _state.update {
             it.copy(
@@ -361,7 +481,9 @@ class PlaybackController(
                 isBuffering = true,
                 positionMs = 0L,
                 durationMs = 30_000L,
-                errorMessage = null
+                errorMessage = null,
+                skipSegments = emptyList(),
+                lastSkippedSegment = null
             )
         }
         resolveJob = scope.launch {
@@ -419,15 +541,89 @@ class PlaybackController(
         }
     }
 
+    private fun beginListeningSession(track: Track?) {
+        statsSessionId = UUID.randomUUID().toString()
+        statsSessionTrack = track
+        statsAccumulatedMs = 0L
+        statsLastTickWallMs = 0L
+        statsLastFlushedSec = 0
+    }
+
+    private fun flushListeningSession(force: Boolean) {
+        val track = statsSessionTrack ?: return
+        val sec = (statsAccumulatedMs / 1000L).toInt()
+        if (sec < ListeningStatsEngine.MIN_FLUSH_SECONDS) return
+        if (!force && statsLastFlushedSec > 0 && sec - statsLastFlushedSec < STATS_CHECKPOINT_INTERVAL_SEC) {
+            return
+        }
+        if (sec <= statsLastFlushedSec) return
+        statsLastFlushedSec = sec
+        val sessionId = statsSessionId
+        val event = ListeningStatsEngine.buildListeningEvent(track, sec, sessionId) ?: return
+        scope.launch(Dispatchers.IO) {
+            store.recordListeningEvent(event)
+        }
+    }
+
     private fun startProgressTicker() {
         scope.launch {
             while (isActive) {
+                val nowWall = System.currentTimeMillis()
+                val current = _state.value
+
+                val notice = current.lastSkippedSegment
+                if (notice != null && nowWall - notice.skippedAtMs >= SKIP_NOTICE_DURATION_MS) {
+                    _state.update { it.copy(lastSkippedSegment = null) }
+                }
+
                 val mc = controller
                 if (mc != null && mc.isPlaying) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
-                    val dur = mc.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    val dur = mc.duration.takeIf { it > 0L } ?: current.durationMs
                     _state.update { it.copy(positionMs = pos, durationMs = dur, isPlaying = true) }
+
+                    if (current.currentTrack != null) {
+                        if (statsLastTickWallMs > 0L) {
+                            statsAccumulatedMs += (nowWall - statsLastTickWallMs).coerceIn(0L, 1_500L)
+                        }
+                        statsLastTickWallMs = nowWall
+                        flushListeningSession(force = false)
+                    }
+
+                    if (store.settings.value.sponsorblockEnabled && current.skipSegments.isNotEmpty()) {
+                        val activeSeg = SponsorBlockClient.findActiveSegment(
+                            segments = current.skipSegments,
+                            positionSec = pos / 1000.0,
+                            ignoredUuids = ignoredSegmentUuids
+                        )
+                        if (activeSeg != null) {
+                            ignoredSegmentUuids.add(activeSeg.uuid)
+                            val targetMs = (activeSeg.endSec * 1000.0).toLong()
+                            if (dur > 0L && targetMs >= dur - 500L) {
+                                mc.pause()
+                                onTrackEnded()
+                            } else {
+                                mc.seekTo(targetMs)
+                                _state.update {
+                                    it.copy(
+                                        positionMs = targetMs,
+                                        lastSkippedSegment = SkippedSegmentNotice(
+                                            uuid = activeSeg.uuid,
+                                            label = activeSeg.label,
+                                            fromPositionMs = pos,
+                                            toPositionMs = targetMs,
+                                            skippedAtMs = nowWall
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
+                    if (statsLastTickWallMs > 0L) {
+                        statsLastTickWallMs = 0L
+                        flushListeningSession(force = true)
+                    }
                     PulseAudioTelemetry.decayToIdle()
                 }
                 delay(250L)
@@ -458,10 +654,6 @@ class PlaybackController(
         }
     }
 
-    /**
-     * Matches PulsePlay desktop's `extractAlbumAccentRgb`:
-     * picks the most vibrant readable pixel maximizing `sat * 1.6 + (1 - |lum - 0.56|)`.
-     */
     private fun pickAccentFromBitmap(bitmap: Bitmap): Triple<Int, Int, Int>? {
         var bestScore = -1f
         var bestRgb: Triple<Int, Int, Int>? = null
