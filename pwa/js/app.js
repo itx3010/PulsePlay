@@ -17,9 +17,11 @@ import {
   importBulkSpotifyTrackLinks
 } from "./spotify.js";
 import { StandaloneAudioResolver, PlaybackController } from "./audio.js";
+import { LyricsClient, findActiveLyricIndex } from "./lyrics.js";
 
 const store = new PulseStore();
 const catalog = new DeezerCatalogClient();
+const lyricsClient = new LyricsClient();
 const resolver = new StandaloneAudioResolver(store);
 const playback = new PlaybackController(store, resolver);
 const backdrop = new LiveBackdropRenderer(document.getElementById("live-canvas"));
@@ -38,6 +40,12 @@ const state = {
   searchRequestId: 0,
   pendingPlaylistTrack: null,
   nowPlayingOpen: false,
+  npLyricsOpen: false,
+  lyricsTrackKey: "",
+  lyricsReqId: 0,
+  lyricsLoading: false,
+  lyricsData: null,
+  lyricsActiveIndex: -1,
   currentWaveformTrackId: null,
   isScrubbing: false
 };
@@ -57,11 +65,14 @@ const dom = {
   npSheet: document.getElementById("now-playing-sheet"),
   npStreamBadge: document.getElementById("np-stream-badge"),
   npArt: document.getElementById("np-art"),
+  npArtStage: document.getElementById("np-art-stage"),
+  npLyricsStage: document.getElementById("np-lyrics-stage"),
   npArtFrame: document.getElementById("np-art-frame"),
   npPulseRing: document.getElementById("np-pulse-ring"),
   npSpectrum: document.getElementById("np-spectrum"),
   npTitle: document.getElementById("np-title"),
   btnNpArtist: document.getElementById("btn-np-artist"),
+  btnNpLyrics: document.getElementById("btn-np-lyrics"),
   btnNpLike: document.getElementById("btn-np-like"),
   btnNpAddPl: document.getElementById("btn-np-add-pl"),
   npError: document.getElementById("np-error"),
@@ -852,6 +863,100 @@ function renderPlaybackUi(ps) {
     dom.npPulseRing.style.transform = `scale(${(1 + ps.beatEnergy * 0.09).toFixed(4)})`;
     dom.npPulseRing.style.opacity = String((0.18 + ps.beatEnergy * 0.55).toFixed(2));
     drawSpectrum(ps.spectrum);
+    syncPwaLyrics(ps);
+  }
+}
+
+function pwaLyricsKey(track) {
+  return track ? `${(track.artist || "").toLowerCase()}::${(track.title || "").toLowerCase()}` : "";
+}
+
+function renderPwaLyricsStage() {
+  if (!dom.npLyricsStage) return;
+  const track = playback.state.currentTrack;
+  if (!track) {
+    dom.npLyricsStage.innerHTML = `<div class="np-lyrics-empty"><strong>No track playing</strong><span>Tap a song to view synced lyrics.</span></div>`;
+    return;
+  }
+  if (state.lyricsLoading) {
+    dom.npLyricsStage.innerHTML = `<div class="np-lyrics-empty"><strong>Loading lyrics...</strong><span>Searching LRCLIB</span></div>`;
+    return;
+  }
+  const data = state.lyricsData;
+  if (!data || !data.found) {
+    dom.npLyricsStage.innerHTML = `<div class="np-lyrics-empty"><strong>No lyrics found</strong><span>No lyrics matched "${esc(track.title)}".</span></div>`;
+    return;
+  }
+  if (data.instrumental) {
+    dom.npLyricsStage.innerHTML = `<div class="np-lyrics-empty"><strong>Instrumental track</strong><span>No vocals on this track.</span></div>`;
+    return;
+  }
+  if (data.synced && data.lines.length) {
+    dom.npLyricsStage.innerHTML = data.lines
+      .map(
+        (line, idx) =>
+          `<button type="button" class="np-lyric-line" dir="auto" data-lyric-ms="${line.timeMs}" data-lyric-idx="${idx}">${esc(line.text || "♪")}</button>`
+      )
+      .join("");
+    state.lyricsActiveIndex = -1;
+    syncPwaLyrics(playback.state);
+    return;
+  }
+  dom.npLyricsStage.innerHTML = `<div class="np-lyrics-plain" dir="auto">${esc(data.plainLyrics)}</div>`;
+}
+
+async function loadPwaLyrics(track) {
+  const key = pwaLyricsKey(track);
+  if (!key) {
+    state.lyricsTrackKey = "";
+    state.lyricsData = null;
+    state.lyricsLoading = false;
+    renderPwaLyricsStage();
+    return;
+  }
+  if (key === state.lyricsTrackKey && (state.lyricsLoading || state.lyricsData)) return;
+  const reqId = ++state.lyricsReqId;
+  state.lyricsTrackKey = key;
+  state.lyricsLoading = true;
+  state.lyricsData = null;
+  state.lyricsActiveIndex = -1;
+  renderPwaLyricsStage();
+  const data = await lyricsClient.fetch(track);
+  if (reqId !== state.lyricsReqId) return;
+  state.lyricsLoading = false;
+  state.lyricsData = data;
+  renderPwaLyricsStage();
+}
+
+function syncPwaLyrics(ps) {
+  if (!state.nowPlayingOpen || !state.npLyricsOpen || !ps.currentTrack) return;
+  const key = pwaLyricsKey(ps.currentTrack);
+  if (key !== state.lyricsTrackKey) {
+    loadPwaLyrics(ps.currentTrack);
+    return;
+  }
+  const data = state.lyricsData;
+  if (!data || !data.synced || !data.lines.length || !dom.npLyricsStage) return;
+  const idx = findActiveLyricIndex(data.lines, (ps.currentTimeSec || 0) * 1000);
+  if (idx === state.lyricsActiveIndex) return;
+  state.lyricsActiveIndex = idx;
+  const nodes = dom.npLyricsStage.querySelectorAll(".np-lyric-line");
+  nodes.forEach((node, i) => {
+    node.classList.toggle("active", i === idx);
+    node.classList.toggle("past", idx >= 0 && i < idx);
+  });
+  if (idx >= 0 && nodes[idx]) {
+    nodes[idx].scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+function setPwaLyricsOpen(open) {
+  state.npLyricsOpen = open;
+  dom.npArtStage?.classList.toggle("hidden", open);
+  dom.npLyricsStage?.classList.toggle("hidden", !open);
+  dom.btnNpLyrics?.classList.toggle("active", open);
+  if (open && playback.state.currentTrack) {
+    loadPwaLyrics(playback.state.currentTrack);
   }
 }
 
@@ -1125,6 +1230,13 @@ const toggleCurrentLike = () => {
 dom.btnMiniLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpAddPl.addEventListener("click", () => openAddToPlaylistSheet(playback.state.currentTrack));
+dom.btnNpLyrics?.addEventListener("click", () => setPwaLyricsOpen(!state.npLyricsOpen));
+dom.npLyricsStage?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-lyric-ms]");
+  if (!btn) return;
+  const ms = Number(btn.dataset.lyricMs);
+  if (Number.isFinite(ms)) playback.seek(ms / 1000);
+});
 dom.btnNpArtist.addEventListener("click", async () => {
   const t = playback.state.currentTrack;
   if (!t) return;

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { PulseStore } from "../js/store.js";
+import { parseLrc, findActiveLyricIndex } from "../js/lyrics.js";
 import {
   PULSE_THEMES,
   LIVE_THEMES,
@@ -368,4 +369,17 @@ test("resolveArtistNavigationTarget resolves non-numeric artistId via name looku
     { searchArtistByName: async () => null }
   );
   assert.deepEqual(searchFallback, { kind: "search", query: "Indie Artist" });
+});
+
+test("parseLrc parses multi-timestamp LRC lines and findActiveLyricIndex tracks playback", () => {
+  const lines = parseLrc("[ar:Test]\n[00:10.5]Line A\n[00:02.10][00:20.250]Chorus\n[invalid]skip");
+  assert.deepEqual(lines, [
+    { timeMs: 2100, text: "Chorus" },
+    { timeMs: 10500, text: "Line A" },
+    { timeMs: 20250, text: "Chorus" }
+  ]);
+  assert.equal(findActiveLyricIndex(lines, 1000), -1);
+  assert.equal(findActiveLyricIndex(lines, 2000), 0);
+  assert.equal(findActiveLyricIndex(lines, 15000), 1);
+  assert.equal(findActiveLyricIndex(lines, 25000), 2);
 });

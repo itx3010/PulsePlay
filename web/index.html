@@ -113,6 +113,7 @@
             <div class="rp-head">
                 <div class="rp-tabs">
                     <button class="rp-tab active" id="tab-nowplaying" type="button">Now Playing</button>
+                    <button class="rp-tab" id="tab-lyrics" type="button">Lyrics</button>
                     <button class="rp-tab" id="tab-queue" type="button">Queue <span class="tab-badge" id="queue-count">0</span></button>
                 </div>
                 <button class="icon-btn sm" id="btn-close-right" type="button" title="Hide side panel">
@@ -123,6 +124,7 @@
                 </button>
             </div>
             <div class="rp-body" id="rp-nowplaying-body"></div>
+            <div class="rp-body hidden" id="rp-lyrics-body"></div>
             <div class="rp-body hidden" id="rp-queue-body"></div>
         </aside>
     </div>
@@ -213,6 +215,12 @@
                     <polygon points="8.5,7.8 13,10 8.5,12.2" fill="currentColor" stroke="none" />
                 </svg>
             </button>
+            <button class="icon-btn" id="btn-toggle-lyrics" type="button" title="Synced Lyrics (L)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="7" y="3" width="6" height="9" rx="3" />
+                    <path d="M4.5 10.5A5.5 5.5 0 0 0 15.5 10.5M10 16V18M7.5 18H12.5" />
+                </svg>
+            </button>
             <button class="icon-btn" id="btn-toggle-queue" type="button" title="Queue (Q)">
                 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <line x1="4" y1="6" x2="16" y2="6" />
@@ -235,14 +243,17 @@
         <div class="pulse-overlay-glow" aria-hidden="true"></div>
         <div class="pulse-overlay-top">
             <span class="pulse-kicker-pill">LIVE PULSE VIEW</span>
-            <button class="round-icon-btn sm" id="btn-close-pulse" type="button" title="Close Pulse View (Esc)">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="5" y1="5" x2="15" y2="15" />
-                    <line x1="15" y1="5" x2="5" y2="15" />
-                </svg>
-            </button>
+            <div class="pulse-overlay-actions">
+                <button class="pill-btn subtle" id="pv-toggle-lyrics" type="button" title="Toggle Synced Lyrics (L)">Lyrics</button>
+                <button class="round-icon-btn sm" id="btn-close-pulse" type="button" title="Close Pulse View (Esc)">
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="5" y1="5" x2="15" y2="15" />
+                        <line x1="15" y1="5" x2="5" y2="15" />
+                    </svg>
+                </button>
+            </div>
         </div>
-        <div class="pulse-stage">
+        <div class="pulse-stage" id="pulse-stage">
             <div class="pulse-art-frame beat-breathe" id="pv-art"></div>
             <div class="pulse-info-col">
                 <div class="pv-title" id="pv-title">Nothing playing</div>
@@ -275,6 +286,7 @@
                     </button>
                 </div>
             </div>
+            <div class="pv-lyrics-panel hidden" id="pv-lyrics-panel" aria-label="Synced Lyrics"></div>
         </div>
     </div>
 

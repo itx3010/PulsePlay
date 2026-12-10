@@ -3,6 +3,7 @@
 mod audio;
 mod catalog;
 mod library_ops;
+mod lyrics;
 mod models;
 mod native_audio;
 mod server;
