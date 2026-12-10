@@ -101,13 +101,8 @@ final class SpotifyImporter: Sendable {
                 case ",":
                     currentRow.append(field.trimmingCharacters(in: .whitespaces))
                     field = ""
-                case "\r":
-                    if i + 1 < chars.count && chars[i + 1] == "\n" { i += 1 }
-                    currentRow.append(field.trimmingCharacters(in: .whitespaces))
-                    field = ""
-                    if currentRow.contains(where: { !$0.isEmpty }) { rows.append(currentRow) }
-                    currentRow = []
-                case "\n":
+                case "\r\n", "\r", "\n":
+                    if ch == "\r" && i + 1 < chars.count && chars[i + 1] == "\n" { i += 1 }
                     currentRow.append(field.trimmingCharacters(in: .whitespaces))
                     field = ""
                     if currentRow.contains(where: { !$0.isEmpty }) { rows.append(currentRow) }
