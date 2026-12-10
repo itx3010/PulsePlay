@@ -1,6 +1,7 @@
 package com.pulseplay.android
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -12,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.pulseplay.android.data.updater.UpdateNotifier
 import com.pulseplay.android.ui.PulsePlayRoot
 import com.pulseplay.android.ui.PulseViewModel
 
@@ -21,7 +23,7 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Media3 playback works with or without notification permission */ }
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,8 +39,23 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        handleUpdateIntent(intent)
+
         setContent {
             PulsePlayRoot(viewModel = viewModel)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateIntent(intent)
+    }
+
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+            intent.removeExtra(UpdateNotifier.EXTRA_OPEN_UPDATE_DIALOG)
+            viewModel.openUpdateDialog()
         }
     }
 }

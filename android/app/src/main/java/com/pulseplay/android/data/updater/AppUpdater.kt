@@ -117,15 +117,30 @@ data class UpdateUiState(
     val downloadedBytes: Long = 0L,
     val downloadedApkPath: String? = null,
     val errorMessage: String? = null,
-    val dismissedBannerVersion: String? = null
+    val dismissedBannerVersion: String? = null,
+    val dismissedDialogVersion: String? = null,
+    val forceShowDialog: Boolean = false
 ) {
-    val shouldShowBanner: Boolean
+    val hasActiveUpdate: Boolean
         get() {
             val activeStatus = status == UpdateCheckStatus.AVAILABLE ||
                 status == UpdateCheckStatus.DOWNLOADING ||
                 status == UpdateCheckStatus.READY_TO_INSTALL ||
                 status == UpdateCheckStatus.NEEDS_INSTALL_PERMISSION
-            if (!activeStatus) return false
+            return activeStatus && !latestVersion.isNullOrBlank()
+        }
+
+    val shouldShowDialog: Boolean
+        get() {
+            if (!hasActiveUpdate) return false
+            if (forceShowDialog) return true
+            val ver = latestVersion ?: return false
+            return dismissedDialogVersion != ver
+        }
+
+    val shouldShowBanner: Boolean
+        get() {
+            if (!hasActiveUpdate) return false
             val ver = latestVersion ?: return false
             return dismissedBannerVersion != ver
         }
@@ -166,9 +181,38 @@ class AppUpdater(
 
         private val json = Json { ignoreUnknownKeys = true }
         private val TOKEN_DELIMITERS = charArrayOf(' ', '\t', '`', '*', ':', '=', '(', ')', '|', ',', ';')
+        private val BULLET_PREFIX_REGEX = Regex("""^[-*•+]+\s+""")
+        private val MARKDOWN_BOLD_REGEX = Regex("""\*\*([^*]+)\*\*""")
+        private val MARKDOWN_CODE_REGEX = Regex("""`([^`]+)`""")
+        private val MARKDOWN_LINK_REGEX = Regex("""\[([^\]]+)]\([^)]+\)""")
+        private val HEX_HASH_LINE_REGEX = Regex("""^[0-9a-fA-F]{40,}\s+.*""")
+
+        fun parseReleaseNotesHighlights(notes: String, maxItems: Int = 8): List<String> {
+            val limit = maxItems.coerceAtLeast(1)
+            val highlights = mutableListOf<String>()
+            for (rawLine in notes.replace("\r\n", "\n").lineSequence()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("#") || trimmed.startsWith("```") || trimmed.startsWith("|")) continue
+                if (HEX_HASH_LINE_REGEX.matches(trimmed)) continue
+                val cleaned = trimmed
+                    .replace(BULLET_PREFIX_REGEX, "")
+                    .replace(MARKDOWN_BOLD_REGEX, "$1")
+                    .replace(MARKDOWN_CODE_REGEX, "$1")
+                    .replace(MARKDOWN_LINK_REGEX, "$1")
+                    .trim()
+                if (cleaned.length < 4) continue
+                highlights.add(cleaned)
+                if (highlights.size >= limit) break
+            }
+            if (highlights.isEmpty()) {
+                highlights.add("Includes reliability fixes, audio improvements, and polish.")
+            }
+            return highlights
+        }
 
         fun cleanCurrentVersion(rawVersion: String = BuildConfig.VERSION_NAME): String {
-            return sanitizeVersionFilename(rawVersion.substringBefore("-")) ?: "1.2.0"
+            return sanitizeVersionFilename(rawVersion.substringBefore("-")) ?: "1.2.3"
         }
 
         fun isNewerVersion(current: String, candidate: String): Boolean {
