@@ -1,10 +1,10 @@
 # PulsePlay
 
-Standalone ad-free music player for Windows 11 written in **Rust** (`gpui 0.2.2` native GPU UI + `rodio 0.23.0` native audio + `axum` + `tokio` + `reqwest` + native Win32 system tray, global hardware media keys, and file/folder pickers) with Spotify library import, live catalog discovery, beat-reactive Pulse UI, animated live themes, and full-track ad-free audio playback.
+Standalone ad-free music player for Windows 11 written in **Rust** (native **Microsoft Edge WebView2** desktop host via `tao` + `wry` rendering the embedded `web/` UI over an in-process `axum` + `tokio` + `reqwest` server + native Win32 system tray and global hardware media keys, with optional `--gpui` and `--web` modes) with Spotify library import, live catalog discovery, beat-reactive Pulse UI, animated live themes, and full-track ad-free audio playback.
 
 ## Highlights
 
-- **Single self-contained native binary (`PulsePlay.exe`)** — zero browser, `node.exe`, or Electron runtime required (~18.4 MB stripped). Renders natively on the GPU via `gpui` and decodes/streams audio natively via `rodio`, while keeping `--server-only` and legacy Chromium `--web` modes intact.
+- **Single self-contained native binary (`PulsePlay.exe`)** — zero browser window, `node.exe`, or Electron runtime required (~18 MB stripped). Renders the full beat-reactive `web/` interface with native Arabic RTL/Unicode shaping and instant HTML5 byte-range audio streaming inside a native Win32 WebView2 window, while keeping `--gpui`, `--server-only`, and legacy Chromium `--web` modes intact.
 - **6 Animated Live Themes + 6 Static Themes:**
   - **Live Themes (GPU-rendered beat-reactive canvas behind frosted dark-glass panels):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, and `Abyssal Biolume`.
   - **Static Themes:** `Pulse Coral`, `Acid Lime`, `Hot Magenta`, `Spotify Dark`, `Midnight Mint`, and `Catppuccin Rose`.
@@ -24,7 +24,7 @@ Standalone ad-free music player for Windows 11 written in **Rust** (`gpui 0.2.2`
 
 ## Requirements
 
-- Windows 10/11 (x64) with DirectX 11+ GPU support
+- Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (built into Windows 11)
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH` for online streaming (optional if using a Local Music Folder)
 - Rust toolchain (`cargo`) to build from source
 - Optional: Chromium browser (Brave, Edge, or Chrome) only if launching the legacy `--web` mode
@@ -39,8 +39,11 @@ cargo build --release -j 4
 cargo test -j 4
 node --test pwa/tests/pwa.test.mjs
 
-# Launch native GPUI desktop app
+# Launch native WebView2 desktop app (default)
 .\target\release\PulsePlay.exe
+
+# Or launch experimental GPUI native renderer
+.\target\release\PulsePlay.exe --gpui
 
 # Or run headless HTTP server only (default port 43821, override via PULSEPLAY_PORT)
 .\target\release\PulsePlay.exe --server-only

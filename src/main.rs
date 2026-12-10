@@ -10,6 +10,7 @@ mod spotify;
 mod store;
 mod tray;
 mod ui;
+mod webview_host;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -52,6 +53,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let server_only = args.iter().any(|a| a == "--server-only");
     let web_mode = args.iter().any(|a| a == "--web");
+    let gpui_mode = args.iter().any(|a| a == "--gpui");
     let port = resolve_port();
     let root_dir = find_root_dir();
 
@@ -113,7 +115,80 @@ fn main() {
         return;
     }
 
-    run_gpui_desktop(root_dir, port, single_guard);
+    if gpui_mode {
+        run_gpui_desktop(root_dir, port, single_guard);
+        return;
+    }
+
+    run_webview_desktop(root_dir, port, single_guard);
+}
+
+fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Arc::new(rt),
+        Err(e) => {
+            drop(single_guard);
+            tray::show_error_box(&format!("Pulse Play failed to start runtime:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let state = match server::AppState::new(&root_dir, port) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(single_guard);
+            tray::show_error_box(&format!("Pulse Play failed to start:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let audio_warm = Arc::clone(&state.audio);
+    rt.spawn(async move {
+        let _ = audio_warm.check_yt_dlp().await;
+    });
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = match rt.block_on(tokio::net::TcpListener::bind(addr)) {
+        Ok(l) => l,
+        Err(e) => {
+            drop(single_guard);
+            tray::show_error_box(&format!("Could not bind http://127.0.0.1:{port}:\n{e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_server = Arc::clone(&state);
+    let server_handle = rt.spawn(async move {
+        let router = server::build_router(state_server);
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let (media_tx, media_rx) = mpsc::channel();
+    let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray), media_tx);
+    let run_result = webview_host::run_webview_desktop(&root_dir, port, media_rx);
+    tray_handle.shutdown();
+
+    let _ = stop_tx.send(());
+    rt.block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    });
+    if let Ok(owned_rt) = Arc::try_unwrap(rt) {
+        owned_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+    drop(single_guard);
+
+    if let Err(e) = run_result {
+        tray::show_error_box(&e);
+        std::process::exit(1);
+    }
 }
 
 fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {
