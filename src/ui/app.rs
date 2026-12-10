@@ -724,6 +724,7 @@ impl PulsePlayApp {
             yt_dlp_status: YtDlpStatus {
                 available: false,
                 version: String::new(),
+                bundled: false,
             },
             local_track_count,
             queue: Vec::new(),

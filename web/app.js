@@ -96,7 +96,7 @@ const state = {
     },
     connected: false,
     redirectUri: 'http://127.0.0.1:43821/callback',
-    ytDlp: { available: false, version: '' },
+    ytDlp: { available: false, version: '', bundled: false },
     localTrackCount: 0,
     offlineIds: new Set(),
     offlineTracks: [],
@@ -1824,7 +1824,7 @@ function renderSidebar() {
     const accSub = document.getElementById('account-sub');
     accName.textContent = state.library.profile?.displayName || 'PulsePlay Ad-Free';
     accSub.textContent = state.ytDlp.available
-        ? `Stream ready • yt-dlp ${state.ytDlp.version}`
+        ? `Stream ready • ${state.ytDlp.bundled ? 'built-in ' : ''}yt-dlp ${state.ytDlp.version}`
         : `${state.localTrackCount} local tracks`;
 
     requestAnimationFrame(renderSidebarSuggestions);
@@ -3501,8 +3501,8 @@ function renderThemesView() {
         el('h3', { text: 'Ad-Free Audio Engine' }),
         el('p', {
             text: state.ytDlp.available
-                ? `yt-dlp ${state.ytDlp.version} active for ad-free full-track streaming.`
-                : 'yt-dlp not found on PATH; configure a local folder below.',
+                ? `${state.ytDlp.bundled ? 'Built-in ' : ''}yt-dlp ${state.ytDlp.version} active for ad-free full-track streaming.`
+                : 'yt-dlp unavailable; configure a local folder below.',
         }),
         el('p', { text: `Local indexed files: ${state.localTrackCount}` }),
         el('div', { className: 'field' }, el('label', { text: 'Local Music Folder' }), dirInput),

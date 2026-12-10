@@ -54,7 +54,33 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test -j 4
 
-      - name: Build Windows release binary
+      - name: Download bundled Windows prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'assets\vendor' | Out-Null
+          $ytDlpPath = 'assets\vendor\yt-dlp.exe'
+          $wv2Path = 'assets\vendor\MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile $ytDlpPath
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $wv2Path
+          foreach ($item in @(
+            @{ Path = $ytDlpPath; MinBytes = 1048576 },
+            @{ Path = $wv2Path; MinBytes = 1048576 }
+          )) {
+            $fi = Get-Item $item.Path
+            if ($fi.Length -lt $item.MinBytes) {
+              throw "Downloaded $($item.Path) is unexpectedly small ($($fi.Length) bytes)."
+            }
+            $header = [System.IO.File]::ReadAllBytes($fi.FullName)[0..1]
+            if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+              throw "Downloaded $($item.Path) is not a valid Windows PE executable."
+            }
+            Write-Host "Bundled $($item.Path): $([math]::Round($fi.Length / 1MB, 2)) MB"
+          }
+
+      - name: Build self-contained Windows release binary
+        env:
+          PULSEPLAY_REQUIRE_BUNDLED_DEPS: '1'
         run: cargo build --release -j 4
 
       - name: Upload PulsePlay Windows artifact

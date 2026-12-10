@@ -4,9 +4,9 @@ Standalone ad-free music player for Windows 11 written in **Rust** (native **Mic
 
 ## Highlights
 
-- **Single self-contained native binary (`PulsePlay.exe`)** — zero browser window, `node.exe`, or Electron runtime required (~18 MB stripped). Renders the full beat-reactive `web/` interface with native Arabic RTL/Unicode shaping and instant HTML5 byte-range audio streaming inside a native Win32 WebView2 window, while keeping `--gpui`, `--server-only`, and legacy Chromium `--web` modes intact.
-- **6 Animated Live Themes + 6 Static Themes:**
-  - **Live Themes (GPU-rendered beat-reactive canvas behind frosted dark-glass panels):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, and `Abyssal Biolume`.
+- **Zero-prerequisite self-contained native binary (`PulsePlay.exe`)** — zero browser window, `node.exe`, Electron runtime, or manual prerequisite downloads required. CI release builds embed `yt-dlp.exe`, Microsoft's official Edge WebView2 Evergreen Bootstrapper (auto-installs WebView2 silently if missing, falling back to the built-in native GPUI UI when offline), statically linked `WebView2LoaderStatic.lib`, and the full `web/` UI directly into a single `PulsePlay.exe`. Renders the full beat-reactive `web/` interface with native Arabic RTL/Unicode shaping and instant HTML5 byte-range audio streaming inside a frameless themed Win32 WebView2 window (with always-on-top Mini Player `Ctrl+Shift+M`, Discord Rich Presence, 10-band EQ, crossfade, sleep timer, synced lyrics, offline downloads, and LAN QR backup/sync), while keeping `--gpui`, `--server-only`, and legacy Chromium `--web` modes intact.
+- **11 Animated Live Themes + 6 Static Themes (17 Total):**
+  - **Live Themes (GPU-rendered beat-reactive canvas behind frosted dark-glass panels):** `Cosmic Drift` (stars & asteroids), `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`, `Velvet Synthwave`, `Emerald Matrix`, `Crimson Eclipse`, `Glacial Prism`, and `Golden Mirage`.
   - **Static Themes:** `Pulse Coral`, `Acid Lime`, `Hot Magenta`, `Spotify Dark`, `Midnight Mint`, and `Catppuccin Rose`.
 - **Beat-Reactive UI & Full-Screen Live Pulse View:**
   - Lock-free Rodio PCM beat & 8-band spectrum tap driving adaptive album-art accent glows, a 72-bar deterministic heartbeat waveform scrubber, a 32-bar full-screen **Live Pulse View** (`F`), space-aware `"Made for you"` sidebar suggestions, `"About the Artist"` cards, Artist pages (`Fans also like`), Album pages, Recently Played history, Taste Picker onboarding (`Tune Vibe`), and Personalized Mixes & 3-portrait Radio Stations.
@@ -24,10 +24,9 @@ Standalone ad-free music player for Windows 11 written in **Rust** (native **Mic
 
 ## Requirements
 
-- Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (built into Windows 11)
-- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH` for online streaming (optional if using a Local Music Folder)
-- Rust toolchain (`cargo`) to build from source
-- Optional: Chromium browser (Brave, Edge, or Chrome) only if launching the legacy `--web` mode
+- **End users (Windows 10/11 x64):** Just `PulsePlay.exe` — zero extra downloads. `yt-dlp.exe`, the Microsoft Edge WebView2 Evergreen Bootstrapper, and `WebView2LoaderStatic.lib` (MSVC CI builds) are bundled directly inside `PulsePlay.exe` and extracted automatically into `data/bin/` on first run.
+- **Building from source:** Rust toolchain (`cargo`), plus optional `assets/vendor/yt-dlp.exe` and `assets/vendor/MicrosoftEdgeWebview2Setup.exe` (or `PULSEPLAY_BUNDLE_YTDLP` / `PULSEPLAY_BUNDLE_WEBVIEW2_SETUP`) to embed prerequisites into a local release build.
+- **Optional:** Chromium browser (Brave, Edge, or Chrome) only if launching the legacy `--web` mode.
 
 ## Build & Run
 
@@ -59,7 +58,7 @@ PulsePlay also ships a standalone native **Android** app (`Kotlin` + `Jetpack Co
 - **Ad-Free On-Device Streaming & Background Playback:** Resolves YouTube audio directly on-device via `NewPipeExtractor` with TTL caching and queue prefetching, played through a `MediaSessionService` foreground notification with lock-screen & Bluetooth controls.
 - **Zero-Permission Beat-Reactive Engine:** Custom ExoPlayer `BeatAudioProcessor` taps decoded PCM frames directly to drive real-time bass energy, beat-ring ripples, a 72-bar heartbeat waveform scrubber, and a 48-bar live spectrum visualizer.
 - **Full Discovery & Zero-Premium Spotify Import:** Deezer home feed (Arab Trending, Global Pop & Rap, Top Mixes, Artist Radio Stations, Favorite Artists), Search with YouTube fallback, Artist pages (`Fans also like`), Album pages, plus public Spotify URL, bulk track link, Exportify `.csv`, and Spotify GDPR `.json` imports.
-- **All 12 Themes:** All 6 animated live Canvas themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`) + 6 static dark themes.
+- **All 17 Themes:** All 11 animated live Canvas themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`, `Velvet Synthwave`, `Emerald Matrix`, `Crimson Eclipse`, `Glacial Prism`, `Golden Mirage`) + 6 static dark themes.
 
 ```powershell
 # Run Android unit tests and build APKs locally (requires JDK 21 & Android SDK 34)
@@ -77,7 +76,7 @@ A GitHub Actions workflow (`.github/workflows/android-apk.yml`) also builds and 
 PulsePlay also ships a standalone native **SwiftUI iOS** app (`iOS 16.0+`, `Swift 5.9`, `AVPlayer`, `MPNowPlayingInfoCenter`, on-device InnerTube resolver) that requires **no PC server and no `yt-dlp` binary**:
 
 - **Ad-Free On-Device Streaming & Background Audio:** Pure-Swift `YouTubeAudioResolver` queries InnerTube Search & multi-client Player (`IOS`, `ANDROID_VR`, `TVHTML5`) for native `AVPlayer` AAC/M4A & HLS streams with TTL caching, persistent video mapping, and next-2 queue prefetching. Supports background audio (`UIBackgroundModes: audio`), lock-screen artwork, Control Center scrubbing, and headphone unplug pause.
-- **Beat-Reactive UI & 12 Themes:** Native GPU-accelerated SwiftUI `TimelineView` + `Canvas` engine for all 6 animated live themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`) + 6 static dark themes, adaptive album-art accent glow, 72-bar deterministic heartbeat waveform scrubber, and 48-bar live spectrum visualizer.
+- **Beat-Reactive UI & 17 Themes:** Native GPU-accelerated SwiftUI `TimelineView` + `Canvas` engine for all 11 animated live themes (`Cosmic Drift`, `Aurora Borealis`, `Cyber Rain`, `Sakura Breeze`, `Solar Ember`, `Abyssal Biolume`, `Velvet Synthwave`, `Emerald Matrix`, `Crimson Eclipse`, `Glacial Prism`, `Golden Mirage`) + 6 static dark themes, adaptive album-art accent glow, 72-bar deterministic heartbeat waveform scrubber, and 48-bar live spectrum visualizer.
 - **Full Discovery & Zero-Premium Spotify Import:** Deezer home feed (Arab Trending, Global Charts, Top Mixes, Tri-Avatar Artist Radio Stations, Favorite Artists), debounced Search with YouTube fallback, Artist pages (`Fans also like`), Album pages, plus public Spotify URL, bulk track links, Exportify `.csv`, and Spotify GDPR `.json` imports via the iOS Files picker.
 
 ### Sideloading `PulsePlay-iOS.ipa`
@@ -99,7 +98,7 @@ A GitHub Actions macOS workflow (`.github/workflows/ios-ipa.yml`) runs `XCTest` 
 
 Open **[https://itx3010.github.io/PulsePlay/](https://itx3010.github.io/PulsePlay/)** in Safari on your iPhone, tap **Share (↑)** → **Add to Home Screen**, and launch **PulsePlay** full-screen with zero PC, zero sideloading, and zero 7-day expiration:
 
-- **100% Standalone in Safari:** Deezer catalog discovery (Arab + Global Home Feed, Search, Artist Profiles with *Fans Also Like*, Albums, Artist Radio), full-length native `<audio>` M4A streaming with iOS Lock Screen & Control Center (`MediaSession`), automatic YouTube IFrame + Deezer Preview fallback, all 12 themes (6 Live GPU Canvas + 6 Static), 72-bar heartbeat waveform scrubber, 48-bar beat visualizer, and local Spotify import (Exportify `.csv`, Spotify GDPR `.json`, Bulk Track Links).
+- **100% Standalone in Safari:** Deezer catalog discovery (Arab + Global Home Feed, Search, Artist Profiles with *Fans Also Like*, Albums, Artist Radio), full-length native `<audio>` M4A streaming with iOS Lock Screen & Control Center (`MediaSession`), automatic YouTube IFrame + Deezer Preview fallback, all 17 themes (11 Live GPU Canvas + 6 Static), 72-bar heartbeat waveform scrubber, 48-bar beat visualizer, and local Spotify import (Exportify `.csv`, Spotify GDPR `.json`, Bulk Track Links).
 - Deployed automatically to GitHub Pages via `.github/workflows/pages-pwa.yml`.
 
 ## How to Upload Your Spotify Playlists (Using Exportify — Free, No Premium Needed)

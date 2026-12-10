@@ -2,6 +2,7 @@
 
 mod audio;
 mod backup;
+mod bundled_deps;
 mod catalog;
 mod discord_rpc;
 mod downloads;
@@ -176,10 +177,23 @@ fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleI
             .await;
     });
 
-    let (media_tx, media_rx) = mpsc::channel();
-    let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray), media_tx);
-    let run_result = webview_host::run_webview_desktop(&root_dir, port, media_rx);
-    tray_handle.shutdown();
+    let webview_ready = bundled_deps::ensure_webview2_runtime(&root_dir).is_ok();
+    let fallback_to_gpui = if webview_ready {
+        let (media_tx, media_rx) = mpsc::channel();
+        let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray), media_tx);
+        let run_result = webview_host::run_webview_desktop(&root_dir, port, media_rx);
+        tray_handle.shutdown();
+        run_result.is_err()
+    } else {
+        true
+    };
+
+    if fallback_to_gpui {
+        let (media_tx, media_rx) = mpsc::channel();
+        let mut tray_handle = tray::start_gpui_tray(Arc::clone(&state.minimize_to_tray), media_tx);
+        ui::launch_gpui_desktop(Arc::clone(&state), Arc::clone(&rt), media_rx);
+        tray_handle.shutdown();
+    }
 
     let _ = stop_tx.send(());
     rt.block_on(async move {
@@ -189,11 +203,6 @@ fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleI
         owned_rt.shutdown_timeout(Duration::from_secs(2));
     }
     drop(single_guard);
-
-    if let Err(e) = run_result {
-        tray::show_error_box(&e);
-        std::process::exit(1);
-    }
 }
 
 fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {

@@ -33,7 +33,7 @@ gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "w
 
 [target.'cfg(windows)'.dependencies]
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
-wry = { version = "0.58", default-features = false }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -51,6 +51,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
+sha2 = "0.10"
 winresource = "0.1"
 
 [profile.release]

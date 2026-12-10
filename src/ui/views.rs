@@ -3234,9 +3234,13 @@ fn render_spotify_import_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp
 fn render_audio_and_tray_panel(app: &PulsePlayApp, cx: &mut Context<PulsePlayApp>) -> Div {
     let theme = app.theme;
     let yt_text = if app.yt_dlp_status.available {
-        format!("Ready · yt-dlp {}", app.yt_dlp_status.version)
+        if app.yt_dlp_status.bundled {
+            format!("Ready · built-in yt-dlp {}", app.yt_dlp_status.version)
+        } else {
+            format!("Ready · yt-dlp {}", app.yt_dlp_status.version)
+        }
     } else {
-        "yt-dlp not found on PATH — plays local music files & 30s previews".to_string()
+        "yt-dlp not found — plays local music files & 30s previews".to_string()
     };
 
     let audio_panel = div()

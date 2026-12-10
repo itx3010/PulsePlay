@@ -20,10 +20,13 @@ static) while storing all personal user data locally:
   (`src/webview_host.rs`) rendering the embedded original `web/*` UI served by the in-process
   loopback Axum server (`127.0.0.1:43821`, override via `PULSEPLAY_PORT`) with Win32
   Minimize-to-Tray, single-instance restore, and global hardware media keys (`src/tray.rs`).
-  Resolves audio from a local folder or InnerTube/`yt-dlp` (`src/audio.rs`), queries Deezer
-  catalog (`src/catalog.rs`), imports Spotify links/CSV/GDPR JSON/PKCE OAuth (`src/spotify.rs`),
-  and persists settings/playlists/caches in gitignored `data/` (`src/store.rs`,
-  `src/library_ops.rs`).
+  Resolves audio from a local folder or InnerTube/`yt-dlp` (`src/audio.rs`, automatically
+  extracting compile-time bundled `yt-dlp.exe` and the WebView2 Evergreen Bootstrapper from
+  `PulsePlay.exe` into `data/bin/` via `src/bundled_deps.rs` + `build.rs` with SHA-256 stamp
+  verification, sibling/PATH fallback, and GPUI fallback if WebView2 is unavailable offline),
+  queries Deezer catalog (`src/catalog.rs`), imports Spotify links/CSV/GDPR JSON/PKCE OAuth
+  (`src/spotify.rs`), and persists settings/playlists/caches in gitignored `data/`
+  (`src/store.rs`, `src/library_ops.rs`).
 - **Safari PWA (`pwa/`)** — zero-server static web app deployed to GitHub Pages
   (`.github/workflows/pages-pwa.yml`). Modular ES modules in `pwa/js/` (`app.js`, `audio.js`,
   `deezer.js`, `spotify.js`, `store.js`, `themes.js`), tested with Node's built-in test runner
@@ -101,6 +104,22 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-10** — Self-Contained Windows `PulsePlay.exe` Bundling (`feat/self-contained-windows-exe`):
+  added compile-time prerequisite bundling in `build.rs` (staging optional or required
+  `assets/vendor/yt-dlp.exe` and `assets/vendor/MicrosoftEdgeWebview2Setup.exe` — or
+  `PULSEPLAY_BUNDLE_YTDLP` / `PULSEPLAY_BUNDLE_WEBVIEW2_SETUP` — into `OUT_DIR` with SHA-256
+  stamps and `PULSEPLAY_REQUIRE_BUNDLED_DEPS=1` fail-closed CI guard, keeping `assets/vendor/`
+  gitignored); added `src/bundled_deps.rs` with serialized atomic extraction into `data/bin/`
+  (SHA-256 idempotency + corrupt/outdated auto-refresh), `yt-dlp` resolution precedence (bundled ->
+  sibling -> pre-extracted -> `PATH`), and silent WebView2 Evergreen Bootstrapper install
+  (`/silent /install`) when `wry::webview_version()` is missing; wired GPUI fallback in
+  `src/main.rs` if WebView2 cannot initialize offline, updated `src/audio.rs` (`YtDlpStatus.bundled`
+  and cached resolved executable path across `check_yt_dlp`, `extract_with_yt_dlp`, and
+  `search_tracks_yt_dlp`) + UI badges in `web/app.js` and `src/ui/views.rs`; updated
+  `.github/workflows/desktop-windows.yml` to download and verify (PE `MZ` magic + size) both
+  prerequisites before building the single-file MSVC `PulsePlay.exe`; updated `README.md` (including
+  17 themes parity across all platforms).
 
 - **2026-12-10** — Safari PWA Playback/Playlist Fixes & 5 New Animated Live Themes
   (`feat/safari-fixes-and-live-themes`): fixed Safari PWA playback timing (stopped
