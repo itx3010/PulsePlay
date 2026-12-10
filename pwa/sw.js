@@ -1,9 +1,10 @@
-const CACHE_NAME = "pulseplay-pwa-v12";
+const CACHE_NAME = "pulseplay-pwa-v13";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
   "./manifest.webmanifest",
+  "./js/stats.js",
   "./js/store.js",
   "./js/themes.js",
   "./js/deezer.js",

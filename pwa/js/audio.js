@@ -547,8 +547,55 @@ export class PlaybackController {
       this._updateMediaSessionPlaybackState("playing");
     }
     this._setState(patch);
+    this._tickListeningSession(clampedPos, isActivelyPlaying);
     this._updateMediaSessionPosition(forceMediaSession);
     this._checkSponsorSkip(clampedPos, dur);
+  }
+
+  _beginListeningSession(track) {
+    this._flushListeningSession(5);
+    if (!track || !track.title || !track.artist) {
+      this._statsSession = null;
+      return;
+    }
+    this._statsSession = {
+      sessionId: `pwa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      track: { ...track },
+      playedAtMs: Date.now(),
+      listenedSec: 0,
+      lastFlushedSec: 0,
+      lastPosSec: null
+    };
+  }
+
+  _tickListeningSession(posSec, isPlayingNow) {
+    const sess = this._statsSession;
+    if (!sess || !isPlayingNow) return;
+    if (!Number.isFinite(posSec) || posSec < 0) return;
+    if (sess.lastPosSec !== null) {
+      const delta = posSec - sess.lastPosSec;
+      if (delta > 0 && delta <= 2.5) {
+        sess.listenedSec += delta;
+      }
+    }
+    sess.lastPosSec = posSec;
+    if (sess.listenedSec >= 10 && (sess.lastFlushedSec === 0 || sess.listenedSec - sess.lastFlushedSec >= 20)) {
+      this._flushListeningSession(10);
+    }
+  }
+
+  _flushListeningSession(minSec = 10) {
+    const sess = this._statsSession;
+    if (!sess || !sess.track || !this.store?.recordListeningSession) return false;
+    const rounded = Math.floor(sess.listenedSec);
+    if (rounded < minSec || rounded <= sess.lastFlushedSec) return false;
+    sess.lastFlushedSec = rounded;
+    return this.store.recordListeningSession({
+      sessionId: sess.sessionId,
+      track: sess.track,
+      playedAtMs: sess.playedAtMs,
+      listenedSec: rounded
+    });
   }
 
   _startAudioTimePoll() {
@@ -770,6 +817,7 @@ export class PlaybackController {
     }
 
     this.store.recordPlay(track);
+    this._beginListeningSession(track);
     this._updateMediaSessionMeta(track);
 
     const upcoming = this.state.queue.slice(this.state.currentIndex + 1, this.state.currentIndex + 3);
@@ -1019,6 +1067,7 @@ export class PlaybackController {
           this._stopBeatLoop();
         }
         this._setState(patch);
+        this._tickListeningSession(pos, Boolean(this.state.isPlaying));
         this._updateMediaSessionPosition(false);
       } catch {}
     }, 300);
@@ -1048,6 +1097,8 @@ export class PlaybackController {
   }
 
   pause() {
+    this._flushListeningSession(10);
+    if (this._statsSession) this._statsSession.lastPosSec = null;
     this._stopBeatLoop();
     this._stopAudioTimePoll();
     this._clearYtStallTimer();
@@ -1101,6 +1152,7 @@ export class PlaybackController {
     const dur = this.state.durationSec || this._computeEffectiveDuration(this.audio?.duration);
     const clamped = Math.max(0, dur > 0 ? Math.min(seconds, dur) : seconds);
     if (!Number.isFinite(clamped)) return;
+    if (this._statsSession) this._statsSession.lastPosSec = clamped;
     if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
       try { this.ytPlayer.seekTo(clamped, true); } catch {}
       this._setState({ positionSec: clamped });
@@ -1391,6 +1443,8 @@ export class PlaybackController {
   }
 
   _handleTrackEnded() {
+    this._flushListeningSession(5);
+    this._statsSession = null;
     if (this.state.sleepTimerMode === "end-of-track") {
       this.pause();
       const cb = this._onSleepFinished;
@@ -1400,6 +1454,7 @@ export class PlaybackController {
       return;
     }
     if (this.state.repeatMode === "one") {
+      this._beginListeningSession(this.state.currentTrack);
       this.seek(0);
       this.resume();
     } else {

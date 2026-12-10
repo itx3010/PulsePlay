@@ -14,6 +14,7 @@ mod native_audio;
 mod server;
 mod sponsorblock;
 mod spotify;
+mod stats;
 mod store;
 mod tray;
 mod ui;

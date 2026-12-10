@@ -113,6 +113,10 @@ const state = {
     offlineBytes: 0,
     offlineBusyIds: new Set(),
     offlineActiveJobs: 0,
+    statsRange: 'week',
+    statsSummary: null,
+    statsLoading: false,
+    statsError: '',
 
     searchQuery: '',
     searchSource: '',
@@ -159,6 +163,7 @@ const sidebarPlaylists = document.getElementById('sidebar-playlists');
 const sidebarSuggestions = document.getElementById('sidebar-suggestions');
 const likedSubEl = document.getElementById('liked-sub');
 const downloadsSubEl = document.getElementById('downloads-sub');
+const statsSubEl = document.getElementById('stats-sub');
 const queueCountEl = document.getElementById('queue-count');
 const searchInput = document.getElementById('search-input');
 const waveCanvas = document.getElementById('wave-canvas');
@@ -1951,6 +1956,7 @@ async function playQueueIndex(index) {
         state.isResolving = false;
         updatePlayButtonUi();
         updateNowPlayingBar(track, activeBadge);
+        beginListeningSession(track);
         loadSponsorBlockForTrack(track, mySeq);
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
@@ -2277,6 +2283,16 @@ function renderSidebar() {
         downloadsSubEl.textContent = `Offline • ${dlCount} ${dlCount === 1 ? 'song' : 'songs'}${sizeTxt}${jobTxt}`;
     }
     document.getElementById('btn-nav-downloads')?.classList.toggle('active', state.view === 'downloads');
+    if (statsSubEl) {
+        const s = state.statsSummary;
+        if (s && s.totalPlays > 0) {
+            const label = s.timeframe === 'week' ? 'Week' : s.timeframe === 'month' ? 'Month' : 'All';
+            statsSubEl.textContent = `${label} • ${formatListeningTime(s.totalSeconds)}`;
+        } else {
+            statsSubEl.textContent = 'Local listening stats';
+        }
+    }
+    document.getElementById('btn-nav-stats')?.classList.toggle('active', state.view === 'stats');
     document.getElementById('btn-home-round').classList.toggle('active', state.view === 'home');
 
     sidebarPlaylists.textContent = '';
@@ -4651,6 +4667,690 @@ function renderDownloadsView() {
     viewRoot.appendChild(createTrackTable(tracks));
 }
 
+let activeListeningSession = null;
+
+function formatListeningTime(totalSeconds) {
+    const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    if (sec < 60) return `${sec}s`;
+    const mins = Math.floor(sec / 60);
+    if (mins < 60) return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+function formatPeakHour(hour) {
+    if (hour === null || hour === undefined || Number.isNaN(Number(hour))) return '—';
+    const h = ((Number(hour) % 24) + 24) % 24;
+    const suffix = h >= 12 ? 'PM' : 'AM';
+    const hr12 = h % 12 === 0 ? 12 : h % 12;
+    return `${hr12} ${suffix}`;
+}
+
+function flushListeningSession(minSec = 10, useKeepalive = false) {
+    const sess = activeListeningSession;
+    if (!sess || !sess.track || !sess.track.title || !sess.track.artist) return;
+    const rounded = Math.floor(sess.listenedSec);
+    if (rounded < minSec || rounded <= sess.lastFlushedSec) return;
+    sess.lastFlushedSec = rounded;
+    const payload = JSON.stringify({
+        track: sess.track,
+        listenedSec: rounded,
+        sessionId: sess.sessionId,
+        playedAtMs: sess.startedAtMs,
+    });
+    if (useKeepalive) {
+        fetch('/api/stats/record', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+            keepalive: true,
+        }).catch(() => {});
+        return;
+    }
+    api('/api/stats/record', { method: 'POST', body: payload })
+        .then(() => {
+            if (state.view === 'stats') refreshStatsSummary(state.statsRange, true);
+        })
+        .catch(() => {});
+}
+
+function beginListeningSession(track) {
+    flushListeningSession(5);
+    if (!track || !track.title || !track.artist) {
+        activeListeningSession = null;
+        return;
+    }
+    activeListeningSession = {
+        sessionId: `dsk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        track: { ...track },
+        startedAtMs: Date.now(),
+        listenedSec: 0,
+        lastFlushedSec: 0,
+        lastAudioTime: null,
+    };
+}
+
+function tickListeningSession(curSec) {
+    const sess = activeListeningSession;
+    if (!sess || audioEl.paused || state.isResolving) return;
+    if (!Number.isFinite(curSec) || curSec < 0) return;
+    if (sess.lastAudioTime !== null) {
+        const delta = curSec - sess.lastAudioTime;
+        if (delta > 0 && delta <= 2.5) {
+            sess.listenedSec += delta;
+        }
+    }
+    sess.lastAudioTime = curSec;
+    if (sess.listenedSec >= 10 && (sess.lastFlushedSec === 0 || sess.listenedSec - sess.lastFlushedSec >= 20)) {
+        flushListeningSession(10);
+    }
+}
+
+let statsReqSeq = 0;
+async function refreshStatsSummary(range = state.statsRange, silent = false) {
+    const targetRange = range === 'month' || range === 'all' ? range : 'week';
+    state.statsRange = targetRange;
+    const seq = ++statsReqSeq;
+    if (!silent) {
+        state.statsLoading = true;
+        state.statsError = '';
+        if (state.view === 'stats') renderView();
+    }
+    try {
+        const tzOffset = new Date().getTimezoneOffset();
+        const res = await api(`/api/stats?range=${encodeURIComponent(targetRange)}&tzOffset=${encodeURIComponent(String(tzOffset))}`);
+        if (seq !== statsReqSeq) return;
+        state.statsSummary = res.stats || null;
+        state.statsLoading = false;
+        state.statsError = '';
+        renderSidebar();
+        if (state.view === 'stats') renderView();
+    } catch (e) {
+        if (seq !== statsReqSeq) return;
+        state.statsLoading = false;
+        state.statsError = e?.message || 'Could not load listening stats.';
+        if (state.view === 'stats') renderView();
+    }
+}
+
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+}
+
+function fitCanvasText(ctx, text, maxWidth) {
+    const raw = String(text || '');
+    if (ctx.measureText(raw).width <= maxWidth) return raw;
+    let out = raw;
+    while (out.length > 1 && ctx.measureText(`${out}…`).width > maxWidth) {
+        out = out.slice(0, -1);
+    }
+    return `${out}…`;
+}
+
+function renderWrappedCanvasCard(canvas, summary) {
+    const w = 1080;
+    const h = 1350;
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+
+    const cs = getComputedStyle(document.documentElement);
+    const tok = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+    const bgOuter = tok('--bg-outer', '#090a0f');
+    const bgCard = tok('--bg-card', '#141722');
+    const bgElevated = tok('--bg-elevated', '#1c2130');
+    const stroke = tok('--stroke-strong', '#32394f');
+    const textPrimary = tok('--text-primary', '#f6f7fb');
+    const textSecondary = tok('--text-secondary', '#a2a8bc');
+    const textMuted = tok('--text-muted', '#6f768c');
+    const accent = tok('--accent', '#ff3d68');
+    const secondary = tok('--secondary', '#22f0c4');
+    const accentFg = tok('--accent-fg', '#ffffff');
+
+    const bgGrad = ctx.createLinearGradient(0, 0, w, h);
+    bgGrad.addColorStop(0, bgOuter);
+    bgGrad.addColorStop(1, bgCard);
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    const glowA = ctx.createRadialGradient(160, 140, 20, 160, 140, 560);
+    glowA.addColorStop(0, accent);
+    glowA.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = glowA;
+    ctx.fillRect(0, 0, w, h);
+    const glowB = ctx.createRadialGradient(w - 140, h - 180, 20, w - 140, h - 180, 520);
+    glowB.addColorStop(0, secondary);
+    glowB.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = glowB;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
+    const pad = 72;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(pad, 96);
+    ctx.lineTo(pad + 18, 96);
+    ctx.lineTo(pad + 28, 76);
+    ctx.lineTo(pad + 40, 114);
+    ctx.lineTo(pad + 50, 86);
+    ctx.lineTo(pad + 58, 96);
+    ctx.lineTo(pad + 78, 96);
+    ctx.stroke();
+
+    ctx.fillStyle = textPrimary;
+    ctx.font = '800 32px "Syne", "Plus Jakarta Sans", sans-serif';
+    ctx.fillText('PulsePlay', pad + 94, 106);
+
+    const rangeLabel = summary.timeframe === 'week' ? 'THIS WEEK' : summary.timeframe === 'month' ? 'THIS MONTH' : 'ALL TIME';
+    ctx.font = '700 20px "Plus Jakarta Sans", sans-serif';
+    const badgeW = ctx.measureText(rangeLabel).width + 40;
+    drawRoundedRectPath(ctx, w - pad - badgeW, 72, badgeW, 44, 22);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    ctx.fillStyle = accentFg;
+    ctx.textAlign = 'center';
+    ctx.fillText(rangeLabel, w - pad - badgeW / 2, 101);
+    ctx.textAlign = 'left';
+
+    ctx.fillStyle = textSecondary;
+    ctx.font = '700 22px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText('PULSE WRAPPED', pad, 178);
+
+    ctx.fillStyle = textPrimary;
+    ctx.font = '800 84px "Syne", "Plus Jakarta Sans", sans-serif';
+    ctx.fillText(formatListeningTime(summary.totalSeconds), pad, 268);
+
+    ctx.fillStyle = textSecondary;
+    ctx.font = '500 26px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText('total listening time on this device', pad, 310);
+
+    const kpis = [
+        { label: 'TRACKS PLAYED', value: String(summary.totalPlays) },
+        { label: 'STREAK', value: `${summary.currentStreakDays}d` },
+        { label: 'ARTISTS', value: String(summary.uniqueArtists) },
+        { label: 'PEAK HOUR', value: formatPeakHour(summary.peakHour) },
+    ];
+    const kpiGap = 20;
+    const kpiW = (w - pad * 2 - kpiGap * 3) / 4;
+    kpis.forEach((item, idx) => {
+        const kx = pad + idx * (kpiW + kpiGap);
+        const ky = 352;
+        drawRoundedRectPath(ctx, kx, ky, kpiW, 118, 20);
+        ctx.fillStyle = bgCard;
+        ctx.fill();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = textMuted;
+        ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
+        ctx.fillText(item.label, kx + 20, ky + 36);
+        ctx.fillStyle = idx === 1 ? accent : textPrimary;
+        ctx.font = '800 38px "Syne", "Plus Jakarta Sans", sans-serif';
+        ctx.fillText(item.value, kx + 20, ky + 88);
+    });
+
+    const chartY = 502;
+    const chartH = 170;
+    drawRoundedRectPath(ctx, pad, chartY, w - pad * 2, chartH, 22);
+    ctx.fillStyle = bgCard;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = textPrimary;
+    ctx.font = '700 22px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText('Listening Rhythm', pad + 26, chartY + 38);
+
+    const days = summary.dailyActivity || [];
+    const maxSec = Math.max(1, ...days.map((d) => Number(d.seconds) || 0));
+    const innerW = w - pad * 2 - 52;
+    const barGap = 10;
+    const barW = days.length > 0 ? Math.max(8, (innerW - barGap * (days.length - 1)) / days.length) : 20;
+    days.forEach((d, idx) => {
+        const bx = pad + 26 + idx * (barW + barGap);
+        const sec = Number(d.seconds) || 0;
+        const bh = sec > 0 ? Math.max(8, Math.round((sec / maxSec) * 86)) : 4;
+        const by = chartY + chartH - 28 - bh;
+        drawRoundedRectPath(ctx, bx, by, barW, bh, 6);
+        ctx.fillStyle = sec === maxSec && sec > 0 ? accent : sec > 0 ? secondary : bgElevated;
+        ctx.fill();
+    });
+
+    const colTop = 704;
+    const colGap = 24;
+    const colW = (w - pad * 2 - colGap) / 2;
+    const colH = 516;
+
+    const drawTopCard = (x, title, rows, isArtist) => {
+        drawRoundedRectPath(ctx, x, colTop, colW, colH, 22);
+        ctx.fillStyle = bgCard;
+        ctx.fill();
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = textPrimary;
+        ctx.font = '700 24px "Plus Jakarta Sans", sans-serif';
+        ctx.fillText(title, x + 28, colTop + 44);
+
+        const slice = rows.slice(0, 5);
+        slice.forEach((row, idx) => {
+            const ry = colTop + 90 + idx * 82;
+            ctx.fillStyle = idx === 0 ? accent : textMuted;
+            ctx.font = '800 24px "Syne", "Plus Jakarta Sans", sans-serif';
+            ctx.fillText(String(idx + 1), x + 28, ry + 26);
+
+            ctx.fillStyle = textPrimary;
+            ctx.font = '700 22px "Plus Jakarta Sans", sans-serif';
+            const primaryText = isArtist ? row.artist : row.title;
+            ctx.fillText(fitCanvasText(ctx, primaryText, colW - 110), x + 68, ry + 22);
+
+            ctx.fillStyle = textSecondary;
+            ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
+            const subText = isArtist
+                ? `${row.plays} ${row.plays === 1 ? 'play' : 'plays'} • ${formatListeningTime(row.seconds)}`
+                : `${row.artist} • ${row.plays} ${row.plays === 1 ? 'play' : 'plays'}`;
+            ctx.fillText(fitCanvasText(ctx, subText, colW - 110), x + 68, ry + 48);
+
+            if (isArtist) {
+                const trackW = colW - 96;
+                drawRoundedRectPath(ctx, x + 68, ry + 58, trackW, 6, 3);
+                ctx.fillStyle = bgElevated;
+                ctx.fill();
+                drawRoundedRectPath(ctx, x + 68, ry + 58, Math.max(10, (trackW * (row.sharePct || 0)) / 100), 6, 3);
+                ctx.fillStyle = idx === 0 ? accent : secondary;
+                ctx.fill();
+            }
+        });
+    };
+
+    drawTopCard(pad, 'Top Artists', summary.topArtists || [], true);
+    drawTopCard(pad + colW + colGap, 'Top Tracks', summary.topTracks || [], false);
+
+    ctx.fillStyle = textMuted;
+    ctx.font = '600 20px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText('100% Local • Private on your device', pad, h - 54);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = textSecondary;
+    ctx.fillText(`PulsePlay v${state.appVersion || '1.2.0'}`, w - pad, h - 54);
+    ctx.textAlign = 'left';
+    return true;
+}
+
+function exportWrappedShareCardPng(summary) {
+    if (!summary || summary.totalPlays === 0) {
+        toast('Listen to a song first to generate your Pulse Wrapped card.', true);
+        return;
+    }
+    const canvas = document.createElement('canvas');
+    if (!renderWrappedCanvasCard(canvas, summary)) {
+        toast('Canvas export is not available in this window.', true);
+        return;
+    }
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pulseplay-wrapped-${summary.timeframe || 'week'}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`Saved Pulse Wrapped (${summary.timeframe}) PNG share card.`);
+}
+
+function renderStatsView() {
+    const summary = state.statsSummary;
+    const range = state.statsRange || 'week';
+    const shell = el('div', { className: 'wrapped-shell' });
+
+    const rangeDefs = [
+        { id: 'week', label: 'This Week' },
+        { id: 'month', label: 'This Month' },
+        { id: 'all', label: 'All Time' },
+    ];
+    const rangeGroup = el(
+        'div',
+        { className: 'wrapped-range-group', role: 'tablist', 'aria-label': 'Listening stats timeframe' },
+        ...rangeDefs.map((item) =>
+            el('button', {
+                className: `wrapped-range-btn${range === item.id ? ' active' : ''}`,
+                type: 'button',
+                role: 'tab',
+                'aria-selected': range === item.id ? 'true' : 'false',
+                text: item.label,
+                onclick: () => {
+                    if (state.statsRange !== item.id) {
+                        refreshStatsSummary(item.id, false);
+                    }
+                },
+            })
+        )
+    );
+
+    const exportBtn = el('button', {
+        className: 'btn primary',
+        type: 'button',
+        text: 'Export Share Card',
+        disabled: !summary || summary.totalPlays === 0 ? 'true' : null,
+        onclick: () => exportWrappedShareCardPng(summary),
+    });
+
+    shell.appendChild(
+        el(
+            'div',
+            { className: 'wrapped-header' },
+            el(
+                'div',
+                { className: 'wrapped-heading-group' },
+                el('div', { className: 'wrapped-kicker', text: 'Local Listening Stats' }),
+                el('h1', { className: 'wrapped-title', text: 'Pulse Wrapped' }),
+                el('div', { className: 'wrapped-sub', text: '100% private • Tracked and stored strictly on this PC' })
+            ),
+            el('div', { className: 'wrapped-controls' }, rangeGroup, exportBtn)
+        )
+    );
+
+    if (state.statsLoading && !summary) {
+        shell.appendChild(
+            el(
+                'div',
+                { className: 'empty-card' },
+                el('h3', { text: 'Loading your listening stats...' }),
+                el('p', { text: 'Crunching plays, listening minutes, and daily streaks locally.' })
+            )
+        );
+        viewRoot.appendChild(shell);
+        return;
+    }
+
+    if (state.statsError) {
+        shell.appendChild(
+            el(
+                'div',
+                { className: 'empty-card' },
+                el('h3', { text: 'Could not load Pulse Wrapped' }),
+                el('p', { text: state.statsError }),
+                el('button', {
+                    className: 'btn primary',
+                    type: 'button',
+                    text: 'Retry',
+                    onclick: () => refreshStatsSummary(range, false),
+                })
+            )
+        );
+        viewRoot.appendChild(shell);
+        return;
+    }
+
+    if (!summary || summary.totalPlays === 0) {
+        const hasOtherEvents = summary && summary.totalEvents > 0 && range !== 'all';
+        shell.appendChild(
+            el(
+                'div',
+                { className: 'empty-card' },
+                el('h3', {
+                    text: hasOtherEvents
+                        ? 'No plays recorded in this timeframe'
+                        : 'Your Pulse Wrapped starts with your next song',
+                }),
+                el('p', {
+                    text: hasOtherEvents
+                        ? 'Switch to All Time to see your earlier listening history, or queue a track now.'
+                        : 'Play any track for at least 10 seconds to record plays, listening minutes, streaks, and top artists locally.',
+                }),
+                el('button', {
+                    className: 'btn primary',
+                    type: 'button',
+                    text: hasOtherEvents ? 'View All Time' : 'Browse Home',
+                    onclick: () => {
+                        if (hasOtherEvents) refreshStatsSummary('all', false);
+                        else navigate('home');
+                    },
+                })
+            )
+        );
+        viewRoot.appendChild(shell);
+        return;
+    }
+
+    const avgSec = summary.totalPlays > 0 ? Math.round(summary.totalSeconds / summary.totalPlays) : 0;
+    shell.appendChild(
+        el(
+            'div',
+            { className: 'wrapped-kpi-grid' },
+            el(
+                'div',
+                { className: 'wrapped-kpi accent' },
+                el('span', { className: 'wrapped-kpi-label', text: 'Listening Time' }),
+                el('span', { className: 'wrapped-kpi-value', text: formatListeningTime(summary.totalSeconds) }),
+                el('span', { className: 'wrapped-kpi-foot', text: `Avg ${formatListeningTime(avgSec)} per play` })
+            ),
+            el(
+                'div',
+                { className: 'wrapped-kpi' },
+                el('span', { className: 'wrapped-kpi-label', text: 'Tracks Played' }),
+                el('span', { className: 'wrapped-kpi-value', text: String(summary.totalPlays) }),
+                el('span', {
+                    className: 'wrapped-kpi-foot',
+                    text: `${summary.uniqueTracks} unique ${summary.uniqueTracks === 1 ? 'track' : 'tracks'}`,
+                })
+            ),
+            el(
+                'div',
+                { className: 'wrapped-kpi' },
+                el('span', { className: 'wrapped-kpi-label', text: 'Listening Streak' }),
+                el('span', {
+                    className: 'wrapped-kpi-value',
+                    text: `${summary.currentStreakDays} ${summary.currentStreakDays === 1 ? 'day' : 'days'}`,
+                }),
+                el('span', {
+                    className: 'wrapped-kpi-foot',
+                    text: `Best streak: ${summary.longestStreakDays} ${summary.longestStreakDays === 1 ? 'day' : 'days'}`,
+                })
+            ),
+            el(
+                'div',
+                { className: 'wrapped-kpi' },
+                el('span', { className: 'wrapped-kpi-label', text: 'Unique Artists' }),
+                el('span', { className: 'wrapped-kpi-value', text: String(summary.uniqueArtists) }),
+                el('span', { className: 'wrapped-kpi-foot', text: `Peak hour: ${formatPeakHour(summary.peakHour)}` })
+            )
+        )
+    );
+
+    const daily = summary.dailyActivity || [];
+    const maxDaySec = Math.max(1, ...daily.map((d) => Number(d.seconds) || 0));
+    const barsEl = el('div', { className: 'wrapped-bars' });
+    daily.forEach((d, idx) => {
+        const sec = Number(d.seconds) || 0;
+        const pct = sec > 0 ? Math.max(7, Math.round((sec / maxDaySec) * 100)) : 0;
+        const isPeak = sec > 0 && sec === maxDaySec;
+        const showLabel = daily.length <= 7 || idx % 2 === 0 || idx === daily.length - 1;
+        barsEl.appendChild(
+            el(
+                'div',
+                {
+                    className: `wrapped-bar-col${isPeak ? ' peak' : ''}${sec === 0 ? ' empty' : ''}`,
+                    title: `${d.dayKey}: ${formatListeningTime(sec)} (${d.plays} ${d.plays === 1 ? 'play' : 'plays'})`,
+                },
+                el(
+                    'div',
+                    { className: 'wrapped-bar-track' },
+                    el('div', { className: 'wrapped-bar-fill', style: `height:${pct}%` })
+                ),
+                el('span', { className: 'wrapped-bar-label', text: showLabel ? d.label : '' })
+            )
+        );
+    });
+
+    shell.appendChild(
+        el(
+            'div',
+            { className: 'wrapped-chart-card' },
+            el(
+                'div',
+                { className: 'wrapped-card-head' },
+                el('h2', { className: 'wrapped-card-title', text: 'Listening Rhythm' }),
+                el('span', {
+                    className: 'wrapped-card-meta',
+                    text: `Last ${daily.length} days • Peak hour ${formatPeakHour(summary.peakHour)}`,
+                })
+            ),
+            barsEl
+        )
+    );
+
+    const artistRows = (summary.topArtists || []).map((a, idx) => {
+        const art = el('span', { className: 'wrapped-rank-art round' });
+        if (a.image) art.appendChild(el('img', { src: a.image, alt: '', loading: 'lazy' }));
+        else art.textContent = (a.artist || '?').slice(0, 2).toUpperCase();
+        return el(
+            'button',
+            {
+                className: 'wrapped-rank-row',
+                type: 'button',
+                title: `Open ${a.artist}`,
+                onclick: () => openArtistPage({ id: a.artistId || '', name: a.artist }),
+            },
+            el('span', { className: 'wrapped-rank-num', text: String(idx + 1) }),
+            art,
+            el(
+                'span',
+                { className: 'wrapped-rank-info' },
+                el('span', { className: 'wrapped-rank-name', text: a.artist }),
+                el(
+                    'span',
+                    { className: 'wrapped-share-track' },
+                    el('span', { className: 'wrapped-share-fill', style: `width:${Math.max(4, a.sharePct || 0)}%` })
+                )
+            ),
+            el(
+                'span',
+                { className: 'wrapped-rank-metric' },
+                el('span', { className: 'wrapped-rank-primary', text: formatListeningTime(a.seconds) }),
+                el('span', {
+                    className: 'wrapped-rank-secondary',
+                    text: `${a.plays} ${a.plays === 1 ? 'play' : 'plays'} • ${a.sharePct}%`,
+                })
+            )
+        );
+    });
+
+    const playableTopTracks = (summary.topTracks || []).map((t) => ({
+        id: t.trackId,
+        title: t.title,
+        artist: t.artist,
+        artistId: t.artistId || '',
+        album: t.album || '',
+        image: t.image || '',
+    }));
+
+    const trackRows = (summary.topTracks || []).map((t, idx) => {
+        const art = el('span', { className: 'wrapped-rank-art' });
+        if (t.image) art.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy' }));
+        else art.textContent = (t.title || '?').slice(0, 2).toUpperCase();
+        return el(
+            'button',
+            {
+                className: 'wrapped-rank-row',
+                type: 'button',
+                title: `Play ${t.title}`,
+                onclick: () => playTrackList(playableTopTracks, idx),
+            },
+            el('span', { className: 'wrapped-rank-num', text: String(idx + 1) }),
+            art,
+            el(
+                'span',
+                { className: 'wrapped-rank-info' },
+                el('span', { className: 'wrapped-rank-name', text: t.title }),
+                el('span', { className: 'wrapped-rank-sub', text: t.artist })
+            ),
+            el(
+                'span',
+                { className: 'wrapped-rank-metric' },
+                el('span', {
+                    className: 'wrapped-rank-primary',
+                    text: `${t.plays} ${t.plays === 1 ? 'play' : 'plays'}`,
+                }),
+                el('span', { className: 'wrapped-rank-secondary', text: formatListeningTime(t.seconds) })
+            )
+        );
+    });
+
+    shell.appendChild(
+        el(
+            'div',
+            { className: 'wrapped-columns' },
+            el(
+                'section',
+                { className: 'wrapped-list-section' },
+                el(
+                    'div',
+                    { className: 'wrapped-card-head' },
+                    el('h2', { className: 'wrapped-card-title', text: 'Top Artists' }),
+                    el('span', { className: 'wrapped-card-meta', text: `${artistRows.length} ranked` })
+                ),
+                el('div', { className: 'wrapped-rank-list' }, ...artistRows)
+            ),
+            el(
+                'section',
+                { className: 'wrapped-list-section' },
+                el(
+                    'div',
+                    { className: 'wrapped-card-head' },
+                    el('h2', { className: 'wrapped-card-title', text: 'Top Tracks' }),
+                    el('span', { className: 'wrapped-card-meta', text: 'Click any track to play' })
+                ),
+                el('div', { className: 'wrapped-rank-list' }, ...trackRows)
+            )
+        )
+    );
+
+    shell.appendChild(
+        el(
+            'div',
+            { className: 'wrapped-footer-row' },
+            el('span', {
+                className: 'wrapped-privacy-note',
+                text: `${summary.totalEvents} local play events stored in data/listening-stats.json`,
+            }),
+            el('button', {
+                className: 'btn danger',
+                type: 'button',
+                text: 'Reset Stats',
+                onclick: async () => {
+                    if (!window.confirm('Clear all local listening stats and streaks? This cannot be undone.')) return;
+                    try {
+                        await api('/api/stats/clear', { method: 'POST' });
+                        activeListeningSession = null;
+                        await refreshStatsSummary(range, false);
+                        toast('Cleared local listening stats.');
+                    } catch (e) {
+                        toast(e?.message || 'Could not clear listening stats.', true);
+                    }
+                },
+            })
+        )
+    );
+
+    viewRoot.appendChild(shell);
+}
+
 function renderView() {
     viewRoot.textContent = '';
     viewRoot.classList.remove('view-enter');
@@ -4667,6 +5367,8 @@ function renderView() {
         });
     } else if (state.view === 'downloads') {
         renderDownloadsView();
+    } else if (state.view === 'stats') {
+        renderStatsView();
     } else if (state.view === 'playlist') {
         renderPlaylistView((state.library.playlists || []).find((p) => p.id === state.activePlaylistId));
     } else if (state.view === 'artist') renderArtistView();
@@ -4765,6 +5467,11 @@ document.getElementById('btn-nav-liked').addEventListener('click', () => navigat
 document.getElementById('btn-nav-downloads')?.addEventListener('click', () => {
     navigate('downloads');
     refreshDownloadsState();
+});
+document.getElementById('btn-nav-stats')?.addEventListener('click', () => {
+    flushListeningSession(5);
+    navigate('stats');
+    refreshStatsSummary(state.statsRange, false);
 });
 document.getElementById('btn-topbar-import').addEventListener('click', () => navigate('import'));
 document.getElementById('btn-lib-create').addEventListener('click', openCreatePlaylistModal);
@@ -5171,11 +5878,14 @@ audioEl.addEventListener('play', () => {
 });
 audioEl.addEventListener('pause', () => {
     cancelCrossfade(true);
+    flushListeningSession(10);
+    if (activeListeningSession) activeListeningSession.lastAudioTime = null;
     updatePlayButtonUi();
     syncEqualizerState();
     schedulePresenceSync(true);
 });
 audioEl.addEventListener('seeked', () => {
+    if (activeListeningSession) activeListeningSession.lastAudioTime = audioEl.currentTime || 0;
     schedulePresenceSync(false);
 });
 audioEl.addEventListener('loadedmetadata', () => {
@@ -5186,6 +5896,8 @@ audioEl.addEventListener('loadedmetadata', () => {
 });
 audioEl.addEventListener('ended', () => {
     cancelCrossfade(true);
+    flushListeningSession(5);
+    activeListeningSession = null;
     if (state.sleepTimerMode === 'end-of-track') {
         setSleepTimer('off', 0, true);
         audioEl.pause();
@@ -5210,6 +5922,7 @@ audioEl.addEventListener('error', () => {
 audioEl.addEventListener('timeupdate', () => {
     const cur = audioEl.currentTime || 0;
     const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+    tickListeningSession(cur);
     timeCurEl.textContent = formatMs(cur * 1000);
     timeDurEl.textContent = formatMs(dur * 1000);
     if (dur > 0) {
@@ -5331,6 +6044,7 @@ async function bootstrap() {
         renderRightNowPlaying();
         renderView();
         loadDiscover();
+        refreshStatsSummary(state.statsRange, true);
         fetchUpdateStatus(true);
         setTimeout(() => fetchUpdateStatus(true), 6500);
         if (!state.settings.onboardingComplete && (state.library.playlists?.length || 0) === 0 && (state.library.likedTracks?.length || 0) === 0) {
@@ -5340,5 +6054,9 @@ async function bootstrap() {
         toast(`Failed to load PulsePlay: ${e.message}`, true);
     }
 }
+
+window.addEventListener('pagehide', () => {
+    flushListeningSession(5, true);
+});
 
 bootstrap();
