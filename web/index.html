@@ -244,6 +244,17 @@
                     <line x1="4" y1="14" x2="11.5" y2="14" />
                 </svg>
             </button>
+            <button class="icon-btn audio-ctl-btn" id="btn-audio-controls" type="button" title="Equalizer, Crossfade &amp; Sleep Timer (E)" aria-haspopup="dialog" aria-expanded="false">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                    <line x1="5" y1="4" x2="5" y2="16" />
+                    <circle cx="5" cy="8" r="1.8" fill="currentColor" stroke="none" />
+                    <line x1="10" y1="4" x2="10" y2="16" />
+                    <circle cx="10" cy="13" r="1.8" fill="currentColor" stroke="none" />
+                    <line x1="15" y1="4" x2="15" y2="16" />
+                    <circle cx="15" cy="7" r="1.8" fill="currentColor" stroke="none" />
+                </svg>
+                <span class="sleep-badge hidden" id="sleep-timer-badge"></span>
+            </button>
             <button class="icon-btn" id="btn-mute" type="button" title="Mute / Unmute (M)">
                 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
                     <path d="M3.5 8H6.5L11 4.5V15.5L6.5 12H3.5V8Z" />
@@ -344,6 +355,7 @@
         </div>
     </div>
 
+    <div class="audio-popover hidden" id="audio-popover" role="dialog" aria-label="Audio controls"></div>
     <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     <audio id="audio-el" preload="auto"></audio>
     <script type="module" src="/app.js"></script>

@@ -95,6 +95,20 @@ pub struct Library {
     pub last_synced_at: Option<String>,
 }
 
+pub const EQ_BAND_COUNT: usize = 10;
+pub const EQ_MIN_DB: f64 = -12.0;
+pub const EQ_MAX_DB: f64 = 12.0;
+pub const MAX_CROSSFADE_SEC: u8 = 12;
+pub const ALLOWED_EQ_PRESETS: &[&str] = &[
+    "flat",
+    "bass-boost",
+    "vocal",
+    "electronic",
+    "acoustic",
+    "late-night",
+    "custom",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -116,6 +130,14 @@ pub struct Settings {
     pub favorite_artists: Vec<String>,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands: Vec<f64>,
+    #[serde(default)]
+    pub crossfade_sec: u8,
 }
 
 fn default_true() -> bool {
@@ -130,6 +152,33 @@ fn default_volume() -> f64 {
     0.85
 }
 
+fn default_eq_preset() -> String {
+    "flat".to_string()
+}
+
+pub fn default_eq_bands() -> Vec<f64> {
+    vec![0.0; EQ_BAND_COUNT]
+}
+
+pub fn is_valid_eq_preset(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    ALLOWED_EQ_PRESETS.iter().any(|p| *p == trimmed)
+}
+
+pub fn sanitize_eq_bands(bands: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(EQ_BAND_COUNT);
+    for i in 0..EQ_BAND_COUNT {
+        let val = bands.get(i).copied().unwrap_or(0.0);
+        let clamped = if val.is_finite() {
+            (val.clamp(EQ_MIN_DB, EQ_MAX_DB) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        out.push(clamped);
+    }
+    out
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -142,6 +191,10 @@ impl Default for Settings {
             favorite_genres: Vec::new(),
             favorite_artists: Vec::new(),
             minimize_to_tray: true,
+            eq_enabled: false,
+            eq_preset: default_eq_preset(),
+            eq_bands: default_eq_bands(),
+            crossfade_sec: 0,
         }
     }
 }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { PulseStore } from "../js/store.js";
+import { PulseStore, EQ_PRESETS, sanitizeEqBands, sanitizeEqPreset } from "../js/store.js";
 import { parseLrc, findActiveLyricIndex } from "../js/lyrics.js";
 import {
   PULSE_THEMES,
@@ -382,4 +382,55 @@ test("parseLrc parses multi-timestamp LRC lines and findActiveLyricIndex tracks 
   assert.equal(findActiveLyricIndex(lines, 2000), 0);
   assert.equal(findActiveLyricIndex(lines, 15000), 1);
   assert.equal(findActiveLyricIndex(lines, 25000), 2);
+});
+
+test("PulseStore persists sanitized 10-band EQ settings and PlaybackController handles sleep timer modes", async () => {
+  const storage = makeMemoryStorage();
+  const store = new PulseStore(storage);
+  assert.equal(sanitizeEqPreset("BASS-BOOST"), "bass-boost");
+  assert.equal(sanitizeEqPreset("unknown"), "flat");
+  assert.deepEqual(sanitizeEqBands([20, -20, Number.NaN, 3.25]), [12, -12, 0, 3.3, 0, 0, 0, 0, 0, 0]);
+
+  store.updateSettings({ eqEnabled: true, eqPreset: "bass-boost", eqBands: EQ_PRESETS["bass-boost"] });
+  const reloaded = new PulseStore(storage);
+  assert.equal(reloaded.settings.eqEnabled, true);
+  assert.equal(reloaded.settings.eqPreset, "bass-boost");
+  assert.equal(reloaded.settings.eqBands.length, 10);
+
+  let pausedCount = 0;
+  const mockAudio = makeMockAudio();
+  mockAudio.volume = 1;
+  mockAudio.pause = () => { pausedCount++; };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack(t) {
+      return { mode: "audio", videoId: "vid12345678", url: `https://example.com/${t.id}.m4a`, bitrateKbps: 128, durationSec: 180 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const t1 = { id: "dz_1", title: "First", artist: "Artist", durationMs: 180000 };
+  const t2 = { id: "dz_2", title: "Second", artist: "Artist", durationMs: 180000 };
+  await controller.playTrack(t1, [t1, t2]);
+
+  let endedReason = "";
+  controller.setSleepTimer("end-of-track", 0, (reason) => { endedReason = reason; });
+  assert.equal(controller.state.sleepTimerMode, "end-of-track");
+  mockAudio.dispatch("ended");
+  assert.equal(endedReason, "end-of-track");
+  assert.equal(controller.state.sleepTimerMode, "off");
+  assert.equal(controller.state.currentIndex, 0);
+  assert.ok(pausedCount >= 1);
+
+  let timedReason = "";
+  const t0 = 1_700_000_000_000;
+  controller.setSleepTimer("timed", 1, (reason) => { timedReason = reason; }, t0);
+  assert.equal(controller.state.sleepTimerMode, "timed");
+  controller.tickSleepTimer(t0 + 57_500);
+  assert.ok(mockAudio.volume < 0.6 && mockAudio.volume > 0.3);
+  const fired = controller.tickSleepTimer(t0 + 60_500);
+  assert.equal(fired, true);
+  assert.equal(timedReason, "timed");
+  assert.equal(controller.state.sleepTimerMode, "off");
+  assert.equal(mockAudio.volume, 1);
+  controller.clearSleepTimer();
 });

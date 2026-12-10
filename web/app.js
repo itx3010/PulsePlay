@@ -1,4 +1,11 @@
-import { PulseEngine, ThemeBackdrop, attachTapRipple, extractAlbumAccentRgb } from './pulse-engine.js';
+import {
+    PulseEngine,
+    ThemeBackdrop,
+    attachTapRipple,
+    extractAlbumAccentRgb,
+    EQ_FREQUENCIES,
+    EQ_PRESETS,
+} from './pulse-engine.js';
 
 const THEMES = [
     { id: 'cosmic-drift', name: 'Cosmic Drift', sub: 'Stars & asteroids', color: '#8b7dff', rgb: '139, 125, 255', live: true },
@@ -49,7 +56,16 @@ const state = {
         onboardingComplete: false,
         favoriteGenres: [],
         favoriteArtists: [],
+        eqEnabled: false,
+        eqPreset: 'flat',
+        eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        crossfadeSec: 0,
     },
+    audioPopoverOpen: false,
+    sleepTimerMode: 'off',
+    sleepTimerEndsAt: 0,
+    crossfadeActive: false,
+    crossfadeFadeInNext: false,
     obStep: 0,
     obSelectedGenres: new Set(),
     obSelectedArtists: new Set(),
@@ -139,6 +155,358 @@ const pvIconPlay = document.getElementById('pv-icon-play');
 const pvIconPause = document.getElementById('pv-icon-pause');
 const pvIconSpinner = document.getElementById('pv-icon-spinner');
 const toastStack = document.getElementById('toast-stack');
+const audioPopoverEl = document.getElementById('audio-popover');
+const btnAudioControls = document.getElementById('btn-audio-controls');
+const sleepTimerBadge = document.getElementById('sleep-timer-badge');
+
+const EQ_FREQ_LABELS = ['32', '64', '125', '250', '500', '1K', '2K', '4K', '8K', '16K'];
+const EQ_PRESET_LIST = [
+    { id: 'flat', label: 'Flat' },
+    { id: 'bass-boost', label: 'Bass Boost' },
+    { id: 'vocal', label: 'Vocal' },
+    { id: 'electronic', label: 'Electronic' },
+    { id: 'acoustic', label: 'Acoustic' },
+    { id: 'late-night', label: 'Late Night' },
+];
+const SLEEP_OPTIONS = [
+    { id: 'off', label: 'Off', minutes: 0 },
+    { id: '15', label: '15m', minutes: 15 },
+    { id: '30', label: '30m', minutes: 30 },
+    { id: '45', label: '45m', minutes: 45 },
+    { id: '60', label: '60m', minutes: 60 },
+    { id: 'end-of-track', label: 'End of Track', minutes: 0 },
+];
+
+let eqSaveTimer = null;
+let crossfadeTimer = null;
+let sleepTimerInterval = null;
+let sleepFadeStarted = false;
+
+function formatDbLabel(val) {
+    const num = Number(val) || 0;
+    const rounded = Math.round(num * 10) / 10;
+    if (rounded > 0) return `+${rounded.toFixed(1)}`;
+    return rounded.toFixed(1);
+}
+
+function formatCountdown(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function normalizedEqBands(bands) {
+    const out = [];
+    for (let i = 0; i < EQ_FREQUENCIES.length; i++) {
+        const v = Number(Array.isArray(bands) ? bands[i] : 0);
+        out.push(Number.isFinite(v) ? Math.max(-12, Math.min(12, Math.round(v * 10) / 10)) : 0);
+    }
+    return out;
+}
+
+function updateAudioControlsIndicator() {
+    const active =
+        Boolean(state.settings.eqEnabled) ||
+        Number(state.settings.crossfadeSec || 0) > 0 ||
+        state.sleepTimerMode !== 'off';
+    btnAudioControls?.classList.toggle('active', active);
+    btnAudioControls?.setAttribute('aria-expanded', String(state.audioPopoverOpen));
+}
+
+function updateSleepTimerUi() {
+    if (!sleepTimerBadge) return;
+    let badgeText = '';
+    let detailText = 'Off';
+    if (state.sleepTimerMode === 'end-of-track') {
+        badgeText = 'End';
+        detailText = 'Stops after current song';
+    } else if (state.sleepTimerMode === 'timed' && state.sleepTimerEndsAt > Date.now()) {
+        const rem = state.sleepTimerEndsAt - Date.now();
+        badgeText = formatCountdown(rem);
+        detailText = `${badgeText} remaining`;
+    }
+    sleepTimerBadge.textContent = badgeText;
+    sleepTimerBadge.classList.toggle('hidden', !badgeText);
+    const popCountdown = document.getElementById('audio-pop-sleep-val');
+    if (popCountdown) {
+        popCountdown.textContent = detailText;
+        popCountdown.classList.toggle('active', state.sleepTimerMode !== 'off');
+    }
+    const viewCountdown = document.getElementById('view-sleep-val');
+    if (viewCountdown) {
+        viewCountdown.textContent = detailText;
+        viewCountdown.classList.toggle('active', state.sleepTimerMode !== 'off');
+    }
+    updateAudioControlsIndicator();
+}
+
+function setSleepTimer(optionId, minutes = 0, silent = false) {
+    if (sleepTimerInterval) {
+        clearInterval(sleepTimerInterval);
+        sleepTimerInterval = null;
+    }
+    if (sleepFadeStarted) {
+        sleepFadeStarted = false;
+        if (!state.crossfadeActive) pulseEngine.resetGain(1);
+    }
+    if (optionId === 'off') {
+        state.sleepTimerMode = 'off';
+        state.sleepTimerEndsAt = 0;
+        updateSleepTimerUi();
+        if (state.audioPopoverOpen) renderAudioPopover();
+        if (!silent) toast('Sleep timer turned off.');
+        return;
+    }
+    if (optionId === 'end-of-track') {
+        state.sleepTimerMode = 'end-of-track';
+        state.sleepTimerEndsAt = 0;
+        updateSleepTimerUi();
+        if (state.audioPopoverOpen) renderAudioPopover();
+        if (!silent) toast('Sleep timer set for end of track.');
+        return;
+    }
+    const mins = Math.max(1, Number(minutes) || 0);
+    state.sleepTimerMode = 'timed';
+    state.sleepTimerEndsAt = Date.now() + mins * 60 * 1000;
+    sleepTimerInterval = setInterval(() => {
+        const remMs = state.sleepTimerEndsAt - Date.now();
+        if (remMs <= 0) {
+            clearInterval(sleepTimerInterval);
+            sleepTimerInterval = null;
+            sleepFadeStarted = false;
+            state.sleepTimerMode = 'off';
+            state.sleepTimerEndsAt = 0;
+            audioEl.pause();
+            pulseEngine.resetGain(1);
+            updateSleepTimerUi();
+            if (state.audioPopoverOpen) renderAudioPopover();
+            if (state.view === 'themes') renderView();
+            toast('Sleep timer finished — playback paused.');
+            return;
+        }
+        if (remMs <= 6000 && !sleepFadeStarted && !audioEl.paused) {
+            sleepFadeStarted = true;
+            pulseEngine.ensureAudioGraph();
+            pulseEngine.rampGain(0.02, remMs / 1000);
+        }
+        updateSleepTimerUi();
+    }, 1000);
+    updateSleepTimerUi();
+    if (state.audioPopoverOpen) renderAudioPopover();
+    if (!silent) toast(`Sleep timer set for ${mins} minutes.`);
+}
+
+function cancelCrossfade(restoreGain = true) {
+    if (crossfadeTimer) {
+        clearTimeout(crossfadeTimer);
+        crossfadeTimer = null;
+    }
+    state.crossfadeActive = false;
+    if (restoreGain) {
+        pulseEngine.resetGain(1);
+        audioEl.volume = state.isMuted ? 0 : state.settings.volume;
+    }
+}
+
+function hasNextTrackForCrossfade() {
+    if (state.queue.length === 0) return false;
+    if (state.repeat) return true;
+    if (state.shuffle && state.queue.length > 1) return true;
+    return state.queueIndex + 1 < state.queue.length;
+}
+
+function applyEqToEngine() {
+    state.settings.eqBands = normalizedEqBands(state.settings.eqBands);
+    pulseEngine.setEq(state.settings.eqEnabled, state.settings.eqBands);
+    updateAudioControlsIndicator();
+}
+
+function persistAudioSettings(immediate = false) {
+    const payload = {
+        eqEnabled: Boolean(state.settings.eqEnabled),
+        eqPreset: state.settings.eqPreset || 'flat',
+        eqBands: normalizedEqBands(state.settings.eqBands),
+        crossfadeSec: Math.max(0, Math.min(12, Number(state.settings.crossfadeSec) || 0)),
+    };
+    clearTimeout(eqSaveTimer);
+    const send = () => {
+        api('/api/settings', { method: 'POST', body: JSON.stringify(payload) })
+            .then((res) => {
+                if (res?.settings) state.settings = { ...state.settings, ...res.settings };
+            })
+            .catch(() => {});
+    };
+    if (immediate) send();
+    else eqSaveTimer = setTimeout(send, 220);
+}
+
+function selectEqPreset(presetId) {
+    const presetBands = EQ_PRESETS[presetId] || EQ_PRESETS.flat;
+    state.settings.eqPreset = presetId;
+    state.settings.eqBands = presetBands.slice();
+    if (presetId !== 'flat') state.settings.eqEnabled = true;
+    applyEqToEngine();
+    persistAudioSettings(true);
+    if (state.audioPopoverOpen) renderAudioPopover();
+    if (state.view === 'themes') renderView();
+}
+
+function activeSleepOptionId() {
+    if (state.sleepTimerMode === 'off') return 'off';
+    if (state.sleepTimerMode === 'end-of-track') return 'end-of-track';
+    const remMin = Math.ceil((state.sleepTimerEndsAt - Date.now()) / 60000);
+    if (remMin <= 15) return '15';
+    if (remMin <= 30) return '30';
+    if (remMin <= 45) return '45';
+    return '60';
+}
+
+function renderAudioPopover() {
+    if (!audioPopoverEl) return;
+    audioPopoverEl.textContent = '';
+
+    const sleepChips = el('div', { className: 'chip-row' });
+    const activeSleep = activeSleepOptionId();
+    for (const opt of SLEEP_OPTIONS) {
+        const isActive =
+            opt.id === 'off'
+                ? state.sleepTimerMode === 'off'
+                : opt.id === 'end-of-track'
+                  ? state.sleepTimerMode === 'end-of-track'
+                  : state.sleepTimerMode === 'timed' && activeSleep === opt.id;
+        sleepChips.appendChild(
+            el('button', {
+                className: `audio-chip${isActive ? ' active' : ''}`,
+                type: 'button',
+                text: opt.label,
+                onclick: () => {
+                    setSleepTimer(opt.id, opt.minutes);
+                    if (state.view === 'themes') renderView();
+                },
+            })
+        );
+    }
+
+    const cfVal = el('span', {
+        className: `audio-pop-val${state.settings.crossfadeSec > 0 ? ' active' : ''}`,
+        text: state.settings.crossfadeSec > 0 ? `${state.settings.crossfadeSec}s` : 'Off',
+    });
+    const cfSlider = el('input', {
+        className: 'audio-range-full',
+        type: 'range',
+        min: '0',
+        max: '12',
+        step: '1',
+        value: String(state.settings.crossfadeSec || 0),
+        'aria-label': 'Crossfade duration in seconds',
+    });
+    cfSlider.addEventListener('input', () => {
+        const sec = Math.max(0, Math.min(12, Number(cfSlider.value) || 0));
+        state.settings.crossfadeSec = sec;
+        cfVal.textContent = sec > 0 ? `${sec}s` : 'Off';
+        cfVal.classList.toggle('active', sec > 0);
+        updateAudioControlsIndicator();
+        persistAudioSettings(false);
+    });
+    cfSlider.addEventListener('change', () => {
+        persistAudioSettings(true);
+        if (state.view === 'themes') renderView();
+    });
+
+    const eqSwitch = el('button', {
+        className: `eq-switch${state.settings.eqEnabled ? ' on' : ''}`,
+        type: 'button',
+        role: 'switch',
+        'aria-checked': String(Boolean(state.settings.eqEnabled)),
+        'aria-label': 'Toggle 10-band equalizer',
+        onclick: () => {
+            state.settings.eqEnabled = !state.settings.eqEnabled;
+            applyEqToEngine();
+            persistAudioSettings(true);
+            renderAudioPopover();
+            if (state.view === 'themes') renderView();
+        },
+    });
+
+    const presetRow = el('div', { className: 'chip-row' });
+    for (const p of EQ_PRESET_LIST) {
+        presetRow.appendChild(
+            el('button', {
+                className: `audio-chip${state.settings.eqPreset === p.id && state.settings.eqEnabled ? ' active' : ''}`,
+                type: 'button',
+                text: p.label,
+                onclick: () => selectEqPreset(p.id),
+            })
+        );
+    }
+    if (state.settings.eqPreset === 'custom') {
+        presetRow.appendChild(
+            el('span', {
+                className: `audio-chip${state.settings.eqEnabled ? ' active' : ''}`,
+                text: 'Custom',
+            })
+        );
+    }
+
+    audioPopoverEl.append(
+        el(
+            'div',
+            { className: 'audio-pop-head' },
+            el('span', { className: 'audio-pop-title', text: 'Audio Controls' }),
+            el('button', {
+                className: 'audio-chip',
+                type: 'button',
+                text: '10-Band EQ →',
+                onclick: () => {
+                    setAudioPopoverOpen(false);
+                    navigate('themes');
+                },
+            })
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Sleep Timer' }),
+                el('span', { className: 'audio-pop-val', id: 'audio-pop-sleep-val', text: 'Off' })
+            ),
+            sleepChips
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Crossfade' }),
+                cfVal
+            ),
+            cfSlider
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Equalizer' }),
+                eqSwitch
+            ),
+            presetRow
+        )
+    );
+    updateSleepTimerUi();
+}
+
+function setAudioPopoverOpen(open) {
+    state.audioPopoverOpen = Boolean(open);
+    audioPopoverEl?.classList.toggle('hidden', !state.audioPopoverOpen);
+    if (state.audioPopoverOpen) renderAudioPopover();
+    updateAudioControlsIndicator();
+}
 
 function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -814,6 +1182,7 @@ function renderLyricsInto(container, track) {
                 text: line.text || '♪',
                 onclick: () => {
                     if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+                        cancelCrossfade(true);
                         audioEl.currentTime = Math.min(audioEl.duration, line.timeMs / 1000);
                     }
                 },
@@ -1003,6 +1372,9 @@ async function preResolveNext() {
 
 async function playQueueIndex(index) {
     if (index < 0 || index >= state.queue.length) return;
+    const shouldFadeIn = state.crossfadeFadeInNext && state.settings.crossfadeSec > 0;
+    state.crossfadeFadeInNext = false;
+    cancelCrossfade(!shouldFadeIn);
     const mySeq = ++state.playSeq;
     state.queueIndex = index;
     const track = state.queue[index];
@@ -1025,14 +1397,24 @@ async function playQueueIndex(index) {
     try {
         audioEl.src = buildStreamUrl(track);
         audioEl.volume = state.isMuted ? 0 : state.settings.volume;
+        if (shouldFadeIn) {
+            pulseEngine.resetGain(0.04);
+        } else {
+            pulseEngine.resetGain(1);
+        }
         await audioEl.play();
         if (mySeq !== state.playSeq) return;
+        if (shouldFadeIn) {
+            const inSec = Math.min(3.5, Math.max(0.6, state.settings.crossfadeSec * 0.65));
+            pulseEngine.rampGain(1, inSec);
+        }
         state.isResolving = false;
         updatePlayButtonUi();
         updateNowPlayingBar(track, isTrackOffline(track.id) ? 'Offline' : 'Stream');
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
         if (mySeq !== state.playSeq) return;
+        pulseEngine.resetGain(1);
         state.isResolving = false;
         updatePlayButtonUi();
         if (err?.name === 'AbortError') return;
@@ -2980,8 +3362,185 @@ function renderThemesView() {
         )
     );
 
-    grid.append(pTheme, pAudio);
+    const eqBands = normalizedEqBands(state.settings.eqBands);
+    const eqSwitch = el('button', {
+        className: `eq-switch${state.settings.eqEnabled ? ' on' : ''}`,
+        type: 'button',
+        role: 'switch',
+        'aria-checked': String(Boolean(state.settings.eqEnabled)),
+        'aria-label': 'Enable 10-band equalizer',
+        onclick: () => {
+            state.settings.eqEnabled = !state.settings.eqEnabled;
+            applyEqToEngine();
+            persistAudioSettings(true);
+            renderView();
+        },
+    });
+    const presetRow = el('div', { className: 'chip-row' });
+    for (const p of EQ_PRESET_LIST) {
+        presetRow.appendChild(
+            el('button', {
+                className: `audio-chip${state.settings.eqPreset === p.id && state.settings.eqEnabled ? ' active' : ''}`,
+                type: 'button',
+                text: p.label,
+                onclick: () => selectEqPreset(p.id),
+            })
+        );
+    }
+    if (state.settings.eqPreset === 'custom') {
+        presetRow.appendChild(
+            el('span', {
+                className: `audio-chip${state.settings.eqEnabled ? ' active' : ''}`,
+                text: 'Custom',
+            })
+        );
+    }
+    const eqGrid = el('div', { className: `eq-bands-grid${state.settings.eqEnabled ? '' : ' disabled'}` });
+    EQ_FREQUENCIES.forEach((freq, idx) => {
+        const dbVal = eqBands[idx];
+        const dbLabel = el('span', {
+            className: `eq-band-db${dbVal !== 0 ? ' changed' : ''}`,
+            text: formatDbLabel(dbVal),
+        });
+        const slider = el('input', {
+            className: 'eq-band-slider',
+            type: 'range',
+            min: '-12',
+            max: '12',
+            step: '0.5',
+            value: String(dbVal),
+            'aria-label': `${EQ_FREQ_LABELS[idx]} Hz gain in dB`,
+        });
+        slider.addEventListener('input', () => {
+            const v = Math.max(-12, Math.min(12, Number(slider.value) || 0));
+            state.settings.eqBands[idx] = v;
+            state.settings.eqPreset = 'custom';
+            if (!state.settings.eqEnabled) {
+                state.settings.eqEnabled = true;
+                eqGrid.classList.remove('disabled');
+                eqSwitch.classList.add('on');
+                eqSwitch.setAttribute('aria-checked', 'true');
+            }
+            dbLabel.textContent = formatDbLabel(v);
+            dbLabel.classList.toggle('changed', v !== 0);
+            applyEqToEngine();
+            persistAudioSettings(false);
+        });
+        slider.addEventListener('change', () => {
+            persistAudioSettings(true);
+            renderView();
+        });
+        eqGrid.appendChild(
+            el(
+                'div',
+                { className: 'eq-band-col' },
+                dbLabel,
+                el('div', { className: 'eq-slider-wrap' }, slider),
+                el('span', { className: 'eq-band-freq', text: EQ_FREQ_LABELS[idx] })
+            )
+        );
+    });
+
+    const cfViewVal = el('span', {
+        className: `audio-pop-val${state.settings.crossfadeSec > 0 ? ' active' : ''}`,
+        text: state.settings.crossfadeSec > 0 ? `${state.settings.crossfadeSec}s` : 'Off',
+    });
+    const cfViewSlider = el('input', {
+        className: 'audio-range-full',
+        type: 'range',
+        min: '0',
+        max: '12',
+        step: '1',
+        value: String(state.settings.crossfadeSec || 0),
+        'aria-label': 'Crossfade duration',
+    });
+    cfViewSlider.addEventListener('input', () => {
+        const sec = Math.max(0, Math.min(12, Number(cfViewSlider.value) || 0));
+        state.settings.crossfadeSec = sec;
+        cfViewVal.textContent = sec > 0 ? `${sec}s` : 'Off';
+        cfViewVal.classList.toggle('active', sec > 0);
+        updateAudioControlsIndicator();
+        persistAudioSettings(false);
+    });
+    cfViewSlider.addEventListener('change', () => persistAudioSettings(true));
+
+    const sleepViewChips = el('div', { className: 'chip-row' });
+    const activeSleep = activeSleepOptionId();
+    for (const opt of SLEEP_OPTIONS) {
+        const isActive =
+            opt.id === 'off'
+                ? state.sleepTimerMode === 'off'
+                : opt.id === 'end-of-track'
+                  ? state.sleepTimerMode === 'end-of-track'
+                  : state.sleepTimerMode === 'timed' && activeSleep === opt.id;
+        sleepViewChips.appendChild(
+            el('button', {
+                className: `audio-chip${isActive ? ' active' : ''}`,
+                type: 'button',
+                text: opt.label,
+                onclick: () => {
+                    setSleepTimer(opt.id, opt.minutes);
+                    renderView();
+                },
+            })
+        );
+    }
+
+    const pEq = el(
+        'div',
+        { className: 'panel eq-panel' },
+        el(
+            'div',
+            { className: 'audio-pop-row' },
+            el('h3', { style: 'margin:0;', text: '10-Band Equalizer & Playback' }),
+            el(
+                'div',
+                { className: 'row-btns', style: 'align-items:center;' },
+                el('button', {
+                    className: 'btn ghost',
+                    type: 'button',
+                    text: 'Reset Flat',
+                    onclick: () => {
+                        state.settings.eqPreset = 'flat';
+                        state.settings.eqBands = EQ_PRESETS.flat.slice();
+                        applyEqToEngine();
+                        persistAudioSettings(true);
+                        renderView();
+                        toast('Equalizer reset to Flat.');
+                    },
+                }),
+                eqSwitch
+            )
+        ),
+        presetRow,
+        eqGrid,
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Track Crossfade (0–12 seconds)' }),
+                cfViewVal
+            ),
+            cfViewSlider
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Sleep Timer' }),
+                el('span', { className: 'audio-pop-val', id: 'view-sleep-val', text: 'Off' })
+            ),
+            sleepViewChips
+        )
+    );
+
+    grid.append(pEq, pTheme, pAudio);
     viewRoot.appendChild(grid);
+    updateSleepTimerUi();
 }
 
 function renderDownloadsView() {
@@ -3454,6 +4013,7 @@ const pulseEngine = new PulseEngine({
     ],
     onSeekRatio: (ratio) => {
         if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+            cancelCrossfade(true);
             audioEl.currentTime = ratio * audioEl.duration;
         }
     },
@@ -3463,17 +4023,39 @@ const themeBackdrop = new ThemeBackdrop(
     () => pulseEngine.energy
 );
 
+btnAudioControls?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setAudioPopoverOpen(!state.audioPopoverOpen);
+});
+document.addEventListener('click', (ev) => {
+    if (!state.audioPopoverOpen) return;
+    if (audioPopoverEl?.contains(ev.target) || btnAudioControls?.contains(ev.target)) return;
+    setAudioPopoverOpen(false);
+});
+
 audioEl.addEventListener('play', () => {
     pulseEngine.ensureAudioGraph();
+    applyEqToEngine();
     updatePlayButtonUi();
     syncEqualizerState();
 });
 audioEl.addEventListener('pause', () => {
+    cancelCrossfade(true);
     updatePlayButtonUi();
     syncEqualizerState();
 });
-audioEl.addEventListener('ended', playNext);
+audioEl.addEventListener('ended', () => {
+    cancelCrossfade(true);
+    if (state.sleepTimerMode === 'end-of-track') {
+        setSleepTimer('off', 0, true);
+        audioEl.pause();
+        toast('Sleep timer finished after current track.');
+        return;
+    }
+    playNext();
+});
 audioEl.addEventListener('error', () => {
+    cancelCrossfade(true);
     if (!audioEl.src || state.isResolving) return;
     const t = currentTrack();
     if (!t) return;
@@ -3490,6 +4072,29 @@ audioEl.addEventListener('timeupdate', () => {
         const ratio = cur / dur;
         pulseEngine.setProgress(ratio);
         waveScrubber.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+        const cfSec = Number(state.settings.crossfadeSec) || 0;
+        const remaining = dur - cur;
+        if (
+            cfSec > 0 &&
+            !state.crossfadeActive &&
+            !audioEl.paused &&
+            !state.isResolving &&
+            state.sleepTimerMode !== 'end-of-track' &&
+            dur > cfSec + 3 &&
+            remaining > 0.35 &&
+            remaining <= cfSec &&
+            hasNextTrackForCrossfade()
+        ) {
+            state.crossfadeActive = true;
+            const fadeSec = Math.max(0.3, Math.min(remaining - 0.15, cfSec));
+            pulseEngine.ensureAudioGraph();
+            pulseEngine.rampGain(0.02, fadeSec);
+            crossfadeTimer = setTimeout(() => {
+                crossfadeTimer = null;
+                state.crossfadeFadeInNext = true;
+                playNext();
+            }, Math.round(fadeSec * 1000));
+        }
     }
     syncLyricsActiveLine(cur * 1000);
 });
@@ -3517,7 +4122,9 @@ window.addEventListener('keydown', (ev) => {
         if (!pulseOverlay.classList.contains('hidden')) setPulseViewLyrics(!state.pvLyricsOpen);
         else document.getElementById('btn-toggle-lyrics')?.click();
     }
+    else if (ev.key === 'e' || ev.key === 'E') setAudioPopoverOpen(!state.audioPopoverOpen);
     else if (ev.key === 'f' || ev.key === 'F') togglePulseOverlay(pulseOverlay.classList.contains('hidden'));
+    else if (ev.key === 'Escape' && state.audioPopoverOpen) setAudioPopoverOpen(false);
     else if (ev.key === 'Escape' && !pulseOverlay.classList.contains('hidden')) togglePulseOverlay(false);
 });
 
@@ -3564,6 +4171,8 @@ async function bootstrap() {
         applyThemeToDocument(state.settings.theme, state.settings.customCss);
         audioEl.volume = state.settings.volume;
         volumeBar.value = String(Math.round(state.settings.volume * 100));
+        applyEqToEngine();
+        updateSleepTimerUi();
 
         setRightPanel(window.innerWidth >= 1080, 'nowplaying');
         renderSidebar();
