@@ -34,7 +34,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pulseplay.android.data.updater.UpdateCheckStatus
 import com.pulseplay.android.ui.components.MiniPlayerBar
@@ -84,6 +87,8 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
         }
     }
 
+    val isNowPlayingVisible = ui.showNowPlaying && playback.currentTrack != null
+
     PulsePlayTheme(spec = themeSpec) {
         Box(modifier = Modifier.fillMaxSize()) {
             LiveThemeBackdrop(
@@ -97,6 +102,15 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
+                    .pointerInput(isNowPlayingVisible) {
+                        if (isNowPlayingVisible) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
             ) {
                 AnimatedVisibility(visible = updateState.shouldShowBanner) {
                     UpdateAvailableBanner(
@@ -327,9 +341,12 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
             }
 
             AnimatedVisibility(
-                visible = ui.showNowPlaying && playback.currentTrack != null,
+                visible = isNowPlayingVisible,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(10f)
             ) {
                 NowPlayingOverlay(
                     playback = playback,
