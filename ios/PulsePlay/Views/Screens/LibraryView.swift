@@ -286,7 +286,7 @@ struct LibraryView: View {
                         playback.playTrackList(tracks, startIndex: 0)
                     }
                     VStack(spacing: 2) {
-                        ForEach(tracks) { track in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { _, track in
                             TrackRow(
                                 track: track,
                                 isCurrent: playback.currentTrack?.id == track.id,
@@ -365,7 +365,7 @@ struct LibraryView: View {
                         playback.playTrackList(tracks, startIndex: 0)
                     }
                     VStack(spacing: 2) {
-                        ForEach(tracks) { track in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { _, track in
                             TrackRow(
                                 track: track,
                                 isCurrent: playback.currentTrack?.id == track.id,

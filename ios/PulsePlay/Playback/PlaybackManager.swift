@@ -10,7 +10,11 @@ final class PlaybackManager: ObservableObject {
     @Published var currentTrack: Track? = nil
     @Published var queue: [Track] = []
     @Published var currentIndex: Int = -1
-    @Published var isPlaying: Bool = false
+    @Published var isPlaying: Bool = false {
+        didSet {
+            syncBeatLoop()
+        }
+    }
     @Published var isBuffering: Bool = false
     @Published var isResolving: Bool = false
     @Published var positionMs: Int64 = 0
@@ -33,6 +37,8 @@ final class PlaybackManager: ObservableObject {
 
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var itemFailedObserver: NSObjectProtocol?
+    private var itemStatusObservation: NSKeyValueObservation?
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
     private var resolveTask: Task<Void, Never>?
@@ -42,6 +48,12 @@ final class PlaybackManager: ObservableObject {
     private var beatPhase: Double = 0
     private var trackSeed: UInt32 = 0x811c9dc5
     private var lastBeatHitTime: Date = .distantPast
+    private var isPlayingPreviewFallback: Bool = false
+    private var currentResolvedVideoId: String? = nil
+
+    var isBeatTimerActive: Bool {
+        beatTimer != nil
+    }
 
     init(audioResolver: YouTubeAudioResolver, store: PulseStore) {
         self.audioResolver = audioResolver
@@ -49,12 +61,16 @@ final class PlaybackManager: ObservableObject {
         configureAudioSession()
         configureRemoteCommands()
         configureObservers()
-        startBeatLoop()
     }
 
     deinit {
         beatTimer?.invalidate()
+        itemStatusObservation?.invalidate()
+        resolveTask?.cancel()
+        artworkTask?.cancel()
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let itemFailedObserver { NotificationCenter.default.removeObserver(itemFailedObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
     }
@@ -95,6 +111,21 @@ final class PlaybackManager: ObservableObject {
                       let endedItem = notification.object as? AVPlayerItem,
                       endedItem == self.player.currentItem else { return }
                 self.handleTrackEnded()
+            }
+        }
+
+        itemFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            let message = err?.localizedDescription ?? "Stream failed to play to end."
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let failedItem = notification.object as? AVPlayerItem,
+                      failedItem === self.player.currentItem else { return }
+                self.handlePlaybackFailure(errorDescription: message)
             }
         }
 
@@ -166,7 +197,9 @@ final class PlaybackManager: ObservableObject {
         }
         rc.changePlaybackPositionCommand.isEnabled = true
         rc.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent,
+                  posEvent.positionTime.isFinite,
+                  posEvent.positionTime >= 0 else { return .commandFailed }
             Task { @MainActor [weak self] in
                 self?.seekTo(ms: Int64(posEvent.positionTime * 1000))
             }
@@ -218,8 +251,11 @@ final class PlaybackManager: ObservableObject {
     }
 
     func seekTo(ms: Int64) {
-        let clamped = max(0, min(ms, max(durationMs, 1)))
-        let target = CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 600)
+        guard durationMs > 0 else { return }
+        let clamped = max(0, min(ms, durationMs))
+        let seconds = Double(clamped) / 1000.0
+        guard seconds.isFinite else { return }
+        let target = CMTime(seconds: seconds, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         positionMs = clamped
         updateNowPlayingPlaybackInfo()
@@ -294,6 +330,8 @@ final class PlaybackManager: ObservableObject {
         positionMs = 0
         durationMs = track.durationMs
         errorMessage = nil
+        isPlayingPreviewFallback = false
+        currentResolvedVideoId = nil
         trackSeed = fnv1a(track.id)
 
         loadArtworkAndAccent(for: track)
@@ -305,30 +343,72 @@ final class PlaybackManager: ObservableObject {
                 let resolved = try await self.audioResolver.resolveTrack(track)
                 guard !Task.isCancelled else { return }
                 let durMs = resolved.durationSec > 0 ? resolved.durationSec * 1000 : track.durationMs
-                self.startAVPlayer(urlString: resolved.streamUrl, bitrate: resolved.bitrateKbps, durationMs: durMs, track: track)
+                self.startAVPlayer(
+                    urlString: resolved.streamUrl,
+                    bitrate: resolved.bitrateKbps,
+                    durationMs: durMs,
+                    track: track,
+                    isPreviewFallback: false,
+                    resolvedVideoId: resolved.videoId
+                )
             } catch {
                 guard !Task.isCancelled else { return }
-                if !track.previewUrl.isEmpty {
-                    self.startAVPlayer(urlString: track.previewUrl, bitrate: 128, durationMs: 30_000, track: track)
+                if Self.canFallbackToPreview(track: track, isAlreadyPlayingPreview: false) {
+                    self.startAVPlayer(
+                        urlString: track.previewUrl,
+                        bitrate: 128,
+                        durationMs: 30_000,
+                        track: track,
+                        isPreviewFallback: true,
+                        resolvedVideoId: nil
+                    )
                 } else {
                     self.isResolving = false
                     self.isBuffering = false
+                    self.isPlaying = false
                     self.errorMessage = error.localizedDescription
                 }
             }
         }
     }
 
-    private func startAVPlayer(urlString: String, bitrate: Int, durationMs: Int64, track: Track) {
+    nonisolated static func canFallbackToPreview(track: Track, isAlreadyPlayingPreview: Bool) -> Bool {
+        !isAlreadyPlayingPreview && !track.previewUrl.isEmpty && URL(string: track.previewUrl) != nil
+    }
+
+    private func startAVPlayer(
+        urlString: String,
+        bitrate: Int,
+        durationMs: Int64,
+        track: Track,
+        isPreviewFallback: Bool,
+        resolvedVideoId: String?
+    ) {
         guard let url = URL(string: urlString) else {
             isResolving = false
             isBuffering = false
+            isPlaying = false
             errorMessage = "Invalid audio stream URL."
             return
         }
         try? AVAudioSession.sharedInstance().setActive(true)
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+
+        isPlayingPreviewFallback = isPreviewFallback
+        currentResolvedVideoId = resolvedVideoId
+
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            guard observedItem.status == .failed else { return }
+            let message = observedItem.error?.localizedDescription ?? "Playback failed for this stream."
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === observedItem else { return }
+                self.handlePlaybackFailure(errorDescription: message)
+            }
+        }
+
         player.replaceCurrentItem(with: item)
         player.play()
 
@@ -339,11 +419,50 @@ final class PlaybackManager: ObservableObject {
         self.store.recordPlayedTrack(track)
         self.updateNowPlayingMetadata(track: track)
 
-        // Prefetch next 2 upcoming tracks
         var upcoming: [Track] = []
         if currentIndex + 1 < queue.count { upcoming.append(queue[currentIndex + 1]) }
         if currentIndex + 2 < queue.count { upcoming.append(queue[currentIndex + 2]) }
         Task { await self.audioResolver.prefetchTracks(upcoming, maxCount: 2) }
+    }
+
+    private func handlePlaybackFailure(errorDescription: String) {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+
+        guard let track = currentTrack else {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            isPlaying = false
+            isBuffering = false
+            isResolving = false
+            errorMessage = errorDescription
+            updateNowPlayingPlaybackInfo()
+            return
+        }
+
+        let wasPreview = isPlayingPreviewFallback
+        let failedVideoId = currentResolvedVideoId
+        Task { await self.audioResolver.invalidateCachedStream(for: track, videoId: failedVideoId) }
+
+        if Self.canFallbackToPreview(track: track, isAlreadyPlayingPreview: wasPreview) {
+            startAVPlayer(
+                urlString: track.previewUrl,
+                bitrate: 128,
+                durationMs: 30_000,
+                track: track,
+                isPreviewFallback: true,
+                resolvedVideoId: nil
+            )
+            return
+        }
+
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        isBuffering = false
+        isResolving = false
+        errorMessage = errorDescription
+        updateNowPlayingPlaybackInfo()
     }
 
     // MARK: - Lock Screen / Control Center Now Playing
@@ -428,11 +547,30 @@ final class PlaybackManager: ObservableObject {
 
     // MARK: - Smooth 30fps Beat & 48-Band Spectrum Engine
 
+    private func syncBeatLoop() {
+        if isPlaying {
+            startBeatLoop()
+        } else {
+            stopBeatLoop()
+        }
+    }
+
     private func startBeatLoop() {
+        guard beatTimer == nil else { return }
         beatTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stepBeatTelemetry()
             }
+        }
+    }
+
+    private func stopBeatLoop() {
+        beatTimer?.invalidate()
+        beatTimer = nil
+        if beatEnergy != 0 { beatEnergy = 0 }
+        if beatScale != 1.0 { beatScale = 1.0 }
+        if spectrum.contains(where: { $0 != 0 }) {
+            spectrum = Array(repeating: 0, count: 48)
         }
     }
 

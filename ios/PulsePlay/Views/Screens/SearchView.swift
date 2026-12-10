@@ -89,8 +89,7 @@ struct SearchView: View {
             LazyVGrid(columns: cols, spacing: 10) {
                 ForEach(quickSeeds, id: \.self) { seed in
                     Button {
-                        vm.searchQuery = seed
-                        vm.submitSearch()
+                        vm.selectQuickSeed(seed)
                     } label: {
                         HStack {
                             Text(seed)
@@ -161,7 +160,7 @@ struct SearchView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         PulseSectionHeader(title: "Tracks", theme: theme)
                         VStack(spacing: 2) {
-                            ForEach(res.tracks) { track in
+                            ForEach(Array(res.tracks.enumerated()), id: \.offset) { _, track in
                                 TrackRow(
                                     track: track,
                                     isCurrent: playback.currentTrack?.id == track.id,

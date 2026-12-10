@@ -30,7 +30,7 @@ struct ArtistDetailView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             PulseSectionHeader(title: "Popular Tracks", theme: theme)
                             VStack(spacing: 2) {
-                                ForEach(Array(profile.topTracks.enumerated()), id: \.element.id) { idx, track in
+                                ForEach(Array(profile.topTracks.enumerated()), id: \.offset) { idx, track in
                                     TrackRow(
                                         track: track,
                                         indexNumber: idx + 1,
@@ -304,7 +304,7 @@ struct AlbumDetailView: View {
                     )
 
                     VStack(spacing: 2) {
-                        ForEach(Array(album.tracks.enumerated()), id: \.element.id) { idx, track in
+                        ForEach(Array(album.tracks.enumerated()), id: \.offset) { idx, track in
                             TrackRow(
                                 track: track,
                                 indexNumber: idx + 1,
@@ -430,7 +430,7 @@ struct StationDetailView: View {
                     )
 
                     VStack(spacing: 2) {
-                        ForEach(Array(station.tracks.enumerated()), id: \.element.id) { idx, track in
+                        ForEach(Array(station.tracks.enumerated()), id: \.offset) { idx, track in
                             TrackRow(
                                 track: track,
                                 indexNumber: idx + 1,
@@ -548,8 +548,8 @@ struct PlaylistDetailView: View {
                         if let deleteId = playlistIdToDelete {
                             Spacer()
                             Button(role: .destructive) {
-                                vm.deletePlaylist(id: deleteId)
                                 dismiss()
+                                vm.deletePlaylist(id: deleteId)
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 15, weight: .semibold))
@@ -580,7 +580,7 @@ struct PlaylistDetailView: View {
                     )
                 } else {
                     VStack(spacing: 2) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
                             TrackRow(
                                 track: track,
                                 indexNumber: idx + 1,
