@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pulseplay.android.data.model.AppSettings
 import com.pulseplay.android.data.model.RepeatMode
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.playback.BeatTelemetry
@@ -78,6 +80,7 @@ internal fun nowPlayingGlowAlpha(energy: Float): Float =
 fun NowPlayingOverlay(
     playback: PlaybackUiState,
     telemetry: BeatTelemetry,
+    settings: AppSettings,
     isLiked: Boolean,
     likedIds: Set<String>,
     autoplayEnabled: Boolean,
@@ -94,13 +97,21 @@ fun NowPlayingOverlay(
     onUndoSponsorSkip: () -> Unit,
     onDismissSponsorSkip: () -> Unit,
     onOpenArtist: (String?, String) -> Unit,
-    onSelectQueueIndex: (Int) -> Unit
+    onSelectQueueIndex: (Int) -> Unit,
+    onToggleEq: (Boolean) -> Unit,
+    onSelectEqPreset: (String) -> Unit,
+    onSetEqBand: (Int, Float) -> Unit,
+    onSetBassBoost: (Int) -> Unit,
+    onSetAudioBoost: (Float) -> Unit,
+    onResetAudioEffects: () -> Unit
 ) {
     val track = playback.currentTrack ?: return
     val theme = LocalPulseTheme.current
     val dynamicAccent = playback.dynamicAccentRgb?.let { Color(it.first, it.second, it.third) } ?: theme.accent
+    val audioEffectsActive = hasActiveAudioEffects(settings)
 
     var showVisualizer by remember { mutableStateOf(false) }
+    var showEqualizer by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
 
     val ringProgress = remember { Animatable(1f) }
@@ -171,14 +182,48 @@ fun NowPlayingOverlay(
                 }
 
                 Row {
-                    IconButton(onClick = { showVisualizer = !showVisualizer; if (showVisualizer) showQueue = false }) {
+                    IconButton(
+                        onClick = {
+                            val next = !showEqualizer
+                            showEqualizer = next
+                            if (next) {
+                                showVisualizer = false
+                                showQueue = false
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Equalizer and audio boost",
+                            tint = if (showEqualizer || audioEffectsActive) dynamicAccent else theme.textSecondary
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            val next = !showVisualizer
+                            showVisualizer = next
+                            if (next) {
+                                showEqualizer = false
+                                showQueue = false
+                            }
+                        }
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Equalizer,
                             contentDescription = "Toggle spectrum visualizer",
                             tint = if (showVisualizer) dynamicAccent else theme.textSecondary
                         )
                     }
-                    IconButton(onClick = { showQueue = !showQueue }) {
+                    IconButton(
+                        onClick = {
+                            val next = !showQueue
+                            showQueue = next
+                            if (next) {
+                                showEqualizer = false
+                                showVisualizer = false
+                            }
+                        }
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.QueueMusic,
                             contentDescription = "Toggle queue",
@@ -255,7 +300,19 @@ fun NowPlayingOverlay(
                         .fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (showVisualizer) {
+                    if (showEqualizer) {
+                        AudioEqualizerStudioPanel(
+                            settings = settings,
+                            accentColor = dynamicAccent,
+                            onToggleEq = onToggleEq,
+                            onSelectPreset = onSelectEqPreset,
+                            onSetBand = onSetEqBand,
+                            onSetBassBoost = onSetBassBoost,
+                            onSetAudioBoost = onSetAudioBoost,
+                            onReset = onResetAudioEffects,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (showVisualizer) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

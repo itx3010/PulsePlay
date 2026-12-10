@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.ui.components.EqualizerDetailScreen
 import com.pulseplay.android.ui.components.MiniPlayerBar
 import com.pulseplay.android.ui.components.NowPlayingOverlay
 import com.pulseplay.android.ui.components.SponsorSkipUndoBanner
@@ -189,6 +190,16 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onClearStats = viewModel::clearListeningStats,
                                 onToast = viewModel::emitToast
                             )
+                            DetailRoute.Equalizer -> EqualizerDetailScreen(
+                                settings = settings,
+                                onBack = { viewModel.popDetail() },
+                                onToggleEq = viewModel::setEqEnabled,
+                                onSelectPreset = viewModel::selectEqPreset,
+                                onSetBand = viewModel::setEqBand,
+                                onSetBassBoost = viewModel::setBassBoostPercent,
+                                onSetAudioBoost = viewModel::setAudioBoostDb,
+                                onReset = viewModel::resetAudioEffects
+                            )
                         }
                     } else {
                         when (ui.activeTab) {
@@ -254,6 +265,12 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onToggleAutoplay = viewModel::setAutoplayEnabled,
                                 onToggleSponsorblock = viewModel::setSponsorblockEnabled,
                                 onToggleLoudnessNorm = viewModel::setLoudnessNormEnabled,
+                                onToggleEq = viewModel::setEqEnabled,
+                                onSelectEqPreset = viewModel::selectEqPreset,
+                                onSetBassBoost = viewModel::setBassBoostPercent,
+                                onSetAudioBoost = viewModel::setAudioBoostDb,
+                                onResetAudioEffects = viewModel::resetAudioEffects,
+                                onOpenFullEqualizer = viewModel::openEqualizer,
                                 onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
                                 onDownloadInstallUpdate = viewModel::downloadAndInstallUpdate,
                                 onInstallReadyUpdate = viewModel::installDownloadedUpdate,
@@ -351,6 +368,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                 NowPlayingOverlay(
                     playback = playback,
                     telemetry = telemetry,
+                    settings = settings,
                     isLiked = playback.currentTrack?.let { likedIds.contains(it.id) } ?: false,
                     likedIds = likedIds,
                     autoplayEnabled = settings.autoplayEnabled,
@@ -367,7 +385,13 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     onUndoSponsorSkip = viewModel::undoLastSponsorSkip,
                     onDismissSponsorSkip = viewModel::dismissSponsorSkipNotice,
                     onOpenArtist = viewModel::openArtist,
-                    onSelectQueueIndex = viewModel::selectQueueIndex
+                    onSelectQueueIndex = viewModel::selectQueueIndex,
+                    onToggleEq = viewModel::setEqEnabled,
+                    onSelectEqPreset = viewModel::selectEqPreset,
+                    onSetEqBand = viewModel::setEqBand,
+                    onSetBassBoost = viewModel::setBassBoostPercent,
+                    onSetAudioBoost = viewModel::setAudioBoostDb,
+                    onResetAudioEffects = viewModel::resetAudioEffects
                 )
             }
         }

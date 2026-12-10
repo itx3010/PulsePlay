@@ -82,7 +82,12 @@ data class AppSettings(
     val favoriteArtists: List<String> = emptyList(),
     val autoplayEnabled: Boolean = true,
     val sponsorblockEnabled: Boolean = true,
-    val loudnessNormEnabled: Boolean = false
+    val loudnessNormEnabled: Boolean = false,
+    val eqEnabled: Boolean = false,
+    val eqPreset: String = "flat",
+    val eqBands: List<Float> = listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+    val bassBoostPercent: Int = 0,
+    val audioBoostDb: Float = 0f
 )
 
 @Serializable

@@ -3,6 +3,7 @@ package com.pulseplay.android
 import androidx.compose.ui.graphics.Color
 import com.pulseplay.android.data.audio.SponsorBlockClient
 import com.pulseplay.android.data.catalog.DeezerCatalogClient
+import com.pulseplay.android.data.model.AppSettings
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.data.stats.ListeningEvent
 import com.pulseplay.android.data.stats.ListeningStatsData
@@ -11,8 +12,14 @@ import com.pulseplay.android.data.stats.StatsRange
 import com.pulseplay.android.data.store.PulseStore
 import com.pulseplay.android.data.updater.AppUpdater
 import com.pulseplay.android.data.updater.SemVer
+import com.pulseplay.android.playback.AudioEqualizerEngine
+import com.pulseplay.android.ui.components.audioEffectsSummaryLabel
+import com.pulseplay.android.ui.components.formatCompactBandDb
+import com.pulseplay.android.ui.components.formatSignedDb
+import com.pulseplay.android.ui.components.hasActiveAudioEffects
 import com.pulseplay.android.ui.components.nowPlayingBackdropBaseColor
 import com.pulseplay.android.ui.components.nowPlayingGlowAlpha
+import com.pulseplay.android.ui.components.verticalOffsetToBandDb
 import com.pulseplay.android.ui.theme.PulseThemes
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -256,5 +263,97 @@ class AndroidV120ParityTest {
         assertEquals(0.30f, nowPlayingGlowAlpha(0f), 0.0001f)
         assertEquals(0.44f, nowPlayingGlowAlpha(1f), 0.0001f)
         assertEquals(0.44f, nowPlayingGlowAlpha(5f), 0.0001f)
+    }
+
+    @Test
+    fun audioEqualizerEngine_sanitizationHardwareMappingAndLoudnessMath_areAccurate() {
+        assertEquals("bass-boost", AudioEqualizerEngine.sanitizeEqPreset("  BASS-BOOST "))
+        assertEquals("custom", AudioEqualizerEngine.sanitizeEqPreset("custom"))
+        assertEquals("flat", AudioEqualizerEngine.sanitizeEqPreset("unknown-preset"))
+
+        val dirtyBands = listOf(20f, -20f, Float.NaN, Float.POSITIVE_INFINITY, 3.46f)
+        val cleanBands = AudioEqualizerEngine.sanitizeEqBands(dirtyBands)
+        assertEquals(10, cleanBands.size)
+        assertEquals(12f, cleanBands[0], 0.01f)
+        assertEquals(-12f, cleanBands[1], 0.01f)
+        assertEquals(0f, cleanBands[2], 0.01f)
+        assertEquals(0f, cleanBands[3], 0.01f)
+        assertEquals(3.5f, cleanBands[4], 0.01f)
+        assertEquals(0f, cleanBands[9], 0.01f)
+
+        assertEquals(0.toShort(), AudioEqualizerEngine.bassBoostPercentToStrength(-10))
+        assertEquals(550.toShort(), AudioEqualizerEngine.bassBoostPercentToStrength(55))
+        assertEquals(1000.toShort(), AudioEqualizerEngine.bassBoostPercentToStrength(140))
+
+        assertEquals(0, AudioEqualizerEngine.computeEffectiveLoudnessGainMb(0f, false))
+        assertEquals(450, AudioEqualizerEngine.computeEffectiveLoudnessGainMb(0f, true))
+        assertEquals(650, AudioEqualizerEngine.computeEffectiveLoudnessGainMb(6.4f, false))
+        assertEquals(1500, AudioEqualizerEngine.computeEffectiveLoudnessGainMb(12f, true))
+
+        val bassPreset = AudioEqualizerEngine.presetBands("bass-boost")!!
+        val fiveBandHw = AudioEqualizerEngine.mapTenBandToHardwareMillibels(
+            tenBandDb = bassPreset,
+            hardwareCenterFreqHz = listOf(60, 230, 910, 3600, 14000),
+            minLevelMb = -1000,
+            maxLevelMb = 1000
+        )
+        assertEquals(5, fiveBandHw.size)
+        assertTrue(fiveBandHw[0] in 480..530)
+        assertTrue(fiveBandHw[1] in 200..250)
+        assertEquals(0.toShort(), fiveBandHw[2])
+        assertTrue(fiveBandHw[3] in 170..210)
+        assertTrue(fiveBandHw[4] in 200..230)
+
+        val extremeClamped = AudioEqualizerEngine.mapTenBandToHardwareMillibels(
+            tenBandDb = List(10) { 12f },
+            hardwareCenterFreqHz = listOf(60, 1000),
+            minLevelMb = -600,
+            maxLevelMb = 600
+        )
+        assertEquals(listOf(600.toShort(), 600.toShort()), extremeClamped)
+    }
+
+    @Test
+    fun audioEqualizerUiHelpers_andStorePersistence_workEndToEnd() = runTest {
+        assertFalse(hasActiveAudioEffects(AppSettings()))
+        assertEquals("Off · Flat", audioEffectsSummaryLabel(AppSettings()))
+        assertEquals("+4.5 dB", formatSignedDb(4.5f))
+        assertEquals("0.0 dB", formatSignedDb(-0.01f))
+        assertEquals("+6", formatCompactBandDb(6f))
+        assertEquals("-2.5", formatCompactBandDb(-2.5f))
+        assertEquals("0", formatCompactBandDb(0f))
+        assertEquals(12f, verticalOffsetToBandDb(0f, 200f), 0.01f)
+        assertEquals(0f, verticalOffsetToBandDb(100f, 200f), 0.01f)
+        assertEquals(-12f, verticalOffsetToBandDb(200f, 200f), 0.01f)
+
+        val dir = tempFolder.newFolder("pulse_store_eq")
+        val store = PulseStore(dir)
+        store.setEqPreset("electronic")
+        assertTrue(store.settings.value.eqEnabled)
+        assertEquals("electronic", store.settings.value.eqPreset)
+
+        store.setEqBand(0, 8.5f)
+        assertEquals("custom", store.settings.value.eqPreset)
+        assertEquals(8.5f, store.settings.value.eqBands[0], 0.01f)
+
+        store.setBassBoostPercent(65)
+        store.setAudioBoostDb(5.5f)
+        assertTrue(hasActiveAudioEffects(store.settings.value))
+        assertEquals("Custom · Boost +5.5 dB · Bass 65%", audioEffectsSummaryLabel(store.settings.value))
+
+        val reloaded = PulseStore(dir)
+        assertTrue(reloaded.settings.value.eqEnabled)
+        assertEquals("custom", reloaded.settings.value.eqPreset)
+        assertEquals(8.5f, reloaded.settings.value.eqBands[0], 0.01f)
+        assertEquals(65, reloaded.settings.value.bassBoostPercent)
+        assertEquals(5.5f, reloaded.settings.value.audioBoostDb, 0.01f)
+
+        reloaded.resetAudioEffects()
+        val afterReset = PulseStore(dir).settings.value
+        assertFalse(afterReset.eqEnabled)
+        assertEquals("flat", afterReset.eqPreset)
+        assertEquals(AudioEqualizerEngine.FLAT_BANDS, afterReset.eqBands)
+        assertEquals(0, afterReset.bassBoostPercent)
+        assertEquals(0f, afterReset.audioBoostDb, 0.01f)
     }
 }
