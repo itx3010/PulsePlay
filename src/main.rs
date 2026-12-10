@@ -135,6 +135,19 @@ fn main() {
     run_webview_desktop(root_dir, port, single_guard);
 }
 
+fn spawn_update_watcher(rt: &tokio::runtime::Runtime, updater: Arc<updater::UpdateManager>) {
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        loop {
+            let _ = updater.check_for_updates(false).await;
+            if let Some((title, body)) = updater.take_unnotified_update().await {
+                tray::show_update_notification(&title, &body);
+            }
+            tokio::time::sleep(updater::PERIODIC_UPDATE_CHECK_INTERVAL).await;
+        }
+    });
+}
+
 fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInstanceGuard) {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -161,11 +174,7 @@ fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleI
     rt.spawn(async move {
         let _ = audio_warm.check_yt_dlp().await;
     });
-    let updater_warm = Arc::clone(&state.updater);
-    rt.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        let _ = updater_warm.check_for_updates(false).await;
-    });
+    spawn_update_watcher(&rt, Arc::clone(&state.updater));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match rt.block_on(tokio::net::TcpListener::bind(addr)) {
@@ -242,11 +251,7 @@ fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInst
     rt.spawn(async move {
         let _ = audio_warm.check_yt_dlp().await;
     });
-    let updater_warm = Arc::clone(&state.updater);
-    rt.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        let _ = updater_warm.check_for_updates(false).await;
-    });
+    spawn_update_watcher(&rt, Arc::clone(&state.updater));
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let state_server = Arc::clone(&state);

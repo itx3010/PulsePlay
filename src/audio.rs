@@ -25,7 +25,13 @@ const MAX_STREAM_CACHE_ENTRIES: usize = 500;
 const MAX_PREFETCH_BATCH: usize = 4;
 const STREAM_EXPIRY_SAFETY_MS: u64 = 5 * 60 * 1000;
 const DEFAULT_STREAM_TTL_MS: u64 = 3 * 60 * 60 * 1000;
-const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(15);
+const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(5);
+const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(25);
+const MIN_PREFERRED_FULL_TRACK_MS: u64 = 45_000;
+const YTDLP_EXTRACTOR_PROFILES: &[&str] = &[
+    "youtube:player_client=android_vr,android,tv_embedded,web;skip=hls,dash,translated_subs",
+    "youtube:player_client=ios,android,web_safari;skip=hls,dash,translated_subs",
+];
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -364,7 +370,7 @@ impl AudioResolver {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let status = match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+        let status = match tokio::time::timeout(YTDLP_VERSION_TIMEOUT, cmd.output()).await {
             Ok(Ok(out)) if out.status.success() => YtDlpStatus {
                 available: true,
                 version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -560,6 +566,30 @@ impl AudioResolver {
     }
 
     async fn extract_with_yt_dlp(&self, targets: &[String]) -> Result<Vec<ExtractedItem>, String> {
+        let mut last_err = String::new();
+        for profile in YTDLP_EXTRACTOR_PROFILES {
+            match self.extract_with_yt_dlp_profile(targets, profile).await {
+                Ok(items) if !items.is_empty() => return Ok(items),
+                Ok(_) => {
+                    last_err = "yt-dlp returned no playable direct audio stream.".to_string();
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(if last_err.is_empty() {
+            "yt-dlp could not resolve a playable audio stream.".to_string()
+        } else {
+            last_err
+        })
+    }
+
+    async fn extract_with_yt_dlp_profile(
+        &self,
+        targets: &[String],
+        extractor_args: &str,
+    ) -> Result<Vec<ExtractedItem>, String> {
         let (status, program) = self.check_yt_dlp_inner().await;
         if !status.available {
             return Err("yt-dlp is required to stream audio tracks (or configure a Local Music Folder in Settings).".to_string());
@@ -571,7 +601,7 @@ impl AudioResolver {
             "--no-warnings",
             "--ignore-config",
             "--extractor-args",
-            "youtube:skip=hls,dash,translated_subs",
+            extractor_args,
             "-f",
             "bestaudio[ext=m4a][protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/bestaudio[ext=webm][protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/bestaudio[protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/best[ext=mp4][protocol^=http]",
             "--print",
@@ -781,7 +811,7 @@ impl AudioResolver {
         if extracted.is_none() {
             let search_target = format!("ytsearch3:{} - {} audio", input.artist, input.title);
             let list = self.extract_with_yt_dlp(&[search_target]).await?;
-            extracted = list.into_iter().next();
+            extracted = pick_best_extracted_item(list);
             if let Some(ref ex) = extracted {
                 let lookup_key = make_yt_lookup_key(&input.artist, &input.title);
                 let has_title = lookup_key
@@ -1095,9 +1125,22 @@ fn find_first_video_renderer(val: &Value) -> Option<(String, String)> {
     }
 }
 
+fn pick_best_extracted_item(items: Vec<ExtractedItem>) -> Option<ExtractedItem> {
+    if let Some(pos) = items
+        .iter()
+        .position(|item| item.duration_ms >= MIN_PREFERRED_FULL_TRACK_MS)
+    {
+        return items.into_iter().nth(pos);
+    }
+    items.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_playable_direct_stream_url, normalize_stream_content_type};
+    use super::{
+        is_playable_direct_stream_url, normalize_stream_content_type, pick_best_extracted_item,
+        ExtractedItem, YTDLP_EXTRACTOR_PROFILES, YTDLP_VERSION_TIMEOUT,
+    };
 
     #[test]
     fn test_playable_direct_stream_url_rejects_hls_manifests() {
@@ -1135,5 +1178,31 @@ mod tests {
             normalize_stream_content_type(Some("application/vnd.apple.mpegurl"), "audio/mp4"),
             None
         );
+    }
+
+    #[test]
+    fn test_ytdlp_profiles_and_full_track_selection() {
+        assert!(YTDLP_VERSION_TIMEOUT.as_secs() >= 20);
+        assert!(YTDLP_EXTRACTOR_PROFILES.len() >= 2);
+        assert!(YTDLP_EXTRACTOR_PROFILES[0].contains("android_vr"));
+
+        let short_clip = ExtractedItem {
+            youtube_id: "short000001".to_string(),
+            ext: "m4a".to_string(),
+            duration_ms: 28_000,
+            url: "https://rr1---sn.googlevideo.com/videoplayback?itag=140".to_string(),
+            user_agent: "ua".to_string(),
+            source_title: "Short clip".to_string(),
+        };
+        let full_track = ExtractedItem {
+            youtube_id: "full0000002".to_string(),
+            ext: "m4a".to_string(),
+            duration_ms: 215_000,
+            url: "https://rr2---sn.googlevideo.com/videoplayback?itag=140".to_string(),
+            user_agent: "ua".to_string(),
+            source_title: "Full song".to_string(),
+        };
+        let picked = pick_best_extracted_item(vec![short_clip, full_track]).expect("picked");
+        assert_eq!(picked.youtube_id, "full0000002");
     }
 }

@@ -17,7 +17,7 @@ mod imp {
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -82,6 +82,10 @@ mod imp {
     const RESTORE_MSG_NAME: &str = "PulsePlay_RestoreFromTray";
 
     const MSG_TRAY: u32 = WM_APP + 1;
+    const MSG_NOTIFY_BALLOON: u32 = WM_APP + 2;
+    const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+    static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PENDING_BALLOON: Mutex<Option<(String, String)>> = Mutex::new(None);
     const TIMER_POLL_ID: usize = 1;
     const CMD_TOGGLE_SHOW: u32 = 1001;
     const CMD_TOGGLE_MIN_TO_TRAY: u32 = 1002;
@@ -257,6 +261,22 @@ mod imp {
                 return None;
             }
             Some(SingleInstanceGuard { handle })
+        }
+    }
+
+    pub fn show_update_notification(title: &str, body: &str) {
+        let raw = ACTIVE_TRAY_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        if let Ok(mut guard) = PENDING_BALLOON.lock() {
+            *guard = Some((title.to_string(), body.to_string()));
+        }
+        unsafe {
+            let hwnd = raw as HWND;
+            if IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, MSG_NOTIFY_BALLOON, 0, 0);
+            }
         }
     }
 
@@ -472,6 +492,22 @@ mod imp {
             if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
                 self.tray_added.set(true);
             }
+        }
+
+        unsafe fn show_custom_balloon(&self, title: &str, body: &str) {
+            let hwnd = self.tray_hwnd.get();
+            if !self.tray_added.get() || hwnd.is_null() {
+                return;
+            }
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            copy_wide_trunc(&mut nid.szInfoTitle, title);
+            copy_wide_trunc(&mut nid.szInfo, body);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
 
         unsafe fn show_first_minimize_balloon(&self) {
@@ -844,6 +880,10 @@ mod imp {
                 }
                 MSG_TRAY => {
                     let event = lp as u32;
+                    if event == NIN_BALLOONUSERCLICK {
+                        self.restore_app_window();
+                        return 0;
+                    }
                     if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                         self.toggle_app_visibility();
                         return 0;
@@ -853,6 +893,14 @@ mod imp {
                         return 0;
                     }
                     DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                MSG_NOTIFY_BALLOON => {
+                    if let Ok(mut guard) = PENDING_BALLOON.lock() {
+                        if let Some((title, body)) = guard.take() {
+                            self.show_custom_balloon(&title, &body);
+                        }
+                    }
+                    0
                 }
                 WM_QUERYENDSESSION => 1,
                 WM_ENDSESSION => {
@@ -1274,6 +1322,22 @@ mod imp {
             }
         }
 
+        unsafe fn show_custom_balloon(&self, title: &str, body: &str) {
+            let hwnd = self.tray_hwnd.get();
+            if !self.tray_added.get() || hwnd.is_null() {
+                return;
+            }
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            copy_wide_trunc(&mut nid.szInfoTitle, title);
+            copy_wide_trunc(&mut nid.szInfo, body);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+
         unsafe fn show_first_minimize_balloon(&self) {
             let hwnd = self.tray_hwnd.get();
             if !self.tray_added.get() || hwnd.is_null() || self.shown_tray_hint.get() {
@@ -1541,6 +1605,10 @@ mod imp {
                 }
                 MSG_TRAY => {
                     let event = lp as u32;
+                    if event == NIN_BALLOONUSERCLICK {
+                        self.restore_app_window();
+                        return 0;
+                    }
                     if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                         self.toggle_app_visibility();
                         return 0;
@@ -1550,6 +1618,14 @@ mod imp {
                         return 0;
                     }
                     DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                MSG_NOTIFY_BALLOON => {
+                    if let Ok(mut guard) = PENDING_BALLOON.lock() {
+                        if let Some((title, body)) = guard.take() {
+                            self.show_custom_balloon(&title, &body);
+                        }
+                    }
+                    0
                 }
                 WM_QUERYENDSESSION => 1,
                 WM_ENDSESSION => {
@@ -1564,6 +1640,12 @@ mod imp {
                     0
                 }
                 WM_DESTROY => {
+                    ACTIVE_TRAY_HWND.compare_exchange(
+                        hwnd as isize,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ).ok();
                     self.unregister_media_hotkeys();
                     self.remove_tray_icon();
                     self.tray_hwnd.set(null_mut());
@@ -1753,6 +1835,7 @@ mod imp {
                 }
 
                 slot_bg.store(tray_hwnd as isize, Ordering::SeqCst);
+                ACTIVE_TRAY_HWND.store(tray_hwnd as isize, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
                 if stop_bg.load(Ordering::SeqCst) {
@@ -1927,8 +2010,8 @@ pub fn validate_external_oauth_url(raw: &str) -> Result<String, String> {
 #[cfg(windows)]
 pub use imp::{
     acquire_single_instance, local_hour, open_external_url, pick_local_music_folder,
-    pick_spotify_export_file, run_desktop_host, show_error_box, start_gpui_tray,
-    SingleInstanceGuard,
+    pick_spotify_export_file, run_desktop_host, show_error_box, show_update_notification,
+    start_gpui_tray, SingleInstanceGuard,
 };
 
 #[cfg(not(windows))]
@@ -1979,6 +2062,9 @@ pub fn pick_spotify_export_file(_initial_path: Option<&str>) -> Option<String> {
 pub fn pick_local_music_folder(_initial_dir: Option<&str>) -> Option<String> {
     None
 }
+
+#[cfg(not(windows))]
+pub fn show_update_notification(_title: &str, _body: &str) {}
 
 #[cfg(not(windows))]
 pub fn show_error_box(msg: &str) {
