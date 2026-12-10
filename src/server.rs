@@ -1,4 +1,4 @@
-use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
+use crate::audio::{normalize_stream_content_type, AudioResolver, ResolveInput, StreamEntry};
 use crate::backup::{apply_backup_bundle, build_backup_bundle, BackupBundle, ImportMode};
 use crate::catalog::CatalogClient;
 use crate::discord_rpc::{
@@ -1442,13 +1442,15 @@ struct ResolveBody {
     artist: String,
     #[serde(default)]
     youtube_id: String,
+    #[serde(default)]
+    force_refresh: bool,
 }
 
 async fn handle_resolve(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ResolveBody>,
 ) -> Response {
-    if !body.id.is_empty() {
+    if !body.id.is_empty() && !body.force_refresh {
         if let Some(offline) = state.downloads.get_stream_entry(&body.id) {
             let encoded = encode_path_segment(&offline.id);
             return json_ok(json!({
@@ -1458,6 +1460,14 @@ async fn handle_resolve(
                 "sourceTitle": offline.source_title,
                 "durationMs": offline.duration_ms,
             }));
+        }
+    }
+    if body.force_refresh {
+        if !body.id.is_empty() {
+            state.audio.invalidate_stream(&body.id, None);
+        }
+        if body.youtube_id.is_empty() && (!body.artist.is_empty() || !body.title.is_empty()) {
+            state.audio.invalidate_yt_map(&body.artist, &body.title);
         }
     }
     match state
@@ -1627,11 +1637,26 @@ async fn handle_stream(
     let q_title = params.get("title").cloned().unwrap_or_default();
     let q_artist = params.get("artist").cloned().unwrap_or_default();
     let q_yt_id = params.get("youtubeId").cloned().unwrap_or_default();
+    let force_refresh = params
+        .get("refresh")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
-    let mut entry = state
-        .downloads
-        .get_stream_entry(&track_id)
-        .or_else(|| state.audio.get_cached(&track_id));
+    if force_refresh {
+        state.audio.invalidate_stream(&track_id, None);
+        if q_yt_id.is_empty() && (!q_artist.is_empty() || !q_title.is_empty()) {
+            state.audio.invalidate_yt_map(&q_artist, &q_title);
+        }
+    }
+
+    let mut entry = if force_refresh {
+        state.downloads.get_stream_entry(&track_id)
+    } else {
+        state
+            .downloads
+            .get_stream_entry(&track_id)
+            .or_else(|| state.audio.get_cached(&track_id))
+    };
     if entry.is_none() && (!q_title.is_empty() || !q_artist.is_empty() || !q_yt_id.is_empty()) {
         match state
             .audio
@@ -1661,7 +1686,6 @@ async fn handle_stream(
         return serve_local_audio(&entry, range_str.as_deref(), is_head).await;
     }
 
-    // Remote audio stream proxy using stream_http (no total body timeout) with safe header forwarding.
     let fetch_upstream = |target: &StreamEntry| {
         let mut req = if is_head {
             state.stream_http.head(&target.url)
@@ -1687,30 +1711,41 @@ async fn handle_stream(
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("Stream failed: {e}")).into_response(),
     };
 
-    if matches!(upstream.status().as_u16(), 403 | 410) {
+    let initial_ct_invalid = upstream.status().is_success()
+        && normalize_stream_content_type(
+            upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            &entry.mime_type,
+        )
+        .is_none();
+
+    if matches!(upstream.status().as_u16(), 400 | 403 | 404 | 410) || initial_ct_invalid {
         let stale_url = entry.url.clone();
         drop(upstream);
         state.audio.invalidate_stream(&track_id, Some(&stale_url));
+        let retry_title = if !q_title.is_empty() {
+            q_title
+        } else {
+            entry.title.clone()
+        };
+        let retry_artist = if !q_artist.is_empty() {
+            q_artist
+        } else {
+            entry.artist.clone()
+        };
+        if q_yt_id.is_empty() && (!retry_artist.is_empty() || !retry_title.is_empty()) {
+            state.audio.invalidate_yt_map(&retry_artist, &retry_title);
+        }
 
         let refreshed = match state
             .audio
             .resolve_track(ResolveInput {
                 id: track_id.clone(),
-                title: if !q_title.is_empty() {
-                    q_title
-                } else {
-                    entry.title.clone()
-                },
-                artist: if !q_artist.is_empty() {
-                    q_artist
-                } else {
-                    entry.artist.clone()
-                },
-                youtube_id: if !q_yt_id.is_empty() {
-                    q_yt_id
-                } else {
-                    entry.youtube_id.clone()
-                },
+                title: retry_title,
+                artist: retry_artist,
+                youtube_id: q_yt_id,
             })
             .await
         {
@@ -1747,12 +1782,15 @@ async fn handle_stream(
         return (StatusCode::BAD_GATEWAY, "Upstream audio error").into_response();
     }
 
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&entry.mime_type)
-        .to_string();
+    let Some(content_type) = normalize_stream_content_type(
+        upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        &entry.mime_type,
+    ) else {
+        return (StatusCode::BAD_GATEWAY, "Upstream returned non-audio content").into_response();
+    };
 
     let mut builder = Response::builder()
         .status(up_status)
