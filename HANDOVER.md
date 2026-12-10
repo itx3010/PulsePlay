@@ -102,6 +102,14 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Synced Lyrics via LRCLIB (`feat/synced-lyrics-lrclib`):
+  added `src/lyrics.rs` (`LyricsClient`, `parse_lrc`, bounded `data/lyrics-cache.json`, candidate
+  scoring, 8s timeout) and `GET /api/lyrics` in `src/server.rs`; wired Desktop right-panel Lyrics
+  tab, player-bar `L` shortcut toggle, and full-screen Pulse View synced lyrics panel with
+  click-to-seek and RTL (`dir="auto"`) support in `web/`; added direct LRCLIB client
+  `pwa/js/lyrics.js`, PWA Now Playing lyrics toggle, `pwa/sw.js` cache bump (`v5`), and unit
+  tests in Rust and `pwa/tests/pwa.test.mjs`.
+
 - **2026-12-10** — WebView2 native-shell hardening (`fix/desktop-hide-webview-browser-chrome`):
   disabled WebView2 browser giveaways in `src/webview_host.rs` (default right-click context menus,
   browser accelerator keys `F5`/`Ctrl+R`/`F12`/`Ctrl+P`/`Ctrl+S`/`Ctrl+F`, DevTools, zoom

@@ -83,9 +83,16 @@ const state = {
     searchError: '',
 
     rightPanelOpen: true,
-    rightTab: 'nowplaying', // nowplaying | queue
+    rightTab: 'nowplaying',
     npArtistInfo: null,
     npArtistKey: '',
+    lyricsKey: '',
+    lyricsReqId: 0,
+    lyricsLoading: false,
+    lyricsError: '',
+    lyricsData: null,
+    lyricsActiveIndex: -1,
+    pvLyricsOpen: false,
 
     queue: [],
     queueIndex: -1,
@@ -101,7 +108,10 @@ const audioEl = document.getElementById('audio-el');
 const workspaceEl = document.getElementById('sp-workspace');
 const rightPanelEl = document.getElementById('right-panel');
 const rpNowPlayingBody = document.getElementById('rp-nowplaying-body');
+const rpLyricsBody = document.getElementById('rp-lyrics-body');
 const rpQueueBody = document.getElementById('rp-queue-body');
+const pvLyricsPanel = document.getElementById('pv-lyrics-panel');
+const pulseStageEl = document.getElementById('pulse-stage');
 const viewRoot = document.getElementById('view-root');
 const libScrollEl = document.querySelector('.lib-scroll');
 const sidebarPlaylists = document.getElementById('sidebar-playlists');
@@ -539,17 +549,221 @@ function renderQueue() {
     });
 }
 
+function makeLyricsTrackKey(track) {
+    if (!track) return '';
+    return `${(track.artist || '').toLowerCase()}::${(track.title || '').toLowerCase()}`;
+}
+
+function findActiveLyricIndex(lines, currentMs) {
+    if (!Array.isArray(lines) || lines.length === 0) return -1;
+    let lo = 0;
+    let hi = lines.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (lines[mid].timeMs <= currentMs + 180) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
+function renderLyricsInto(container, track) {
+    if (!container) return;
+    container.textContent = '';
+    if (!track) {
+        container.appendChild(
+            el(
+                'div',
+                { className: 'lyrics-empty' },
+                el('strong', { text: 'No track playing' }),
+                el('span', { text: 'Play a song to view time-synced lyrics.' })
+            )
+        );
+        return;
+    }
+    if (state.lyricsLoading) {
+        container.appendChild(createPulseLoader('Fetching synced lyrics...'));
+        return;
+    }
+    if (state.lyricsError) {
+        container.appendChild(
+            el(
+                'div',
+                { className: 'lyrics-empty' },
+                el('strong', { text: 'Could not load lyrics' }),
+                el('span', { text: state.lyricsError }),
+                el('button', {
+                    className: 'btn ghost',
+                    type: 'button',
+                    text: 'Retry',
+                    onclick: () => loadLyricsForTrack(track, true),
+                })
+            )
+        );
+        return;
+    }
+    const data = state.lyricsData;
+    if (!data || !data.found) {
+        container.appendChild(
+            el(
+                'div',
+                { className: 'lyrics-empty' },
+                el('strong', { text: 'No lyrics found' }),
+                el('span', { text: `No lyrics matched "${track.title}" on LRCLIB.` }),
+                el('button', {
+                    className: 'btn ghost',
+                    type: 'button',
+                    text: 'Retry',
+                    onclick: () => loadLyricsForTrack(track, true),
+                })
+            )
+        );
+        return;
+    }
+    if (data.instrumental) {
+        container.appendChild(
+            el(
+                'div',
+                { className: 'lyrics-empty' },
+                el('strong', { text: 'Instrumental track' }),
+                el('span', { text: 'Enjoy the beat — no vocals on this track.' })
+            )
+        );
+        return;
+    }
+    container.appendChild(
+        el(
+            'div',
+            { className: 'lyrics-header' },
+            el('span', { className: 'lyrics-track-label', text: `${track.title} — ${track.artist}` }),
+            el('span', {
+                className: `lyrics-badge${data.synced ? '' : ' plain'}`,
+                text: data.synced ? 'Synced' : 'Plain',
+            })
+        )
+    );
+    if (data.synced && Array.isArray(data.lines) && data.lines.length > 0) {
+        const list = el('div', { className: 'lyrics-list' });
+        data.lines.forEach((line, idx) => {
+            const btn = el('button', {
+                className: 'lyrics-line',
+                type: 'button',
+                dir: 'auto',
+                'data-lyric-idx': String(idx),
+                text: line.text || '♪',
+                onclick: () => {
+                    if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+                        audioEl.currentTime = Math.min(audioEl.duration, line.timeMs / 1000);
+                    }
+                },
+            });
+            list.appendChild(btn);
+        });
+        container.appendChild(list);
+        syncLyricsActiveLine((audioEl.currentTime || 0) * 1000, true);
+    } else if (data.plainLyrics) {
+        container.appendChild(
+            el('div', { className: 'lyrics-plain', dir: 'auto', text: data.plainLyrics })
+        );
+    }
+}
+
+function renderLyricsPanels() {
+    const track = currentTrack();
+    renderLyricsInto(rpLyricsBody, track);
+    if (state.pvLyricsOpen) {
+        renderLyricsInto(pvLyricsPanel, track);
+    }
+}
+
+function syncLyricsActiveLine(currentMs, force = false) {
+    const data = state.lyricsData;
+    if (!data || !data.synced || !Array.isArray(data.lines) || data.lines.length === 0) return;
+    const nextIdx = findActiveLyricIndex(data.lines, currentMs);
+    if (!force && nextIdx === state.lyricsActiveIndex) return;
+    state.lyricsActiveIndex = nextIdx;
+    const containers = [];
+    if (state.rightPanelOpen && state.rightTab === 'lyrics' && rpLyricsBody) {
+        containers.push(rpLyricsBody);
+    }
+    if (!pulseOverlay.classList.contains('hidden') && state.pvLyricsOpen && pvLyricsPanel) {
+        containers.push(pvLyricsPanel);
+    }
+    for (const box of containers) {
+        const nodes = box.querySelectorAll('.lyrics-line');
+        nodes.forEach((node, idx) => {
+            node.classList.toggle('active', idx === nextIdx);
+            node.classList.toggle('past', nextIdx >= 0 && idx < nextIdx);
+        });
+        if (nextIdx >= 0 && nodes[nextIdx]) {
+            nodes[nextIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+    }
+}
+
+async function loadLyricsForTrack(track, force = false) {
+    const key = makeLyricsTrackKey(track);
+    if (!track || !key) {
+        state.lyricsKey = '';
+        state.lyricsData = null;
+        state.lyricsLoading = false;
+        state.lyricsError = '';
+        state.lyricsActiveIndex = -1;
+        renderLyricsPanels();
+        return;
+    }
+    if (!force && key === state.lyricsKey && (state.lyricsLoading || state.lyricsData)) {
+        return;
+    }
+    const reqId = ++state.lyricsReqId;
+    state.lyricsKey = key;
+    state.lyricsLoading = true;
+    state.lyricsError = '';
+    state.lyricsData = null;
+    state.lyricsActiveIndex = -1;
+    renderLyricsPanels();
+    try {
+        const params = new URLSearchParams({
+            title: track.title || '',
+            artist: track.artist || '',
+        });
+        if (track.album) params.set('album', track.album);
+        if (track.durationMs) params.set('durationMs', String(track.durationMs));
+        const res = await api(`/api/lyrics?${params.toString()}`);
+        if (reqId !== state.lyricsReqId) return;
+        state.lyricsLoading = false;
+        state.lyricsData = res;
+        renderLyricsPanels();
+    } catch (err) {
+        if (reqId !== state.lyricsReqId) return;
+        state.lyricsLoading = false;
+        state.lyricsError = err?.message || 'Lyrics service unavailable';
+        renderLyricsPanels();
+    }
+}
+
 function setRightPanel(open, tab = state.rightTab) {
     state.rightPanelOpen = open;
     state.rightTab = tab;
     workspaceEl.classList.toggle('no-right', !open);
     rightPanelEl.classList.toggle('hidden', !open);
     document.getElementById('tab-nowplaying').classList.toggle('active', tab === 'nowplaying');
+    document.getElementById('tab-lyrics')?.classList.toggle('active', tab === 'lyrics');
     document.getElementById('tab-queue').classList.toggle('active', tab === 'queue');
     rpNowPlayingBody.classList.toggle('hidden', tab !== 'nowplaying');
+    rpLyricsBody?.classList.toggle('hidden', tab !== 'lyrics');
     rpQueueBody.classList.toggle('hidden', tab !== 'queue');
     document.getElementById('btn-toggle-np').classList.toggle('active', open && tab === 'nowplaying');
+    document.getElementById('btn-toggle-lyrics')?.classList.toggle('active', open && tab === 'lyrics');
     document.getElementById('btn-toggle-queue').classList.toggle('active', open && tab === 'queue');
+    if (open && tab === 'lyrics') {
+        loadLyricsForTrack(currentTrack());
+        syncLyricsActiveLine((audioEl.currentTime || 0) * 1000, true);
+    }
 }
 
 const prefetchedKeys = new Set();
@@ -643,6 +857,13 @@ async function playQueueIndex(index) {
     renderQueue();
     highlightPlayingRows();
     preResolveNext();
+    if ((state.rightPanelOpen && state.rightTab === 'lyrics') || (!pulseOverlay.classList.contains('hidden') && state.pvLyricsOpen)) {
+        loadLyricsForTrack(track);
+    } else {
+        state.lyricsKey = '';
+        state.lyricsData = null;
+        state.lyricsActiveIndex = -1;
+    }
 
     try {
         audioEl.src = buildStreamUrl(track);
@@ -2699,11 +2920,16 @@ document.addEventListener('keydown', (ev) => {
 });
 
 document.getElementById('tab-nowplaying').addEventListener('click', () => setRightPanel(true, 'nowplaying'));
+document.getElementById('tab-lyrics')?.addEventListener('click', () => setRightPanel(true, 'lyrics'));
 document.getElementById('tab-queue').addEventListener('click', () => setRightPanel(true, 'queue'));
 document.getElementById('btn-close-right').addEventListener('click', () => setRightPanel(false));
 document.getElementById('btn-toggle-np').addEventListener('click', () => {
     if (state.rightPanelOpen && state.rightTab === 'nowplaying') setRightPanel(false);
     else setRightPanel(true, 'nowplaying');
+});
+document.getElementById('btn-toggle-lyrics')?.addEventListener('click', () => {
+    if (state.rightPanelOpen && state.rightTab === 'lyrics') setRightPanel(false);
+    else setRightPanel(true, 'lyrics');
 });
 document.getElementById('btn-toggle-queue').addEventListener('click', () => {
     if (state.rightPanelOpen && state.rightTab === 'queue') setRightPanel(false);
@@ -2883,10 +3109,30 @@ document.getElementById('btn-ob-next').addEventListener('click', async () => {
 });
 
 // Full-Screen Pulse View bindings
+function setPulseViewLyrics(open) {
+    state.pvLyricsOpen = open;
+    pvLyricsPanel?.classList.toggle('hidden', !open);
+    pulseStageEl?.classList.toggle('with-lyrics', open);
+    document.getElementById('pv-toggle-lyrics')?.classList.toggle('active', open);
+    if (open) {
+        loadLyricsForTrack(currentTrack());
+        renderLyricsInto(pvLyricsPanel, currentTrack());
+        syncLyricsActiveLine((audioEl.currentTime || 0) * 1000, true);
+    }
+}
+
 function togglePulseOverlay(open) {
     pulseOverlay.classList.toggle('hidden', !open);
-    if (open) updatePulseOverlayUi(currentTrack());
+    if (open) {
+        updatePulseOverlayUi(currentTrack());
+        if (state.pvLyricsOpen) {
+            loadLyricsForTrack(currentTrack());
+            renderLyricsInto(pvLyricsPanel, currentTrack());
+            syncLyricsActiveLine((audioEl.currentTime || 0) * 1000, true);
+        }
+    }
 }
+document.getElementById('pv-toggle-lyrics')?.addEventListener('click', () => setPulseViewLyrics(!state.pvLyricsOpen));
 document.getElementById('np-cover').addEventListener('click', () => togglePulseOverlay(true));
 document.getElementById('btn-expand-pulse').addEventListener('click', () => togglePulseOverlay(pulseOverlay.classList.contains('hidden')));
 document.getElementById('btn-close-pulse').addEventListener('click', () => togglePulseOverlay(false));
@@ -2951,6 +3197,7 @@ audioEl.addEventListener('timeupdate', () => {
         pulseEngine.setProgress(ratio);
         waveScrubber.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
     }
+    syncLyricsActiveLine(cur * 1000);
 });
 
 if ('mediaSession' in navigator) {
@@ -2972,6 +3219,10 @@ window.addEventListener('keydown', (ev) => {
     else if (ev.key === 'p' || ev.key === 'P') playPrev();
     else if (ev.key === 'm' || ev.key === 'M') document.getElementById('btn-mute').click();
     else if (ev.key === 'q' || ev.key === 'Q') document.getElementById('btn-toggle-queue').click();
+    else if (ev.key === 'l' || ev.key === 'L') {
+        if (!pulseOverlay.classList.contains('hidden')) setPulseViewLyrics(!state.pvLyricsOpen);
+        else document.getElementById('btn-toggle-lyrics')?.click();
+    }
     else if (ev.key === 'f' || ev.key === 'F') togglePulseOverlay(pulseOverlay.classList.contains('hidden'));
     else if (ev.key === 'Escape' && !pulseOverlay.classList.contains('hidden')) togglePulseOverlay(false);
 });

@@ -1,5 +1,6 @@
 use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
 use crate::catalog::CatalogClient;
+use crate::lyrics::LyricsClient;
 use crate::models::{History, Library, Playlist, RecentTrack, Session, Settings, TopResult, Track};
 use crate::spotify::{
     import_bulk_track_urls, import_public_spotify_url, import_spotify_export_file, iso_now,
@@ -55,6 +56,7 @@ pub struct AppState {
     pub store: Arc<JsonStore>,
     pub spotify: Arc<SpotifyClient>,
     pub catalog: Arc<CatalogClient>,
+    pub lyrics: Arc<LyricsClient>,
     pub audio: Arc<AudioResolver>,
     pub web_dir: PathBuf,
     pub canon_web_dir: Option<PathBuf>,
@@ -107,6 +109,7 @@ impl AppState {
             redirect_uri.clone(),
         ));
         let catalog = Arc::new(CatalogClient::new(http.clone()));
+        let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
 
         let initial_settings: Settings = store.read("settings.json");
@@ -121,6 +124,7 @@ impl AppState {
             store,
             spotify,
             catalog,
+            lyrics,
             audio,
             web_dir,
             canon_web_dir,
@@ -189,6 +193,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/album", get(handle_album))
         .route("/api/liked/toggle", post(handle_liked_toggle))
         .route("/api/search", get(handle_search))
+        .route("/api/lyrics", get(handle_lyrics))
         .route("/api/resolve", post(handle_resolve))
         .route("/api/prefetch", post(handle_prefetch))
         .route("/api/stream/{id}", get(handle_stream))
@@ -1065,6 +1070,46 @@ async fn handle_search(
                 "albums": [],
             }))
         }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LyricsQuery {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+async fn handle_lyrics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LyricsQuery>,
+) -> Response {
+    let album_opt = if q.album.trim().is_empty() {
+        None
+    } else {
+        Some(q.album.as_str())
+    };
+    match state
+        .lyrics
+        .fetch(&q.title, &q.artist, album_opt, q.duration_ms)
+        .await
+    {
+        Ok(res) => json_ok(json!({
+            "ok": true,
+            "found": res.found,
+            "synced": res.synced,
+            "instrumental": res.instrumental,
+            "lines": res.lines,
+            "plainLyrics": res.plain_lyrics,
+            "source": res.source,
+        })),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
 }
