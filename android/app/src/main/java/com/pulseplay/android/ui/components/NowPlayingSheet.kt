@@ -58,6 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pulseplay.android.data.model.RepeatMode
@@ -65,6 +66,13 @@ import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.playback.BeatTelemetry
 import com.pulseplay.android.playback.PlaybackUiState
 import com.pulseplay.android.ui.theme.LocalPulseTheme
+import com.pulseplay.android.ui.theme.PulseThemeSpec
+
+internal fun nowPlayingBackdropBaseColor(theme: PulseThemeSpec): Color =
+    theme.bgOuter.copy(alpha = 1f)
+
+internal fun nowPlayingGlowAlpha(energy: Float): Float =
+    (0.30f + energy.coerceIn(0f, 1f) * 0.14f).coerceAtMost(0.46f)
 
 @Composable
 fun NowPlayingOverlay(
@@ -95,7 +103,6 @@ fun NowPlayingOverlay(
     var showVisualizer by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
 
-    // Expanding beat-ring ripple on detected bass hits (620ms matching desktop)
     val ringProgress = remember { Animatable(1f) }
     LaunchedEffect(telemetry.beatHitCount) {
         if (telemetry.beatHitCount > 0L) {
@@ -108,28 +115,33 @@ fun NowPlayingOverlay(
         (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Box(
+    Surface(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        dynamicAccent.copy(alpha = (0.30f + telemetry.energy * 0.14f).coerceAtMost(0.46f)),
-                        theme.bgOuter.copy(alpha = 0.96f),
-                        theme.bgOuter
-                    )
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
+            .pointerInput(Unit) {},
+        color = nowPlayingBackdropBaseColor(theme)
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            dynamicAccent.copy(alpha = nowPlayingGlowAlpha(telemetry.energy)),
+                            Color.Transparent,
+                            Color.Transparent
+                        )
+                    )
+                )
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
-            // Top bar
-            Row(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -237,7 +249,6 @@ fun NowPlayingOverlay(
                     }
                 }
             } else {
-                // Beat-reactive Album Cover / Full Spectrum Visualizer Stage
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -275,7 +286,6 @@ fun NowPlayingOverlay(
                         }
                     } else {
                         Box(contentAlignment = Alignment.Center) {
-                            // Expanding beat-hit ring
                             if (ringProgress.value < 0.98f) {
                                 Box(
                                     modifier = Modifier
@@ -315,7 +325,6 @@ fun NowPlayingOverlay(
 
             Spacer(Modifier.height(14.dp))
 
-            // Track title, artist link, like toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -422,7 +431,6 @@ fun NowPlayingOverlay(
 
             Spacer(Modifier.height(14.dp))
 
-            // Transport Controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -497,5 +505,6 @@ fun NowPlayingOverlay(
 
             Spacer(Modifier.height(10.dp))
         }
+    }
     }
 }

@@ -1,5 +1,6 @@
 package com.pulseplay.android
 
+import androidx.compose.ui.graphics.Color
 import com.pulseplay.android.data.audio.SponsorBlockClient
 import com.pulseplay.android.data.catalog.DeezerCatalogClient
 import com.pulseplay.android.data.model.Track
@@ -10,6 +11,9 @@ import com.pulseplay.android.data.stats.StatsRange
 import com.pulseplay.android.data.store.PulseStore
 import com.pulseplay.android.data.updater.AppUpdater
 import com.pulseplay.android.data.updater.SemVer
+import com.pulseplay.android.ui.components.nowPlayingBackdropBaseColor
+import com.pulseplay.android.ui.components.nowPlayingGlowAlpha
+import com.pulseplay.android.ui.theme.PulseThemes
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -233,5 +237,24 @@ class AndroidV120ParityTest {
 
         reloaded.clearListeningStats()
         assertTrue(PulseStore(dir).listeningStats.value.events.isEmpty())
+    }
+
+    @Test
+    fun nowPlayingBackdrop_alwaysUsesOpaqueBaseAcrossAllThemesAndClampedGlow() {
+        PulseThemes.allThemes.forEach { spec ->
+            val base = nowPlayingBackdropBaseColor(spec)
+            assertEquals(1f, base.alpha, 0.0001f)
+            assertEquals(spec.bgOuter.red, base.red, 0.0001f)
+            assertEquals(spec.bgOuter.green, base.green, 0.0001f)
+            assertEquals(spec.bgOuter.blue, base.blue, 0.0001f)
+        }
+
+        val translucentSpec = PulseThemes.CosmicDrift.copy(bgOuter = Color(0x55112233))
+        assertEquals(1f, nowPlayingBackdropBaseColor(translucentSpec).alpha, 0.0001f)
+
+        assertEquals(0.30f, nowPlayingGlowAlpha(-1f), 0.0001f)
+        assertEquals(0.30f, nowPlayingGlowAlpha(0f), 0.0001f)
+        assertEquals(0.44f, nowPlayingGlowAlpha(1f), 0.0001f)
+        assertEquals(0.44f, nowPlayingGlowAlpha(5f), 0.0001f)
     }
 }

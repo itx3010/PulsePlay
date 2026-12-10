@@ -102,7 +102,7 @@ const state = {
         loaded: false,
     },
     connected: false,
-    appVersion: '1.2.0',
+    appVersion: '1.2.1',
     updateStatus: null,
     updateToastDismissedVersion: '',
     redirectUri: 'http://127.0.0.1:43821/callback',
@@ -4988,7 +4988,7 @@ function renderWrappedCanvasCard(canvas, summary) {
     ctx.fillText('100% Local • Private on your device', pad, h - 54);
     ctx.textAlign = 'right';
     ctx.fillStyle = textSecondary;
-    ctx.fillText(`PulsePlay v${state.appVersion || '1.2.0'}`, w - pad, h - 54);
+    ctx.fillText(`PulsePlay v${state.appVersion || '1.2.1'}`, w - pad, h - 54);
     ctx.textAlign = 'left';
     return true;
 }
