@@ -102,6 +102,15 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — WebView2 native-shell hardening (`fix/desktop-hide-webview-browser-chrome`):
+  disabled WebView2 browser giveaways in `src/webview_host.rs` (default right-click context menus,
+  browser accelerator keys `F5`/`Ctrl+R`/`F12`/`Ctrl+P`/`Ctrl+S`/`Ctrl+F`, DevTools, zoom
+  hotkeys & pinch zoom, back/forward swipe gestures, Edge autofill popups, browser downloads, and
+  Edge Translate prompt via `--disable-features=Translate`; forced `wry::Theme::Dark`), and added
+  `NATIVE_SHELL_INIT_SCRIPT` suppressing UI chrome text selection (preserving `<input>`,
+  `<textarea>`, and `.inline-code`), image/link drag ghosts, middle-click autoscroll, and
+  `Ctrl+Wheel` zoom while keeping `F11` fullscreen IPC.
+
 - **2026-12-10** — Native Windows WebView2 desktop host (`feat/desktop-native-webview2-host`):
   added `tao 0.38` + `wry 0.58` (`src/webview_host.rs`) as the default desktop shell in
   `src/main.rs` rendering the exact original `web/` UI over the in-process loopback Axum server

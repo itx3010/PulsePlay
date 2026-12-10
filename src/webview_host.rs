@@ -43,9 +43,67 @@ pub fn media_command_script(cmd: MediaCommand) -> &'static str {
     }
 }
 
+#[cfg(any(windows, test))]
+const IPC_TOGGLE_FULLSCREEN: &str = "toggle-fullscreen";
+#[cfg(any(windows, test))]
+const WEBVIEW_BROWSER_ARGS: &str =
+    "--autoplay-policy=no-user-gesture-required --disable-features=Translate";
+#[cfg(any(windows, test))]
+const NATIVE_SHELL_INIT_SCRIPT: &str = r#"
+(function () {
+    function injectNativeShellStyle() {
+        if (document.getElementById('pulseplay-native-shell-style')) return;
+        const style = document.createElement('style');
+        style.id = 'pulseplay-native-shell-style';
+        style.textContent =
+            'html, body { user-select: none; -webkit-user-select: none; overscroll-behavior: none; }' +
+            'input, textarea, [contenteditable="true"] { user-select: text; -webkit-user-select: text; }' +
+            '.inline-code { user-select: all; -webkit-user-select: all; }' +
+            'img, a { -webkit-user-drag: none; }';
+        (document.head || document.documentElement).appendChild(style);
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectNativeShellStyle, { once: true });
+    } else {
+        injectNativeShellStyle();
+    }
+    window.addEventListener('keydown', function (event) {
+        if (event.key === 'F11') {
+            event.preventDefault();
+            if (window.ipc && typeof window.ipc.postMessage === 'function') {
+                window.ipc.postMessage('toggle-fullscreen');
+            }
+        }
+    }, true);
+    window.addEventListener('dragstart', function (event) {
+        if (!(event.target && event.target.closest && event.target.closest('[draggable="true"]'))) {
+            event.preventDefault();
+        }
+    }, true);
+    window.addEventListener('mousedown', function (event) {
+        if (event.button === 1) {
+            event.preventDefault();
+        }
+    }, true);
+    window.addEventListener('auxclick', function (event) {
+        if (event.button === 1) {
+            event.preventDefault();
+        }
+    }, true);
+    window.addEventListener('wheel', function (event) {
+        if (event.ctrlKey) {
+            event.preventDefault();
+        }
+    }, { capture: true, passive: false });
+})();
+"#;
+
 #[cfg(windows)]
 mod platform {
-    use super::{classify_navigation_url, media_command_script, NavigationDecision};
+    use super::{
+        classify_navigation_url, media_command_script, NavigationDecision, IPC_TOGGLE_FULLSCREEN,
+        NATIVE_SHELL_INIT_SCRIPT, WEBVIEW_BROWSER_ARGS,
+    };
     use crate::tray::{self, MediaCommand};
     use std::path::Path;
     use std::sync::mpsc;
@@ -56,20 +114,12 @@ mod platform {
     use tao::keyboard::KeyCode;
     use tao::platform::run_return::EventLoopExtRunReturn;
     use tao::window::{Fullscreen, Icon, Theme, Window, WindowBuilder};
-    use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+    use wry::{
+        NewWindowResponse, Theme as WebViewTheme, WebContext, WebViewBuilder,
+        WebViewBuilderExtWindows,
+    };
 
     const EMBED_FAVICON_PNG: &[u8] = include_bytes!("../web/favicon.png");
-    const IPC_TOGGLE_FULLSCREEN: &str = "toggle-fullscreen";
-    const FULLSCREEN_INIT_SCRIPT: &str = r#"
-window.addEventListener('keydown', function (event) {
-    if (event.key === 'F11') {
-        event.preventDefault();
-        if (window.ipc && typeof window.ipc.postMessage === 'function') {
-            window.ipc.postMessage('toggle-fullscreen');
-        }
-    }
-}, true);
-"#;
 
     #[derive(Debug)]
     enum UserEvent {
@@ -133,10 +183,17 @@ window.addEventListener('keydown', function (event) {
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(&app_url)
             .with_background_color((8, 8, 20, 255))
+            .with_theme(WebViewTheme::Dark)
             .with_autoplay(true)
-            .with_devtools(cfg!(debug_assertions))
-            .with_additional_browser_args("--autoplay-policy=no-user-gesture-required")
-            .with_initialization_script(FULLSCREEN_INIT_SCRIPT)
+            .with_devtools(false)
+            .with_default_context_menus(false)
+            .with_browser_accelerator_keys(false)
+            .with_hotkeys_zoom(false)
+            .with_back_forward_navigation_gestures(false)
+            .with_general_autofill_enabled(false)
+            .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+            .with_initialization_script(NATIVE_SHELL_INIT_SCRIPT)
+            .with_download_started_handler(|_, _| false)
             .with_ipc_handler(move |req| {
                 if req.body() == IPC_TOGGLE_FULLSCREEN {
                     let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen);
@@ -224,7 +281,10 @@ pub fn run_webview_desktop(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_navigation_url, media_command_script, NavigationDecision};
+    use super::{
+        classify_navigation_url, media_command_script, NavigationDecision, IPC_TOGGLE_FULLSCREEN,
+        NATIVE_SHELL_INIT_SCRIPT, WEBVIEW_BROWSER_ARGS,
+    };
     use crate::tray::MediaCommand;
 
     #[test]
@@ -291,5 +351,17 @@ mod tests {
         assert!(media_command_script(MediaCommand::Prev).contains("btn-prev"));
         assert!(media_command_script(MediaCommand::Stop).contains("audio-el"));
         assert!(media_command_script(MediaCommand::Stop).contains("pause()"));
+    }
+
+    #[test]
+    fn test_native_shell_hardening_constants() {
+        assert!(WEBVIEW_BROWSER_ARGS.contains("--autoplay-policy=no-user-gesture-required"));
+        assert!(WEBVIEW_BROWSER_ARGS.contains("--disable-features=Translate"));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains(IPC_TOGGLE_FULLSCREEN));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains("user-select: none"));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains("input, textarea"));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains("dragstart"));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains("event.button === 1"));
+        assert!(NATIVE_SHELL_INIT_SCRIPT.contains("event.ctrlKey"));
     }
 }
