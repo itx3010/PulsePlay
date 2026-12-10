@@ -384,6 +384,113 @@ impl CatalogClient {
         Ok(details)
     }
 
+    pub async fn get_autoplay_tracks(
+        &self,
+        seed_track_id: &str,
+        seed_artist_id: &str,
+        seed_artist_name: &str,
+        seed_title: &str,
+        exclude_ids: &[String],
+        exclude_keys: &[String],
+        limit: usize,
+    ) -> Result<Vec<Track>, String> {
+        let capped_limit = limit.clamp(1, 25);
+        let dz_track_id = extract_deezer_numeric_id(seed_track_id);
+
+        let mut artist_id = seed_artist_id.trim().to_string();
+        if !is_valid_deezer_id(&artist_id) {
+            artist_id.clear();
+        }
+        if artist_id.is_empty() && !seed_artist_name.trim().is_empty() {
+            let primary = primary_artist_name(seed_artist_name);
+            if !primary.is_empty() {
+                if let Some(a) = self.resolve_artist_basic_by_name(&primary).await {
+                    artist_id = a.id;
+                }
+            }
+        }
+        if artist_id.is_empty() && !seed_title.trim().is_empty() {
+            let q = format!("{} {}", seed_artist_name.trim(), seed_title.trim());
+            if let Ok(search) = self.search_catalog(q.trim()).await {
+                if let Some(first) = search.tracks.first() {
+                    if is_valid_deezer_id(&first.artist_id) {
+                        artist_id = first.artist_id.clone();
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<Track> = Vec::new();
+
+        if let Some(ref tid) = dz_track_id {
+            let related_path = format!("/track/{tid}/related?limit=20");
+            if let Ok(val) = self.dz_get(&related_path).await {
+                if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                    for raw in arr {
+                        if let Some(t) = map_dz_track(raw, None) {
+                            candidates.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_valid_deezer_id(&artist_id) {
+            let radio_path = format!("/artist/{artist_id}/radio?limit=25");
+            let (radio_res, top_res, related_artists) = tokio::join!(
+                self.dz_get(&radio_path),
+                self.get_artist_top_tracks(&artist_id, 15),
+                self.get_related_artists(&artist_id, 4),
+            );
+            if let Ok(radio_val) = radio_res {
+                if let Some(arr) = radio_val.get("data").and_then(Value::as_array) {
+                    for raw in arr {
+                        if let Some(t) = map_dz_track(raw, None) {
+                            candidates.push(t);
+                        }
+                    }
+                }
+            }
+            candidates.extend(top_res);
+
+            if candidates.len() < capped_limit * 2 && !related_artists.is_empty() {
+                let rel_futs = related_artists
+                    .iter()
+                    .take(2)
+                    .map(|ra| self.get_artist_top_tracks(&ra.id, 8));
+                for list in join_all(rel_futs).await {
+                    candidates.extend(list);
+                }
+            }
+        }
+
+        let mut id_set: HashSet<String> = exclude_ids
+            .iter()
+            .take(250)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !seed_track_id.trim().is_empty() {
+            id_set.insert(seed_track_id.trim().to_string());
+        }
+        let mut key_set: HashSet<String> = exclude_keys
+            .iter()
+            .take(250)
+            .map(|s| normalize_autoplay_key(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !seed_title.trim().is_empty() {
+            key_set.insert(track_autoplay_key(seed_artist_name, seed_title));
+        }
+
+        Ok(dedupe_autoplay_candidates(
+            candidates,
+            &id_set,
+            &key_set,
+            capped_limit,
+        ))
+    }
+
     pub async fn get_home_feed(
         &self,
         library: &Library,
@@ -982,4 +1089,120 @@ pub fn map_dz_album(alb: &Value) -> Option<AlbumSummary> {
             .to_string(),
         track_count: alb.get("nb_tracks").and_then(Value::as_u64).unwrap_or(0),
     })
+}
+
+pub fn extract_deezer_numeric_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("dz_").unwrap_or(trimmed);
+    if is_valid_deezer_id(stripped) {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn primary_artist_name(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    let lower = s.to_ascii_lowercase();
+    for sep in [",", "&", "feat.", "ft.", " x "] {
+        if let Some(idx) = lower.find(sep) {
+            if idx > 0 {
+                s = s[..idx].trim().to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+pub fn normalize_autoplay_key(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn track_autoplay_key(artist: &str, title: &str) -> String {
+    let clean_artist = primary_artist_name(artist).to_lowercase();
+    let clean_title = title
+        .split('(')
+        .next()
+        .unwrap_or(title)
+        .split('[')
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
+    normalize_autoplay_key(&format!("{clean_artist}::{clean_title}"))
+}
+
+pub fn dedupe_autoplay_candidates(
+    candidates: Vec<Track>,
+    exclude_ids: &HashSet<String>,
+    exclude_keys: &HashSet<String>,
+    limit: usize,
+) -> Vec<Track> {
+    let mut seen_ids = exclude_ids.clone();
+    let mut seen_keys = exclude_keys.clone();
+    let mut out = Vec::with_capacity(limit.min(candidates.len()));
+    for track in candidates {
+        if track.id.trim().is_empty() || track.title.trim().is_empty() {
+            continue;
+        }
+        let key = track_autoplay_key(&track.artist, &track.title);
+        if seen_ids.contains(&track.id) || seen_keys.contains(&key) {
+            continue;
+        }
+        seen_ids.insert(track.id.clone());
+        seen_keys.insert(key);
+        out.push(track);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str, artist: &str, title: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn test_extract_deezer_numeric_id() {
+        assert_eq!(extract_deezer_numeric_id("dz_123456"), Some("123456".to_string()));
+        assert_eq!(extract_deezer_numeric_id("98765"), Some("98765".to_string()));
+        assert_eq!(extract_deezer_numeric_id("sp_3n3Ppam7vgaVa1iaRUc9Lp"), None);
+        assert_eq!(extract_deezer_numeric_id(""), None);
+    }
+
+    #[test]
+    fn test_dedupe_autoplay_candidates_filters_ids_and_normalized_titles() {
+        let candidates = vec![
+            mk_track("dz_1", "Amr Diab", "Tamally Maak"),
+            mk_track("dz_2", "Amr Diab", "Tamally Maak (Remastered)"),
+            mk_track("dz_3", "Amr Diab feat. Guest", "Nour El Ein"),
+            mk_track("dz_4", "Amr Diab", "Nour El Ein"),
+            mk_track("dz_5", "Sherine", "Sabry Aalil"),
+            mk_track("dz_6", "Elissa", "Ajmal Ihssas"),
+        ];
+        let mut excl_ids = HashSet::new();
+        excl_ids.insert("dz_1".to_string());
+        let mut excl_keys = HashSet::new();
+        excl_keys.insert(track_autoplay_key("Amr Diab", "Tamally Maak"));
+
+        let res = dedupe_autoplay_candidates(candidates, &excl_ids, &excl_keys, 2);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].id, "dz_3");
+        assert_eq!(res[1].id, "dz_5");
+    }
 }
