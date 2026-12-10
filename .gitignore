@@ -1,5 +1,6 @@
 # Personal user data, Spotify OAuth tokens, playlists, listening history, and browser profile
 /data/
+assets/vendor/
 
 # Rust & CMake build outputs
 target/

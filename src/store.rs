@@ -22,6 +22,10 @@ impl JsonStore {
         }
     }
 
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.data_dir.as_path()
+    }
+
     pub fn file_path(&self, name: &str) -> PathBuf {
         self.data_dir.join(name)
     }

@@ -1,3 +1,4 @@
+use crate::bundled_deps;
 use crate::models::Track;
 use crate::store::JsonStore;
 
@@ -144,6 +145,8 @@ fn default_stream_headers() -> HashMap<String, String> {
 pub struct YtDlpStatus {
     pub available: bool,
     pub version: String,
+    #[serde(default)]
+    pub bundled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -243,6 +246,7 @@ impl Drop for InflightGuard {
 
 struct CachedYtDlp {
     status: YtDlpStatus,
+    program: PathBuf,
     checked_at: Instant,
 }
 
@@ -297,14 +301,28 @@ impl AudioResolver {
         }
     }
 
-    pub async fn check_yt_dlp(&self) -> YtDlpStatus {
+    async fn check_yt_dlp_inner(&self) -> (YtDlpStatus, PathBuf) {
         let mut guard = self.yt_dlp_status.lock().await;
         if let Some(cached) = guard.as_ref() {
-            if cached.status.available || cached.checked_at.elapsed() < NEGATIVE_YTDLP_TTL {
-                return cached.status.clone();
+            let program_still_valid = cached.program == Path::new("yt-dlp") || cached.program.is_file();
+            if program_still_valid
+                && (cached.status.available || cached.checked_at.elapsed() < NEGATIVE_YTDLP_TTL)
+            {
+                return (cached.status.clone(), cached.program.clone());
             }
         }
-        let mut cmd = Command::new("yt-dlp");
+
+        let data_dir = self.store.as_deref().map(|s| s.data_dir().to_path_buf());
+        let resolved = tokio::task::spawn_blocking(move || {
+            bundled_deps::resolve_yt_dlp(data_dir.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| bundled_deps::ResolvedYtDlp::SystemPath(PathBuf::from("yt-dlp")));
+
+        let program = resolved.program().to_path_buf();
+        let bundled = resolved.is_bundled();
+
+        let mut cmd = Command::new(&program);
         cmd.arg("--version")
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
@@ -316,17 +334,24 @@ impl AudioResolver {
             Ok(Ok(out)) if out.status.success() => YtDlpStatus {
                 available: true,
                 version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                bundled,
             },
             _ => YtDlpStatus {
                 available: false,
                 version: String::new(),
+                bundled: false,
             },
         };
         *guard = Some(CachedYtDlp {
             status: status.clone(),
+            program: program.clone(),
             checked_at: Instant::now(),
         });
-        status
+        (status, program)
+    }
+
+    pub async fn check_yt_dlp(&self) -> YtDlpStatus {
+        self.check_yt_dlp_inner().await.0
     }
 
     pub fn local_track_count(&self) -> usize {
@@ -501,12 +526,12 @@ impl AudioResolver {
     }
 
     async fn extract_with_yt_dlp(&self, targets: &[String]) -> Result<Vec<ExtractedItem>, String> {
-        let status = self.check_yt_dlp().await;
+        let (status, program) = self.check_yt_dlp_inner().await;
         if !status.available {
             return Err("yt-dlp is required to stream audio tracks (or configure a Local Music Folder in Settings).".to_string());
         }
 
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(&program);
         cmd.args([
             "--no-playlist",
             "--no-warnings",
@@ -614,14 +639,14 @@ impl AudioResolver {
     }
 
     pub async fn search_tracks_yt_dlp(&self, query: &str, limit: usize) -> Result<Vec<Track>, String> {
-        let status = self.check_yt_dlp().await;
+        let (status, program) = self.check_yt_dlp_inner().await;
         if !status.available {
-            return Err("yt-dlp is not available on PATH for live search.".to_string());
+            return Err("yt-dlp is not available for live search.".to_string());
         }
         let safe_limit = limit.clamp(1, 20);
         let search_arg = format!("ytsearch{safe_limit}:{}", query.trim());
 
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(&program);
         cmd.args([
             "--flat-playlist",
             "--no-warnings",
