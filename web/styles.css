@@ -2417,6 +2417,18 @@ html.window-maximized .win-icon-max {
     border: 1px solid var(--accent);
 }
 
+.toast.skip-toast {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border-color: var(--accent);
+}
+
+.toast.skip-toast .btn.sm {
+    flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .update-progress-fill { transition: none; }
 }

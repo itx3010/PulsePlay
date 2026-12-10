@@ -1605,3 +1605,39 @@ html, body {
   border: 1px solid var(--accent);
   vertical-align: middle;
 }
+
+.heartbeat-waveform {
+  position: relative;
+}
+
+.sb-markers-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.sb-marker-band {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 3px;
+  background: rgba(255, 166, 43, 0.42);
+}
+
+.sb-marker-band.promo {
+  background: rgba(168, 85, 247, 0.42);
+}
+
+.toast-undo-btn {
+  margin-left: 10px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}

@@ -1,4 +1,4 @@
-const CACHE_NAME = "pulseplay-pwa-v11";
+const CACHE_NAME = "pulseplay-pwa-v12";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -9,6 +9,7 @@ const SHELL_ASSETS = [
   "./js/deezer.js",
   "./js/spotify.js",
   "./js/lyrics.js",
+  "./js/sponsorblock.js",
   "./js/audio.js",
   "./js/app.js",
   "./icons/apple-touch-icon-180.png",

@@ -68,8 +68,13 @@ const state = {
         discordRpcEnabled: true,
         discordClientId: '',
         autoplayEnabled: true,
+        sponsorblockEnabled: true,
+        loudnessNormEnabled: false,
     },
     autoplayLoading: false,
+    skipSegments: [],
+    skippedSegmentIds: new Set(),
+    undoneSegmentIds: new Set(),
     miniPlayerMode: false,
     audioPopoverOpen: false,
     sleepTimerMode: 'off',
@@ -403,6 +408,7 @@ function hasNextTrackForCrossfade() {
 function applyEqToEngine() {
     state.settings.eqBands = normalizedEqBands(state.settings.eqBands);
     pulseEngine.setEq(state.settings.eqEnabled, state.settings.eqBands);
+    pulseEngine.setLoudnessNormalization(Boolean(state.settings.loudnessNormEnabled));
     updateAudioControlsIndicator();
 }
 
@@ -412,6 +418,8 @@ function persistAudioSettings(immediate = false) {
         eqPreset: state.settings.eqPreset || 'flat',
         eqBands: normalizedEqBands(state.settings.eqBands),
         crossfadeSec: Math.max(0, Math.min(12, Number(state.settings.crossfadeSec) || 0)),
+        loudnessNormEnabled: Boolean(state.settings.loudnessNormEnabled),
+        sponsorblockEnabled: state.settings.sponsorblockEnabled !== false,
     };
     clearTimeout(eqSaveTimer);
     const send = () => {
@@ -423,6 +431,62 @@ function persistAudioSettings(immediate = false) {
     };
     if (immediate) send();
     else eqSaveTimer = setTimeout(send, 220);
+}
+
+function showSkipUndoToast(seg, fromSec) {
+    const item = el(
+        'div',
+        { className: 'toast skip-toast', role: 'status' },
+        el('span', { text: `Skipped ${seg.label}` }),
+        el('button', {
+            className: 'btn ghost sm',
+            type: 'button',
+            text: 'Undo',
+            onclick: () => {
+                state.undoneSegmentIds.add(seg.uuid);
+                audioEl.currentTime = Math.max(0, fromSec - 0.2);
+                item.remove();
+            },
+        })
+    );
+    toastStack.appendChild(item);
+    setTimeout(() => item.remove(), 5500);
+}
+
+async function loadSponsorBlockForTrack(track, seq) {
+    state.skipSegments = [];
+    state.skippedSegmentIds = new Set();
+    state.undoneSegmentIds = new Set();
+    pulseEngine.setSkipSegments([], Number.isFinite(audioEl.duration) ? audioEl.duration : (track?.durationMs || 0) / 1000);
+    if (!track || state.settings.sponsorblockEnabled === false) return;
+    try {
+        const qs = new URLSearchParams();
+        if (track.youtubeId) qs.set('videoId', track.youtubeId);
+        if (track.id) qs.set('trackId', track.id);
+        const res = await api(`/api/sponsorblock?${qs.toString()}`);
+        if (seq !== state.playSeq) return;
+        const segs = Array.isArray(res.segments) ? res.segments : [];
+        state.skipSegments = segs;
+        const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : (track.durationMs || 0) / 1000;
+        pulseEngine.setSkipSegments(segs, dur);
+    } catch {}
+}
+
+function checkDesktopSponsorSkip(cur, dur) {
+    if (state.settings.sponsorblockEnabled === false || state.skipSegments.length === 0) return;
+    for (const seg of state.skipSegments) {
+        if (state.skippedSegmentIds.has(seg.uuid) || state.undoneSegmentIds.has(seg.uuid)) continue;
+        if (cur >= seg.startSec && cur < seg.endSec - 0.35) {
+            state.skippedSegmentIds.add(seg.uuid);
+            if (dur > 0 && seg.endSec >= dur - 1.2) {
+                playNext();
+            } else {
+                audioEl.currentTime = dur > 0 ? Math.min(dur - 0.25, seg.endSec) : seg.endSec;
+            }
+            showSkipUndoToast(seg, cur);
+            break;
+        }
+    }
 }
 
 function selectEqPreset(presetId) {
@@ -1887,6 +1951,7 @@ async function playQueueIndex(index) {
         state.isResolving = false;
         updatePlayButtonUi();
         updateNowPlayingBar(track, activeBadge);
+        loadSponsorBlockForTrack(track, mySeq);
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
         if (mySeq !== state.playSeq) return;
@@ -4156,6 +4221,67 @@ function renderThemesView() {
                 className: 'discord-hint',
                 text: 'Automatically queues deduped related tracks when your queue ends and repeat is off.',
             })
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Volume Normalization' }),
+                el('button', {
+                    className: `eq-switch${state.settings.loudnessNormEnabled ? ' on' : ''}`,
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': String(Boolean(state.settings.loudnessNormEnabled)),
+                    'aria-label': 'Enable Web Audio volume normalization',
+                    onclick: () => {
+                        state.settings.loudnessNormEnabled = !state.settings.loudnessNormEnabled;
+                        pulseEngine.ensureAudioGraph();
+                        applyEqToEngine();
+                        persistAudioSettings(true);
+                        if (state.audioPopoverOpen) renderAudioPopover();
+                        renderView();
+                        toast(state.settings.loudnessNormEnabled ? 'Volume normalization enabled.' : 'Volume normalization off.');
+                    },
+                })
+            ),
+            el('p', {
+                className: 'discord-hint',
+                text: 'Levels quiet and loud tracks smoothly alongside the 10-band EQ and crossfade.',
+            })
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'SponsorBlock Auto-Skip' }),
+                el('button', {
+                    className: `eq-switch${state.settings.sponsorblockEnabled !== false ? ' on' : ''}`,
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': String(state.settings.sponsorblockEnabled !== false),
+                    'aria-label': 'Enable SponsorBlock auto-skip',
+                    onclick: () => {
+                        state.settings.sponsorblockEnabled = state.settings.sponsorblockEnabled === false;
+                        persistAudioSettings(true);
+                        if (!state.settings.sponsorblockEnabled) {
+                            state.skipSegments = [];
+                            pulseEngine.setSkipSegments([], 0);
+                        } else if (currentTrack()) {
+                            loadSponsorBlockForTrack(currentTrack(), state.playSeq);
+                        }
+                        renderView();
+                        toast(state.settings.sponsorblockEnabled ? 'SponsorBlock auto-skip enabled.' : 'SponsorBlock auto-skip paused.');
+                    },
+                })
+            ),
+            el('p', {
+                className: 'discord-hint',
+                text: 'Skips non-music intros, outros, and sponsor segments on YouTube streams with instant Undo.',
+            })
         )
     );
 
@@ -5053,6 +5179,9 @@ audioEl.addEventListener('seeked', () => {
     schedulePresenceSync(false);
 });
 audioEl.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+        pulseEngine.setSkipSegments(state.skipSegments, audioEl.duration);
+    }
     if (!audioEl.paused) schedulePresenceSync(false);
 });
 audioEl.addEventListener('ended', () => {
@@ -5084,6 +5213,7 @@ audioEl.addEventListener('timeupdate', () => {
     timeCurEl.textContent = formatMs(cur * 1000);
     timeDurEl.textContent = formatMs(dur * 1000);
     if (dur > 0) {
+        checkDesktopSponsorSkip(cur, dur);
         const ratio = cur / dur;
         pulseEngine.setProgress(ratio);
         waveScrubber.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));

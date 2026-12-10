@@ -12,6 +12,7 @@ mod lyrics;
 mod models;
 mod native_audio;
 mod server;
+mod sponsorblock;
 mod spotify;
 mod store;
 mod tray;

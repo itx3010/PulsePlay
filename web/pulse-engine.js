@@ -130,6 +130,11 @@ export class PulseEngine {
         this.profile = generateHeartbeatProfile('default', 72);
         this.dragging = false;
         this.rafId = 0;
+        this.loudnessNormEnabled = false;
+        this.compressor = null;
+        this.normGainNode = null;
+        this.skipSegments = [];
+        this.trackDurationSec = 0;
 
         this.bindScrubber();
         this.startLoop();
@@ -159,6 +164,9 @@ export class PulseEngine {
                 node.gain.value = 0;
                 return node;
             });
+            this.compressor = this.ctx.createDynamicsCompressor();
+            this.normGainNode = this.ctx.createGain();
+            this.normGainNode.gain.value = 1;
             this.gainNode = this.ctx.createGain();
             this.gainNode.gain.value = 1;
             this.analyser = this.ctx.createAnalyser();
@@ -169,16 +177,59 @@ export class PulseEngine {
                 chain.connect(filter);
                 chain = filter;
             }
-            chain.connect(this.gainNode);
+            chain.connect(this.compressor);
+            this.compressor.connect(this.normGainNode);
+            this.normGainNode.connect(this.gainNode);
             this.gainNode.connect(this.analyser);
             this.analyser.connect(this.ctx.destination);
             this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
             this.applyEqNodes(true);
+            this.applyLoudnessNodes(true);
         } catch {
             this.analyser = null;
+            this.compressor = null;
+            this.normGainNode = null;
             this.gainNode = null;
             this.filters = [];
         }
+    }
+
+    applyLoudnessNodes(immediate = false) {
+        if (!this.ctx || !this.compressor || !this.normGainNode) return;
+        const now = this.ctx.currentTime;
+        const on = this.loudnessNormEnabled;
+        const threshold = on ? -18 : 0;
+        const knee = on ? 16 : 0;
+        const ratio = on ? 4 : 1;
+        const makeup = on ? 1.22 : 1.0;
+        if (immediate) {
+            this.compressor.threshold.setValueAtTime(threshold, now);
+            this.compressor.knee.setValueAtTime(knee, now);
+            this.compressor.ratio.setValueAtTime(ratio, now);
+            this.compressor.attack.setValueAtTime(0.006, now);
+            this.compressor.release.setValueAtTime(0.18, now);
+            this.normGainNode.gain.setValueAtTime(makeup, now);
+        } else {
+            this.compressor.threshold.setTargetAtTime(threshold, now, 0.03);
+            this.compressor.knee.setTargetAtTime(knee, now, 0.03);
+            this.compressor.ratio.setTargetAtTime(ratio, now, 0.03);
+            this.compressor.attack.setTargetAtTime(0.006, now, 0.03);
+            this.compressor.release.setTargetAtTime(0.18, now, 0.03);
+            this.normGainNode.gain.setTargetAtTime(makeup, now, 0.03);
+        }
+    }
+
+    setLoudnessNormalization(enabled) {
+        this.loudnessNormEnabled = Boolean(enabled);
+        this.applyLoudnessNodes(false);
+    }
+
+    setSkipSegments(segments, durationSec = 0) {
+        this.skipSegments = Array.isArray(segments) ? segments : [];
+        if (Number.isFinite(durationSec) && durationSec > 0) {
+            this.trackDurationSec = durationSec;
+        }
+        this.drawWaveform();
     }
 
     applyEqNodes(immediate = false) {
@@ -315,6 +366,20 @@ export class PulseEngine {
         const barW = Math.max(2, step * 0.56);
         const midY = h / 2;
         const headIdx = Math.floor(this.progress * n);
+
+        if (this.skipSegments.length > 0 && this.trackDurationSec > 0) {
+            for (const seg of this.skipSegments) {
+                const x0 = Math.max(0, Math.min(w, (seg.startSec / this.trackDurationSec) * w));
+                const x1 = Math.max(x0 + 3, Math.min(w, (seg.endSec / this.trackDurationSec) * w));
+                ctx.fillStyle =
+                    seg.category === 'music_offtopic'
+                        ? 'rgba(255, 166, 43, 0.36)'
+                        : 'rgba(168, 85, 247, 0.34)';
+                ctx.beginPath();
+                ctx.roundRect(x0, 2, x1 - x0, h - 4, 3);
+                ctx.fill();
+            }
+        }
 
         for (let i = 0; i < n; ++i) {
             const distFromHead = Math.abs(i - headIdx);
