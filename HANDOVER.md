@@ -14,14 +14,16 @@ Four self-contained clients share the same product concept and 12 themes (6 live
 static) while storing all personal user data locally:
 
 - **Windows desktop (`src/`, `web/`, `build.rs`, `Cargo.toml`)** — single native Rust binary
-  (`PulsePlay.exe`) using `gpui 0.2.2` + `rodio 0.23.0` + `axum` + `tokio` + `reqwest` + `windows-sys`.
-  Launches a native GPU-accelerated GPUI desktop window (`src/ui/`) backed by native Rust audio
-  playback (`src/native_audio.rs`) while keeping the loopback Axum server (`127.0.0.1:43821`,
-  override via `PULSEPLAY_PORT`) active for Spotify OAuth `/callback`, `--server-only`, and legacy
-  Chromium `--web` mode (`src/tray.rs`). Resolves audio from a local folder or InnerTube/`yt-dlp`
-  (`src/audio.rs`), queries Deezer catalog (`src/catalog.rs`), imports Spotify links/CSV/GDPR
-  JSON/PKCE OAuth (`src/spotify.rs`), and persists settings/playlists/caches in gitignored `data/`
-  (`src/store.rs`, `src/library_ops.rs`).
+  (`PulsePlay.exe`) using `tao 0.38` + `wry 0.58` (Microsoft Edge WebView2) + `axum` + `tokio` +
+  `reqwest` + `windows-sys` (with optional `--gpui` `gpui 0.2.2` + `rodio 0.23.0`, legacy
+  Chromium `--web`, and `--server-only` modes). By default launches a native Win32 WebView2 window
+  (`src/webview_host.rs`) rendering the embedded original `web/*` UI served by the in-process
+  loopback Axum server (`127.0.0.1:43821`, override via `PULSEPLAY_PORT`) with Win32
+  Minimize-to-Tray, single-instance restore, and global hardware media keys (`src/tray.rs`).
+  Resolves audio from a local folder or InnerTube/`yt-dlp` (`src/audio.rs`), queries Deezer
+  catalog (`src/catalog.rs`), imports Spotify links/CSV/GDPR JSON/PKCE OAuth (`src/spotify.rs`),
+  and persists settings/playlists/caches in gitignored `data/` (`src/store.rs`,
+  `src/library_ops.rs`).
 - **Safari PWA (`pwa/`)** — zero-server static web app deployed to GitHub Pages
   (`.github/workflows/pages-pwa.yml`). Modular ES modules in `pwa/js/` (`app.js`, `audio.js`,
   `deezer.js`, `spotify.js`, `store.js`, `themes.js`), tested with Node's built-in test runner
@@ -47,6 +49,12 @@ Each of these was a choice. Read the reason before reversing one. Add the date a
 3. **2026-12-09 (Alex)** — Migrated Windows desktop UI from Chromium `--app` web shell to a native
    GPU-rendered GPUI (`gpui 0.2.2`) app with native Rust audio (`rodio 0.23.0`), phased 1:1 with
    the existing web layout while keeping `web/`, `--server-only`, and `--web` intact.
+4. **2026-12-10 (Alex)** — Switched the default Windows desktop host to a native Microsoft Edge
+   WebView2 window (`tao 0.38` + `wry 0.58` in `src/webview_host.rs`) rendering the exact original
+   `web/` UI from the in-process Axum server, because `gpui 0.2.2` lacks Unicode BiDi/RTL Arabic
+   contextual glyph shaping on Windows, `rodio 0.23.0` default features lacked AAC/Opus decoders
+   for `yt-dlp` streams, and the user wanted the exact original `web/` UI with zero Chromium
+   browser chrome. Kept `--gpui`, `--web`, and `--server-only` flags intact.
 
 ## 4. Traps
 
@@ -81,11 +89,32 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
    `ios/PulsePlay/Services/SpotifyImporter.swift`, `switch ch` over `Array(content)` did not match
    `case "\r":` or `case "\n":` on CRLF Exportify CSVs, collapsing all lines into one row. Always
    match `case "\r\n", "\r", "\n":` when scanning Swift `Character`s for line endings.
+9. **`webview2-com-sys` links dynamically on MinGW GNU vs statically on MSVC** — On
+   `x86_64-pc-windows-msvc` (CI), `webview2-com-sys` links `WebView2LoaderStatic.lib` into
+   `PulsePlay.exe` (single-file binary). On `x86_64-pc-windows-gnu` (local MinGW), it imports
+   `WebView2Loader.dll` dynamically and exits `0xC0000135` if the DLL is not beside the `.exe`.
+   `build.rs` copies `WebView2Loader.dll` into `target/<profile>/` automatically for non-MSVC
+   Windows builds; copy `WebView2Loader.dll` alongside `PulsePlay.exe` whenever relocating a
+   MinGW-built binary (such as `build/PulsePlay.exe`).
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-10** — Native Windows WebView2 desktop host (`feat/desktop-native-webview2-host`):
+  added `tao 0.38` + `wry 0.58` (`src/webview_host.rs`) as the default desktop shell in
+  `src/main.rs` rendering the exact original `web/` UI over the in-process loopback Axum server
+  (with dark title bar, embedded icon, persistent `data/webview2` profile, autoplay enabled,
+  allow-listed URL navigation routing `https://accounts.spotify.com` to the system browser, `F11`
+  borderless fullscreen toggle, and full Win32 tray + global hardware media key bridging via
+  `tray::start_gpui_tray`). Kept `--gpui`, `--web`, and `--server-only` flags intact and added
+  automatic MinGW `WebView2Loader.dll` staging in `build.rs`. Verified `cargo test -j 4` (33/33
+  passed, 0 Rust warnings), `node --test pwa/tests/pwa.test.mjs` (12/12 passed), `cargo build
+  --release -j 4` (18.03 MB stripped `PulsePlay.exe` synced to `build/PulsePlay.exe`), live
+  `/api/resolve` (3.28s) + `/api/stream/` byte-range HTTP 206 (`audio/mp4`, 65,536 bytes in
+  110ms) on Tamally Maak, live native WebView2 visual QA (1376x899), minimize-to-tray +
+  single-instance restore, and clean `WM_CLOSE` exit 0 with 0 leftover processes.
 
 - **2026-12-10** — Multi-platform reliability, Windows Desktop CI, and unit test hardening (PRs
   #9–#13):

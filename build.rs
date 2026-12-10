@@ -39,5 +39,61 @@ fn main() {
         if let Err(e) = res.compile() {
             panic!("Failed compiling Windows icon resource: {e}");
         }
+
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+            let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+                Ok("x86_64") => "x64",
+                Ok("x86") => "x86",
+                Ok("aarch64") => "arm64",
+                _ => "x64",
+            };
+            if let Ok(out_dir) = std::env::var("OUT_DIR") {
+                let mut cursor = Some(std::path::PathBuf::from(out_dir));
+                let mut build_dir = None;
+                while let Some(dir) = cursor {
+                    if dir.file_name().and_then(|n| n.to_str()) == Some("build") {
+                        build_dir = Some(dir);
+                        break;
+                    }
+                    cursor = dir.parent().map(|p| p.to_path_buf());
+                }
+                if let Some(build_dir) = build_dir {
+                    if let Some(profile_dir) = build_dir.parent() {
+                        let mut candidates = Vec::new();
+                        if let Ok(entries) = std::fs::read_dir(&build_dir) {
+                            for entry in entries.flatten() {
+                                let name = entry.file_name();
+                                let name_str = name.to_string_lossy();
+                                if name_str == "webview2-com-sys" {
+                                    if let Ok(hashes) = std::fs::read_dir(entry.path()) {
+                                        for hash_dir in hashes.flatten() {
+                                            candidates.push(
+                                                hash_dir
+                                                    .path()
+                                                    .join("out")
+                                                    .join(arch)
+                                                    .join("WebView2Loader.dll"),
+                                            );
+                                        }
+                                    }
+                                } else if name_str.starts_with("webview2-com-sys-") {
+                                    candidates.push(
+                                        entry
+                                            .path()
+                                            .join("out")
+                                            .join(arch)
+                                            .join("WebView2Loader.dll"),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(dll) = candidates.into_iter().find(|p| p.is_file()) {
+                            let _ =
+                                std::fs::copy(&dll, profile_dir.join("WebView2Loader.dll"));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
