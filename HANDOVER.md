@@ -105,6 +105,31 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — PulsePlay v1.2.0 4-Feature Release (PRs #25–#28):
+  - **PR #25 (`feat/in-app-auto-updater`)**: added `src/updater.rs` (non-blocking GitHub Releases
+    `latest` check on launch + manual check in Settings, semver tag comparison against `Cargo.toml`
+    `1.2.0`, SHA-256 verification against release checksums/digests, staged download under
+    `data/updates/`, safe Windows `.exe` self-swap + `.old` cleanup on next launch) and
+    `/api/update/*` routes + toast/Settings card in `web/`.
+  - **PR #26 (`feat/endless-radio-autoplay`)**: added persisted Autoplay toggle (Queue panel +
+    Settings) and per-track/artist "Start Radio" across Desktop (`src/catalog.rs`, `src/server.rs`,
+    `web/`) and Safari PWA (`pwa/`, `sw.js` `v11`), fetching and deduplicating related Deezer tracks
+    (`/track/{id}/related`, `/artist/{id}/radio`, `/artist/{id}/top`) when the queue ends with repeat
+    off.
+  - **PR #27 (`feat/sponsorblock-and-loudness`)**: added fail-open cached SponsorBlock API segment
+    fetching (`src/sponsorblock.rs`, `pwa/js/sponsorblock.js`) for `music_offtopic`, `intro`,
+    `outro`, `sponsor`, `selfpromo`, and `interaction` segments with auto-skip, Undo toast, seek-bar
+    segment markers, and Settings toggle; added Web Audio API loudness normalization
+    (`DynamicsCompressorNode` + makeup gain alongside existing 10-band EQ/crossfade) across Desktop
+    (`web/pulse-engine.js`) and Safari PWA (`pwa/js/audio.js`, `sw.js` `v12`).
+  - **PR #28 (`feat/local-listening-stats`)**: added 100% local listening stats persistence and
+    analytics (`src/stats.rs` -> `data/listening-stats.json`, `/api/stats`, `/api/stats/record`,
+    `/api/stats/clear`; `pwa/js/stats.js` + `PulseStore` `pulseplay_pwa_stats_v1`, `sw.js` `v13`)
+    with seek-safe real-time listening session tracking, timezone-aware streaks, `This Week` /
+    `This Month` / `All Time` timeframes, themed **Pulse Wrapped** sidebar/Library views across all
+    17 themes, and one-click 1080×1350 Canvas PNG share-card export. Verified 73/73 Rust tests (0
+    Rust warnings) and 22/22 PWA tests.
+
 - **2026-12-10** — Desktop Stream Recovery & Safari PWA 2x Duration Fix
   (`fix/desktop-stream-and-safari-duration`): hardened `src/audio.rs` (`extract_with_yt_dlp` now
   enforces direct non-HLS HTTP(S) formats, rejects `.m3u8`/`manifest.googlevideo.com` URLs,
