@@ -2,6 +2,7 @@
 
 mod audio;
 mod catalog;
+mod downloads;
 mod library_ops;
 mod lyrics;
 mod models;

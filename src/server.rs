@@ -1,5 +1,6 @@
 use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
 use crate::catalog::CatalogClient;
+use crate::downloads::DownloadManager;
 use crate::lyrics::LyricsClient;
 use crate::models::{History, Library, Playlist, RecentTrack, Session, Settings, TopResult, Track};
 use crate::spotify::{
@@ -57,6 +58,7 @@ pub struct AppState {
     pub spotify: Arc<SpotifyClient>,
     pub catalog: Arc<CatalogClient>,
     pub lyrics: Arc<LyricsClient>,
+    pub downloads: Arc<DownloadManager>,
     pub audio: Arc<AudioResolver>,
     pub web_dir: PathBuf,
     pub canon_web_dir: Option<PathBuf>,
@@ -102,7 +104,7 @@ impl AppState {
         let canon_web_dir = std::fs::canonicalize(&web_dir).ok();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-        let store = Arc::new(JsonStore::new(data_dir));
+        let store = Arc::new(JsonStore::new(data_dir.clone()));
         let spotify = Arc::new(SpotifyClient::new(
             http.clone(),
             Arc::clone(&store),
@@ -110,6 +112,7 @@ impl AppState {
         ));
         let catalog = Arc::new(CatalogClient::new(http.clone()));
         let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
+        let downloads = Arc::new(DownloadManager::new(&data_dir, Arc::clone(&store)));
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
 
         let initial_settings: Settings = store.read("settings.json");
@@ -125,6 +128,7 @@ impl AppState {
             spotify,
             catalog,
             lyrics,
+            downloads,
             audio,
             web_dir,
             canon_web_dir,
@@ -194,6 +198,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/liked/toggle", post(handle_liked_toggle))
         .route("/api/search", get(handle_search))
         .route("/api/lyrics", get(handle_lyrics))
+        .route("/api/downloads", get(handle_downloads_list))
+        .route("/api/downloads/pin", post(handle_downloads_pin))
+        .route("/api/downloads/pin-playlist", post(handle_downloads_pin_playlist))
+        .route("/api/downloads/remove", post(handle_downloads_remove))
+        .route("/api/downloads/clear", post(handle_downloads_clear))
         .route("/api/resolve", post(handle_resolve))
         .route("/api/prefetch", post(handle_prefetch))
         .route("/api/stream/{id}", get(handle_stream))
@@ -256,6 +265,8 @@ async fn handle_state(State(state): State<Arc<AppState>>) -> Response {
     let library: Library = state.store.read("library.json");
     let session: Session = state.store.read("session.json");
     let yt = state.audio.check_yt_dlp().await;
+    let (offline_ids, offline_bytes) = state.downloads.offline_ids_and_bytes();
+    let offline_count = offline_ids.len();
     json_ok(json!({
         "settings": settings,
         "library": library,
@@ -263,6 +274,9 @@ async fn handle_state(State(state): State<Arc<AppState>>) -> Response {
         "redirectUri": state.redirect_uri,
         "ytDlp": yt,
         "localTrackCount": state.audio.local_track_count(),
+        "offlineIds": offline_ids,
+        "offlineCount": offline_count,
+        "offlineBytes": offline_bytes,
     }))
 }
 
@@ -1114,6 +1128,124 @@ async fn handle_lyrics(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinTrackBody {
+    track: Track,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PinPlaylistBody {
+    #[serde(default)]
+    tracks: Vec<Track>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RemoveDownloadBody {
+    #[serde(default)]
+    track_id: String,
+}
+
+async fn handle_downloads_list(State(state): State<Arc<AppState>>) -> Response {
+    let summary = state.downloads.summary().await;
+    json_ok(json!({
+        "ok": true,
+        "tracks": summary.tracks,
+        "offlineIds": summary.offline_ids,
+        "count": summary.count,
+        "totalBytes": summary.total_bytes,
+        "activeJobs": summary.active_jobs,
+    }))
+}
+
+async fn handle_downloads_pin(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PinTrackBody>,
+) -> Response {
+    match state
+        .downloads
+        .pin_track(body.track, &state.audio, &state.stream_http)
+        .await
+    {
+        Ok(entry) => {
+            let summary = state.downloads.summary().await;
+            json_ok(json!({
+                "ok": true,
+                "entry": entry,
+                "offlineIds": summary.offline_ids,
+                "count": summary.count,
+                "totalBytes": summary.total_bytes,
+                "activeJobs": summary.active_jobs,
+            }))
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_downloads_pin_playlist(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PinPlaylistBody>,
+) -> Response {
+    if body.tracks.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "No tracks provided.");
+    }
+    let total = body.tracks.len();
+    let (queued, already_downloaded) = state.downloads.enqueue_batch(
+        body.tracks,
+        Arc::clone(&state.audio),
+        state.stream_http.clone(),
+    );
+    let summary = state.downloads.summary().await;
+    json_ok(json!({
+        "ok": true,
+        "queued": queued,
+        "alreadyDownloaded": already_downloaded,
+        "total": total,
+        "offlineIds": summary.offline_ids,
+        "count": summary.count,
+        "totalBytes": summary.total_bytes,
+        "activeJobs": summary.active_jobs,
+    }))
+}
+
+async fn handle_downloads_remove(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RemoveDownloadBody>,
+) -> Response {
+    let id = body.track_id.trim();
+    if id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Track ID is required.");
+    }
+    match state.downloads.remove_track(id) {
+        Ok(removed) => {
+            let summary = state.downloads.summary().await;
+            json_ok(json!({
+                "ok": true,
+                "removed": removed,
+                "offlineIds": summary.offline_ids,
+                "count": summary.count,
+                "totalBytes": summary.total_bytes,
+            }))
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_downloads_clear(State(state): State<Arc<AppState>>) -> Response {
+    match state.downloads.clear_all() {
+        Ok(removed) => json_ok(json!({
+            "ok": true,
+            "removed": removed,
+            "offlineIds": [],
+            "count": 0,
+            "totalBytes": 0,
+        })),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ResolveBody {
@@ -1131,6 +1263,18 @@ async fn handle_resolve(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ResolveBody>,
 ) -> Response {
+    if !body.id.is_empty() {
+        if let Some(offline) = state.downloads.get_stream_entry(&body.id) {
+            let encoded = encode_path_segment(&offline.id);
+            return json_ok(json!({
+                "ok": true,
+                "streamUrl": format!("/api/stream/{encoded}"),
+                "sourceType": "offline",
+                "sourceTitle": offline.source_title,
+                "durationMs": offline.duration_ms,
+            }));
+        }
+    }
     match state
         .audio
         .resolve_track(ResolveInput {
@@ -1299,7 +1443,10 @@ async fn handle_stream(
     let q_artist = params.get("artist").cloned().unwrap_or_default();
     let q_yt_id = params.get("youtubeId").cloned().unwrap_or_default();
 
-    let mut entry = state.audio.get_cached(&track_id);
+    let mut entry = state
+        .downloads
+        .get_stream_entry(&track_id)
+        .or_else(|| state.audio.get_cached(&track_id));
     if entry.is_none() && (!q_title.is_empty() || !q_artist.is_empty() || !q_yt_id.is_empty()) {
         match state
             .audio

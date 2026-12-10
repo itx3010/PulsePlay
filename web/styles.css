@@ -1700,3 +1700,29 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, .wave-scrubbe
     .lyrics-line { transition: none; transform: none; }
     .lyrics-line.active { transform: none; }
 }
+
+.downloads-grad {
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    border: none;
+    color: #ffffff;
+}
+
+.dl-btn.pinned {
+    color: var(--secondary);
+}
+
+.dl-btn.busy {
+    opacity: 0.6;
+    pointer-events: none;
+}
+
+.offline-size-pill {
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--stroke);
+}
