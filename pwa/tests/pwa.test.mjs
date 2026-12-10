@@ -464,3 +464,69 @@ test("PulseStore exportBackupBundle and importBackupBundle handle merge, replace
 
   assert.throws(() => s2.importBackupBundle({ schemaVersion: 2, library: {} }, "merge"));
 });
+
+test("PlaybackController keeps loaded audio URL on unlockAudioOnGesture, reconciles stuck loading, and syncs finite duration", async () => {
+  const store = new PulseStore(makeMemoryStorage());
+  const mockAudio = makeMockAudio();
+  mockAudio.paused = true;
+  mockAudio.readyState = 4;
+  mockAudio.duration = Number.POSITIVE_INFINITY;
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    mockAudio.playCalls.push(mockAudio.src);
+    return Promise.resolve();
+  };
+  mockAudio.pause = () => {
+    mockAudio.paused = true;
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack() {
+      return { mode: "audio", videoId: "vid99999999", url: "https://example.com/full.m4a", bitrateKbps: 128, durationSec: 215 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const track = { id: "dz_77", title: "Safari Fix", artist: "Artist", durationMs: 215000 };
+
+  await controller.playTrack(track, [track]);
+  assert.equal(mockAudio.src, "https://example.com/full.m4a");
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.isLoading, false);
+  assert.equal(controller.state.durationSec, 215);
+
+  controller.audioUnlocked = false;
+  controller.unlockAudioOnGesture();
+  assert.equal(mockAudio.src, "https://example.com/full.m4a");
+
+  mockAudio.dispatch("waiting");
+  assert.equal(controller.state.isLoading, true);
+  mockAudio.currentTime = 42.5;
+  mockAudio.duration = 214.2;
+  mockAudio.dispatch("timeupdate");
+  assert.equal(controller.state.isLoading, false);
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.positionSec, 42.5);
+  assert.equal(controller.state.durationSec, 214.2);
+
+  controller.pause();
+  assert.equal(controller.state.isPlaying, false);
+  assert.equal(controller.state.isLoading, false);
+
+  controller.resume();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.isLoading, false);
+  controller.pause();
+});
+
+test("Safari PWA caches play button DOM state, syncs lyrics from positionSec, and exposes playlist add controls", () => {
+  const appSrc = fs.readFileSync(path.join(pwaRoot, "js/app.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(pwaRoot, "index.html"), "utf8");
+  assert.ok(appSrc.includes("state.lastPlayBtnState"));
+  assert.ok(appSrc.includes("ps.positionSec"));
+  assert.ok(!appSrc.includes("ps.currentTimeSec"));
+  assert.ok(appSrc.includes("openAddSongsToPlaylistSheet"));
+  assert.ok(appSrc.includes("data-pl-add-songs"));
+  assert.ok(htmlSrc.includes('id="btn-mini-add-pl"'));
+  assert.ok(htmlSrc.includes('id="btn-np-add-pl"'));
+});

@@ -382,6 +382,11 @@ export class PlaybackController {
     this._playToken = 0;
     this._beatInterval = null;
     this._ytPollInterval = null;
+    this._audioTimeInterval = null;
+    this._ytStallTimer = null;
+    this._ytTrackStarted = false;
+    this._resolvedDurationSec = 0;
+    this._lastMediaSessionPosSync = 0;
     this._sleepInterval = null;
     this._onSleepFinished = null;
     this._beatPhase = 0;
@@ -399,15 +404,20 @@ export class PlaybackController {
     return () => this.listeners.delete(fn);
   }
 
-  _emit() {
+  _emit(kind = "state") {
     for (const fn of this.listeners) {
-      try { fn(this.state); } catch {}
+      try { fn(this.state, kind); } catch {}
     }
   }
 
-  _setState(patch) {
+  _setState(patch, kind = "state") {
     Object.assign(this.state, patch);
-    this._emit();
+    this._emit(kind);
+  }
+
+  _hasRealAudioSrc() {
+    const src = String(this.audio?.src || "");
+    return Boolean(src) && src !== SILENT_WAV_DATA_URI;
   }
 
   _isSilentUnlockActive() {
@@ -415,7 +425,7 @@ export class PlaybackController {
   }
 
   unlockAudioOnGesture() {
-    if (!this.audio || this.audioUnlocked) return;
+    if (!this.audio || this.audioUnlocked || this._hasRealAudioSrc()) return;
     try {
       this._unlockingAudio = true;
       this.audio.src = SILENT_WAV_DATA_URI;
@@ -432,31 +442,117 @@ export class PlaybackController {
     }
   }
 
+  _computeEffectiveDuration(rawDuration = NaN) {
+    if (Number.isFinite(rawDuration) && rawDuration > 0.5) {
+      return rawDuration;
+    }
+    if (this._resolvedDurationSec > 0) {
+      return this._resolvedDurationSec;
+    }
+    const metaSec = (Number(this.state.currentTrack?.durationMs) || 0) / 1000;
+    if (Number.isFinite(metaSec) && metaSec > 0) {
+      return metaSec;
+    }
+    return this.state.durationSec > 0 ? this.state.durationSec : 0;
+  }
+
+  _syncAudioProgress(forceMediaSession = false) {
+    if (!this.audio || this._isSilentUnlockActive() || this.activeMode === "youtube-iframe" || !this._hasRealAudioSrc()) {
+      return;
+    }
+    const rawPos = Number.isFinite(this.audio.currentTime) && this.audio.currentTime >= 0
+      ? this.audio.currentTime
+      : this.state.positionSec;
+    let dur = this._computeEffectiveDuration(this.audio.duration);
+    if (dur > 0 && rawPos > dur) {
+      dur = rawPos;
+    }
+    const patch = { positionSec: rawPos, durationSec: dur };
+    const isActivelyPlaying =
+      this.audio.paused === false &&
+      this.audio.ended !== true &&
+      (this.audio.readyState === undefined || this.audio.readyState >= 2);
+    if (isActivelyPlaying && (!this.state.isPlaying || this.state.isLoading)) {
+      patch.isPlaying = true;
+      patch.isLoading = false;
+      patch.error = null;
+      this._startBeatLoop();
+      this._startAudioTimePoll();
+      this._updateMediaSessionPlaybackState("playing");
+    }
+    this._setState(patch);
+    this._updateMediaSessionPosition(forceMediaSession);
+  }
+
+  _startAudioTimePoll() {
+    if (this._audioTimeInterval) return;
+    this._audioTimeInterval = setInterval(() => {
+      if (this.activeMode === "youtube-iframe" || !this.state.isPlaying) return;
+      this._syncAudioProgress(false);
+    }, 250);
+    if (typeof this._audioTimeInterval.unref === "function") this._audioTimeInterval.unref();
+  }
+
+  _stopAudioTimePoll() {
+    if (this._audioTimeInterval) {
+      clearInterval(this._audioTimeInterval);
+      this._audioTimeInterval = null;
+    }
+  }
+
+  _clearYtStallTimer() {
+    if (this._ytStallTimer) {
+      clearTimeout(this._ytStallTimer);
+      this._ytStallTimer = null;
+    }
+  }
+
   _bindAudioEvents() {
     if (!this.audio) return;
+    this.audio.addEventListener("play", () => {
+      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
+      if (this.audio.readyState === undefined || this.audio.readyState >= 2) {
+        this._setState({ isPlaying: true, isLoading: false, error: null });
+        this._startBeatLoop();
+        this._startAudioTimePoll();
+        this._updateMediaSessionPlaybackState("playing");
+      }
+    });
     this.audio.addEventListener("playing", () => {
       if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
       this._setState({ isPlaying: true, isLoading: false, error: null });
       this._startBeatLoop();
-      this._updateMediaSessionPosition();
+      this._startAudioTimePoll();
+      this._updateMediaSessionPlaybackState("playing");
+      this._syncAudioProgress(true);
     });
     this.audio.addEventListener("pause", () => {
       if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
-      this._setState({ isPlaying: false });
       this._stopBeatLoop();
+      this._stopAudioTimePoll();
+      this._setState({ isPlaying: false, isLoading: false });
+      this._updateMediaSessionPlaybackState("paused");
+      this._updateMediaSessionPosition(true);
     });
     this.audio.addEventListener("waiting", () => {
       if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
+      if (this.audio.paused === true) return;
       this._setState({ isLoading: true });
     });
+    this.audio.addEventListener("loadedmetadata", () => {
+      this._syncAudioProgress(true);
+    });
+    this.audio.addEventListener("durationchange", () => {
+      this._syncAudioProgress(true);
+    });
+    this.audio.addEventListener("canplay", () => {
+      this._syncAudioProgress(false);
+    });
+    this.audio.addEventListener("seeked", () => {
+      this._syncAudioProgress(true);
+    });
     this.audio.addEventListener("timeupdate", () => {
-      if (this._isSilentUnlockActive() || this.activeMode === "youtube-iframe") return;
-      const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
-      const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0
-        ? this.audio.duration
-        : (this.state.currentTrack?.durationMs || 0) / 1000;
-      this._setState({ positionSec: pos, durationSec: dur });
-      this._updateMediaSessionPosition();
+      this._syncAudioProgress(false);
     });
     this.audio.addEventListener("ended", () => {
       if (this._isSilentUnlockActive()) {
@@ -464,6 +560,8 @@ export class PlaybackController {
         return;
       }
       if (this.activeMode === "youtube-iframe") return;
+      this._stopBeatLoop();
+      this._stopAudioTimePoll();
       this._handleTrackEnded();
     });
     this.audio.addEventListener("error", () => {
@@ -472,6 +570,7 @@ export class PlaybackController {
         return;
       }
       if (this.activeMode !== "audio" || !this.state.currentTrack) return;
+      this._stopAudioTimePoll();
       if (this.activeVideoId) {
         this.store.invalidateCachedStream?.(this.activeVideoId);
         this._playViaYouTubeIframe(this.activeVideoId, this._playToken).catch(() => {
@@ -497,6 +596,13 @@ export class PlaybackController {
     } catch {}
   }
 
+  _updateMediaSessionPlaybackState(playbackState) {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = playbackState;
+    } catch {}
+  }
+
   _updateMediaSessionMeta(track) {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !track) return;
     try {
@@ -514,16 +620,19 @@ export class PlaybackController {
     } catch {}
   }
 
-  _updateMediaSessionPosition() {
+  _updateMediaSessionPosition(force = false) {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const now = Date.now();
+    if (!force && now - this._lastMediaSessionPosSync < 950) return;
+    this._lastMediaSessionPosSync = now;
     try {
-      const dur = this.state.durationSec;
-      const pos = Math.min(this.state.positionSec, dur || 0);
-      if (dur > 0 && typeof navigator.mediaSession.setPositionState === "function") {
+      const dur = Number(this.state.durationSec);
+      const pos = Number(this.state.positionSec);
+      if (Number.isFinite(dur) && dur > 0 && Number.isFinite(pos) && typeof navigator.mediaSession.setPositionState === "function") {
         navigator.mediaSession.setPositionState({
           duration: dur,
-          playbackRate: 1,
-          position: Math.max(0, pos)
+          playbackRate: this.state.isPlaying ? 1 : 0,
+          position: Math.max(0, Math.min(pos, dur))
         });
       }
     } catch {}
@@ -581,6 +690,10 @@ export class PlaybackController {
     if (!track) return;
 
     this._stopYouTube();
+    this._stopBeatLoop();
+    this._stopAudioTimePoll();
+    this._resolvedDurationSec = 0;
+    this._ytTrackStarted = false;
     if (this.audio) {
       try { this.audio.pause(); } catch {}
     }
@@ -588,7 +701,6 @@ export class PlaybackController {
     this.store.recordPlay(track);
     this._updateMediaSessionMeta(track);
 
-    // Prefetch next 2 tracks in queue
     const upcoming = this.state.queue.slice(this.state.currentIndex + 1, this.state.currentIndex + 3);
     if (upcoming.length > 0) this.resolver.prefetchTracks(upcoming);
 
@@ -600,15 +712,26 @@ export class PlaybackController {
 
       if (resolved.mode === "audio" && resolved.url && this.audio) {
         this.activeMode = "audio";
+        this._resolvedDurationSec = Number(resolved.durationSec) > 0 ? Number(resolved.durationSec) : 0;
+        const initialDur = this._computeEffectiveDuration(NaN);
         this._setState({
           streamBadge: `HD M4A · ${resolved.bitrateKbps || 128}k`,
-          durationSec: resolved.durationSec || (track.durationMs || 0) / 1000
+          positionSec: 0,
+          durationSec: initialDur
         });
         this._unlockingAudio = false;
         this.audio.src = resolved.url;
-        this.audio.currentTime = 0;
+        try { this.audio.currentTime = 0; } catch {}
         try {
           await this.audio.play();
+          if (token !== this._playToken) return;
+          if (this.audio.paused === false) {
+            this._setState({ isPlaying: true, isLoading: false, error: null });
+            this._startBeatLoop();
+            this._startAudioTimePoll();
+            this._updateMediaSessionPlaybackState("playing");
+            this._syncAudioProgress(true);
+          }
         } catch (err) {
           if (token !== this._playToken) return;
           if (err?.name === "NotAllowedError") {
@@ -650,12 +773,24 @@ export class PlaybackController {
     }
     this.activeMode = "preview";
     this._unlockingAudio = false;
-    this._setState({ streamBadge: "Deezer Preview", error: null });
+    this._resolvedDurationSec = 30;
+    this._setState({ streamBadge: "Deezer Preview", positionSec: 0, durationSec: 30, error: null });
     this.audio.src = url;
-    this.audio.currentTime = 0;
-    this.audio.play().catch(() => {
-      this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
-    });
+    try { this.audio.currentTime = 0; } catch {}
+    const playRes = this.audio.play();
+    if (playRes && typeof playRes.then === "function") {
+      playRes.then(() => {
+        if (this.audio.paused === false) {
+          this._setState({ isPlaying: true, isLoading: false, error: null });
+          this._startBeatLoop();
+          this._startAudioTimePoll();
+          this._updateMediaSessionPlaybackState("playing");
+          this._syncAudioProgress(true);
+        }
+      }).catch(() => {
+        this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
+      });
+    }
   }
 
   _ensureYouTubeApi() {
@@ -678,9 +813,30 @@ export class PlaybackController {
     return this.ytReadyPromise;
   }
 
+  _armYtStallGuard(token) {
+    this._clearYtStallTimer();
+    this._ytStallTimer = setTimeout(() => {
+      if (token !== this._playToken || this.activeMode !== "youtube-iframe" || this._ytTrackStarted) return;
+      if (this.state.currentTrack?.previewUrl && this.audio) {
+        this._stopYouTube();
+        this._fallbackToPreview(this.state.currentTrack.previewUrl);
+      } else {
+        this._setState({ isLoading: false, isPlaying: false, error: "Tap Play to start audio" });
+      }
+    }, 4500);
+    if (typeof this._ytStallTimer.unref === "function") this._ytStallTimer.unref();
+  }
+
   async _playViaYouTubeIframe(videoId, token) {
     this.activeMode = "youtube-iframe";
-    this._setState({ streamBadge: "YouTube Full", isLoading: true, error: null });
+    this._ytTrackStarted = false;
+    this._setState({
+      streamBadge: "YouTube Full",
+      isLoading: true,
+      isPlaying: false,
+      positionSec: 0,
+      error: null
+    });
     await this._ensureYouTubeApi();
     if (token !== this._playToken) return;
 
@@ -691,6 +847,7 @@ export class PlaybackController {
       this.ytPlayer.loadVideoById(videoId);
       this.ytPlayer.playVideo();
       this._startYtPolling();
+      this._armYtStallGuard(token);
       return;
     }
 
@@ -721,22 +878,41 @@ export class PlaybackController {
             }
             e.target.playVideo();
             this._startYtPolling();
+            this._armYtStallGuard(token);
             finish();
           },
           onStateChange: (e) => {
             if (this.activeMode !== "youtube-iframe") return;
             const YTState = window.YT?.PlayerState;
             if (e.data === YTState?.PLAYING) {
-              this._setState({ isPlaying: true, isLoading: false, error: null });
+              this._ytTrackStarted = true;
+              this._clearYtStallTimer();
+              const dur = Number(this.ytPlayer?.getDuration?.() || 0);
+              const nextDur = Number.isFinite(dur) && dur > 0 ? dur : this.state.durationSec;
+              this._setState({ isPlaying: true, isLoading: false, error: null, durationSec: nextDur });
               this._startBeatLoop();
+              this._updateMediaSessionPlaybackState("playing");
+              this._updateMediaSessionPosition(true);
             } else if (e.data === YTState?.PAUSED) {
-              this._setState({ isPlaying: false });
+              this._clearYtStallTimer();
               this._stopBeatLoop();
+              this._setState({ isPlaying: false, isLoading: false });
+              this._updateMediaSessionPlaybackState("paused");
+              this._updateMediaSessionPosition(true);
+            } else if (e.data === YTState?.BUFFERING) {
+              this._setState({ isLoading: true });
+            } else if (e.data === YTState?.CUED) {
+              this._clearYtStallTimer();
+              this._stopBeatLoop();
+              this._setState({ isPlaying: false, isLoading: false });
             } else if (e.data === YTState?.ENDED) {
+              this._clearYtStallTimer();
+              this._stopBeatLoop();
               this._handleTrackEnded();
             }
           },
           onError: () => {
+            this._clearYtStallTimer();
             if (token === this._playToken && this.activeMode === "youtube-iframe") {
               this._fallbackToPreview();
             }
@@ -750,13 +926,31 @@ export class PlaybackController {
   _startYtPolling() {
     this._stopYtPolling();
     this._ytPollInterval = setInterval(() => {
-      if (this.activeMode !== "youtube-iframe" || !this.ytPlayer) return;
+      if (this.activeMode !== "youtube-iframe" || !this.ytPlayer || !this._ytTrackStarted) return;
       try {
-        const pos = Number(this.ytPlayer.getCurrentTime?.() || 0);
-        const dur = Number(this.ytPlayer.getDuration?.() || 0);
-        this._setState({ positionSec: pos, durationSec: dur || this.state.durationSec });
+        const rawPos = Number(this.ytPlayer.getCurrentTime?.());
+        const rawDur = Number(this.ytPlayer.getDuration?.());
+        const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.state.durationSec;
+        const pos = Number.isFinite(rawPos) && rawPos >= 0
+          ? (dur > 0 ? Math.min(rawPos, dur) : rawPos)
+          : this.state.positionSec;
+        const ytState = this.ytPlayer.getPlayerState?.();
+        const YTState = typeof window !== "undefined" ? window.YT?.PlayerState : null;
+        const patch = { positionSec: pos, durationSec: dur };
+        if (YTState && ytState === YTState.PLAYING && (!this.state.isPlaying || this.state.isLoading)) {
+          patch.isPlaying = true;
+          patch.isLoading = false;
+          this._startBeatLoop();
+        } else if (YTState && ytState === YTState.PAUSED && (this.state.isPlaying || this.state.isLoading)) {
+          patch.isPlaying = false;
+          patch.isLoading = false;
+          this._stopBeatLoop();
+        }
+        this._setState(patch);
+        this._updateMediaSessionPosition(false);
       } catch {}
-    }, 350);
+    }, 300);
+    if (typeof this._ytPollInterval.unref === "function") this._ytPollInterval.unref();
   }
 
   _stopYtPolling() {
@@ -768,6 +962,8 @@ export class PlaybackController {
 
   _stopYouTube() {
     this._stopYtPolling();
+    this._clearYtStallTimer();
+    this._ytTrackStarted = false;
     if (this.ytPlayer && typeof this.ytPlayer.pauseVideo === "function") {
       try { this.ytPlayer.pauseVideo(); } catch {}
     }
@@ -780,39 +976,69 @@ export class PlaybackController {
   }
 
   pause() {
+    this._stopBeatLoop();
+    this._stopAudioTimePoll();
+    this._clearYtStallTimer();
     if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
       try { this.ytPlayer.pauseVideo(); } catch {}
-      this._setState({ isPlaying: false });
-      this._stopBeatLoop();
+      this._setState({ isPlaying: false, isLoading: false });
+      this._updateMediaSessionPlaybackState("paused");
+      this._updateMediaSessionPosition(true);
       return;
     }
-    if (this.audio) this.audio.pause();
+    if (this.audio) {
+      try { this.audio.pause(); } catch {}
+    }
+    this._setState({ isPlaying: false, isLoading: false });
+    this._updateMediaSessionPlaybackState("paused");
+    this._updateMediaSessionPosition(true);
   }
 
   resume() {
     if (!this.state.currentTrack) return;
+    this._setState({ error: null });
     if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
-      try { this.ytPlayer.playVideo(); } catch {}
+      try {
+        this.ytPlayer.playVideo();
+        this._startYtPolling();
+      } catch {}
       return;
     }
-    if (this.audio && this.audio.src) {
-      this.audio.play().catch(() => {});
+    if (this._hasRealAudioSrc()) {
+      this._unlockingAudio = false;
+      const playRes = this.audio.play();
+      if (playRes && typeof playRes.then === "function") {
+        playRes.then(() => {
+          if (this.audio.paused === false) {
+            this._setState({ isPlaying: true, isLoading: false, error: null });
+            this._startBeatLoop();
+            this._startAudioTimePoll();
+            this._updateMediaSessionPlaybackState("playing");
+            this._syncAudioProgress(true);
+          }
+        }).catch(() => {
+          this._setState({ isPlaying: false, isLoading: false, error: "Tap Play to start audio" });
+        });
+      }
     } else {
       this._loadCurrentTrack();
     }
   }
 
   seek(seconds) {
-    const target = Math.max(0, Math.min(seconds, this.state.durationSec || seconds));
+    const dur = this.state.durationSec || this._computeEffectiveDuration(this.audio?.duration);
+    const clamped = Math.max(0, dur > 0 ? Math.min(seconds, dur) : seconds);
+    if (!Number.isFinite(clamped)) return;
     if (this.activeMode === "youtube-iframe" && this.ytPlayer) {
-      try { this.ytPlayer.seekTo(target, true); } catch {}
-      this._setState({ positionSec: target });
+      try { this.ytPlayer.seekTo(clamped, true); } catch {}
+      this._setState({ positionSec: clamped });
+      this._updateMediaSessionPosition(true);
       return;
     }
-    if (this.audio && Number.isFinite(target)) {
-      try { this.audio.currentTime = target; } catch {}
-      this._setState({ positionSec: target });
-      this._updateMediaSessionPosition();
+    if (this._hasRealAudioSrc()) {
+      try { this.audio.currentTime = clamped; } catch {}
+      this._setState({ positionSec: clamped });
+      this._updateMediaSessionPosition(true);
     }
   }
 
@@ -868,6 +1094,10 @@ export class PlaybackController {
       return true;
     }
     if (typeof window === "undefined" || !this.audio || typeof HTMLAudioElement === "undefined" || !(this.audio instanceof HTMLAudioElement)) {
+      return false;
+    }
+    const src = String(this.audio.src || "");
+    if (src.startsWith("http") && !src.startsWith(window.location?.origin || "") && this.audio.crossOrigin !== "anonymous") {
       return false;
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1004,8 +1234,9 @@ export class PlaybackController {
         const treb = band * (0.3 + 0.5 * Math.abs(Math.sin(t * 3.2 + i * 0.7)));
         spectrum[i] = Math.max(0.08, Math.min(1, bass * 0.75 + mid * 0.55 + treb * 0.35));
       }
-      this._setState({ beatEnergy: energy, spectrum });
+      this._setState({ beatEnergy: energy, spectrum }, "beat");
     }, 50);
+    if (typeof this._beatInterval.unref === "function") this._beatInterval.unref();
   }
 
   _stopBeatLoop() {
@@ -1013,6 +1244,6 @@ export class PlaybackController {
       clearInterval(this._beatInterval);
       this._beatInterval = null;
     }
-    this._setState({ beatEnergy: 0, spectrum: new Array(48).fill(0) });
+    this._setState({ beatEnergy: 0, spectrum: new Array(48).fill(0) }, "beat");
   }
 }
