@@ -1323,4 +1323,102 @@ html, body {
 .np-lyrics-plain { white-space: pre-wrap; font-size: 14px; line-height: 1.7; color: var(--text-secondary); }
 .np-lyrics-empty { display: flex; flex-direction: column; gap: 6px; padding: 24px 8px; color: var(--text-secondary); font-size: 13.5px; }
 .np-lyrics-empty strong { color: var(--text-primary); font-size: 15px; }
-#btn-np-lyrics.active { color: var(--accent); }
+#btn-np-lyrics.active, #btn-np-sleep.active { color: var(--accent); }
+
+.sleep-sheet-status {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.sleep-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sleep-option-btn {
+  appearance: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--stroke);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+
+.sleep-option-btn:active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pwa-eq-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px 4px;
+}
+
+.pwa-chip {
+  appearance: none;
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pwa-chip.active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pwa-eq-grid {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(28px, 1fr));
+  gap: 4px;
+  padding: 10px 10px 12px;
+  overflow-x: auto;
+}
+
+.pwa-eq-grid.disabled {
+  opacity: 0.45;
+}
+
+.pwa-eq-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.pwa-eq-db {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.pwa-eq-slider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 24px;
+  height: 96px;
+  accent-color: var(--accent);
+}
+
+.pwa-eq-freq {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}

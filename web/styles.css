@@ -1726,3 +1726,228 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, .wave-scrubbe
     background: var(--bg-elevated);
     border: 1px solid var(--stroke);
 }
+
+.audio-ctl-btn {
+    position: relative;
+    width: auto;
+    min-width: 32px;
+    padding: 0 7px;
+    gap: 5px;
+}
+
+.sleep-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    background: var(--accent-tint);
+    padding: 1px 6px;
+    border-radius: 999px;
+    line-height: 1.4;
+}
+
+.audio-popover {
+    position: fixed;
+    right: 20px;
+    bottom: 92px;
+    z-index: 95;
+    width: 332px;
+    padding: 16px;
+    border-radius: 16px;
+    background: var(--bg-panel);
+    border: 1px solid var(--stroke-strong);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.audio-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.audio-pop-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.audio-pop-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--stroke);
+}
+
+.audio-pop-section:first-of-type {
+    padding-top: 0;
+    border-top: 0;
+}
+
+.audio-pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.audio-pop-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.audio-pop-val {
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.audio-pop-val.active {
+    color: var(--accent);
+}
+
+.chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.audio-chip {
+    appearance: none;
+    border: 1px solid var(--stroke);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.audio-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--stroke-strong);
+}
+
+.audio-chip.active {
+    background: var(--accent-tint);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.eq-switch {
+    appearance: none;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid var(--stroke-strong);
+    background: var(--bg-elevated);
+    position: relative;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+    flex-shrink: 0;
+}
+
+.eq-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    transition: transform 140ms ease, background 140ms ease;
+}
+
+.eq-switch.on {
+    background: var(--accent-tint);
+    border-color: var(--accent);
+}
+
+.eq-switch.on::after {
+    transform: translateX(16px);
+    background: var(--accent);
+}
+
+.eq-panel {
+    grid-column: 1 / -1;
+}
+
+.eq-bands-grid {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 8px;
+    padding: 14px 10px 10px;
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--stroke);
+}
+
+.eq-bands-grid.disabled {
+    opacity: 0.48;
+}
+
+.eq-band-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+}
+
+.eq-band-db {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    min-width: 34px;
+    text-align: center;
+}
+
+.eq-band-db.changed {
+    color: var(--accent);
+}
+
+.eq-slider-wrap {
+    height: 132px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.eq-band-slider {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 24px;
+    height: 124px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    background: transparent;
+}
+
+.eq-band-freq {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.audio-range-full {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .eq-switch, .eq-switch::after, .audio-chip { transition: none; }
+}

@@ -102,6 +102,17 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — 10-Band EQ, Crossfade & Sleep Timer (`feat/audio-eq-crossfade-sleep`):
+  extended `Settings` and `SettingsPatch` in `src/models.rs` and `src/server.rs` with strict
+  boundary validation for `eq_enabled`, `eq_preset`, 10-band `eq_bands` (`-12.0..=12.0` dB), and
+  `crossfade_sec` (`0..=12`); inserted a 10-band `BiquadFilterNode` chain (`32 Hz` lowshelf,
+  `64..8k Hz` peaking, `16k Hz` highshelf) plus a rampable `GainNode` into `PulseEngine`
+  (`web/pulse-engine.js`) driving live EQ, smooth gain-ramped crossfade with manual-seek/skip
+  cancellation, and Sleep Timer (Off/15m/30m/45m/60m/End of Track with gentle fade-out and live
+  player-bar countdown badge) via the Audio Controls popover (`E`) and full 10-band vertical EQ
+  in Themes & Audio (`web/`); added Sleep Timer bottom sheet + 10-band EQ presets/sliders to
+  Safari PWA (`pwa/`, `sw.js` `v6`) with Rust and Node unit tests (40/40 Rust, 14/14 PWA).
+
 - **2026-12-10** — Offline Downloads & Pinning (`feat/offline-downloads-pinning`):
   added `src/downloads.rs` (`DownloadManager` storing pinned tracks under `data/downloads/` with
   SHA-256 generated filenames, 80 MB single-file cap, atomic writes, background batch pinning,

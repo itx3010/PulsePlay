@@ -6,12 +6,43 @@ const STORAGE_KEYS = {
   installBannerDismissed: "pulseplay_pwa_install_dismissed_v1"
 };
 
+export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+export const EQ_PRESETS = {
+  flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  "bass-boost": [6, 5, 4, 2, 0, 0, 1, 2, 2.5, 2],
+  vocal: [-2, -1, 0, 2, 4, 4.5, 3, 1.5, 0, -1],
+  electronic: [5, 4, 2, 0, -1, 1.5, 3, 4, 4.5, 3.5],
+  acoustic: [2, 1.5, 1, 0.5, 1.5, 1.5, 2, 2.5, 2, 1],
+  "late-night": [-4, -2.5, -1, 1, 2, 1.5, 0, -1.5, -3, -4]
+};
+
+export function sanitizeEqPreset(raw) {
+  const clean = String(raw || "flat").trim().toLowerCase();
+  if (clean === "custom" || Object.prototype.hasOwnProperty.call(EQ_PRESETS, clean)) {
+    return clean;
+  }
+  return "flat";
+}
+
+export function sanitizeEqBands(bands) {
+  const out = [];
+  for (let i = 0; i < EQ_FREQUENCIES.length; i++) {
+    const num = Number(Array.isArray(bands) ? bands[i] : 0);
+    out.push(Number.isFinite(num) ? Math.max(-12, Math.min(12, Math.round(num * 10) / 10)) : 0);
+  }
+  return out;
+}
+
 export const DEFAULT_SETTINGS = {
   themeId: "cosmic-drift",
   motionEnabled: true,
   visualizerEnabled: true,
   favoriteArtists: [],
-  customProxyUrl: ""
+  customProxyUrl: "",
+  eqEnabled: false,
+  eqPreset: "flat",
+  eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 };
 
 function safeParse(raw, fallback) {

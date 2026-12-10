@@ -2,7 +2,10 @@ use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
 use crate::catalog::CatalogClient;
 use crate::downloads::DownloadManager;
 use crate::lyrics::LyricsClient;
-use crate::models::{History, Library, Playlist, RecentTrack, Session, Settings, TopResult, Track};
+use crate::models::{
+    is_valid_eq_preset, sanitize_eq_bands, History, Library, Playlist, RecentTrack, Session,
+    Settings, TopResult, Track, EQ_BAND_COUNT, MAX_CROSSFADE_SEC,
+};
 use crate::spotify::{
     import_bulk_track_urls, import_public_spotify_url, import_spotify_export_file, iso_now,
     SpotifyClient,
@@ -292,6 +295,83 @@ struct SettingsPatch {
     favorite_genres: Option<Vec<String>>,
     favorite_artists: Option<Vec<String>>,
     minimize_to_tray: Option<bool>,
+    eq_enabled: Option<bool>,
+    eq_preset: Option<String>,
+    eq_bands: Option<Vec<f64>>,
+    crossfade_sec: Option<u8>,
+}
+
+fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), String> {
+    if let Some(ref preset) = body.eq_preset {
+        if !is_valid_eq_preset(preset) {
+            return Err("Invalid EQ preset.".to_string());
+        }
+    }
+    if let Some(ref bands) = body.eq_bands {
+        if bands.len() != EQ_BAND_COUNT || bands.iter().any(|v| !v.is_finite()) {
+            return Err("EQ bands must contain 10 finite dB values.".to_string());
+        }
+    }
+    if let Some(sec) = body.crossfade_sec {
+        if sec > MAX_CROSSFADE_SEC {
+            return Err("Crossfade must be between 0 and 12 seconds.".to_string());
+        }
+    }
+
+    if let Some(v) = body.spotify_client_id {
+        next.spotify_client_id = v.trim().to_string();
+    }
+    if let Some(v) = body.local_music_dir {
+        next.local_music_dir = v.trim().to_string();
+    }
+    if let Some(v) = body.theme {
+        next.theme = v.trim().to_string();
+    }
+    if let Some(v) = body.custom_css {
+        next.custom_css = v;
+    }
+    if let Some(v) = body.volume {
+        next.volume = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
+    }
+    if let Some(v) = body.onboarding_complete {
+        next.onboarding_complete = v;
+    }
+    if let Some(list) = body.favorite_genres {
+        next.favorite_genres = list
+            .into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .take(16)
+            .collect();
+    }
+    if let Some(list) = body.favorite_artists {
+        next.favorite_artists = list
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .take(24)
+            .collect();
+    }
+    if let Some(v) = body.minimize_to_tray {
+        next.minimize_to_tray = v;
+    }
+    if let Some(v) = body.eq_enabled {
+        next.eq_enabled = v;
+    }
+    if let Some(v) = body.eq_preset {
+        next.eq_preset = v.trim().to_ascii_lowercase();
+    }
+    if let Some(bands) = body.eq_bands {
+        next.eq_bands = sanitize_eq_bands(&bands);
+    }
+    if let Some(sec) = body.crossfade_sec {
+        next.crossfade_sec = sec;
+    }
+    Ok(())
 }
 
 async fn handle_settings(
@@ -299,6 +379,7 @@ async fn handle_settings(
     Json(body): Json<SettingsPatch>,
 ) -> Response {
     let dir_changed = body.local_music_dir.is_some();
+    let minimize_update = body.minimize_to_tray;
     let next = {
         let _guard = state.store_lock.lock().await;
         let mut next: Settings = match state.store.read_strict("settings.json") {
@@ -306,46 +387,10 @@ async fn handle_settings(
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
 
-        if let Some(v) = body.spotify_client_id {
-            next.spotify_client_id = v.trim().to_string();
+        if let Err(msg) = apply_settings_patch(&mut next, body) {
+            return json_err(StatusCode::BAD_REQUEST, msg);
         }
-        if let Some(v) = body.local_music_dir {
-            next.local_music_dir = v.trim().to_string();
-        }
-        if let Some(v) = body.theme {
-            next.theme = v.trim().to_string();
-        }
-        if let Some(v) = body.custom_css {
-            next.custom_css = v;
-        }
-        if let Some(v) = body.volume {
-            next.volume = if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.85
-            };
-        }
-        if let Some(v) = body.onboarding_complete {
-            next.onboarding_complete = v;
-        }
-        if let Some(list) = body.favorite_genres {
-            next.favorite_genres = list
-                .into_iter()
-                .map(|g| g.trim().to_string())
-                .filter(|g| !g.is_empty())
-                .take(16)
-                .collect();
-        }
-        if let Some(list) = body.favorite_artists {
-            next.favorite_artists = list
-                .into_iter()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-                .take(24)
-                .collect();
-        }
-        if let Some(v) = body.minimize_to_tray {
-            next.minimize_to_tray = v;
+        if let Some(v) = minimize_update {
             state.minimize_to_tray.store(v, Ordering::Relaxed);
         }
 
@@ -355,7 +400,6 @@ async fn handle_settings(
         next
     };
 
-    // Only re-scan local music folder when localMusicDir was actually updated, off the async worker.
     let local_track_count = if dir_changed {
         let audio = Arc::clone(&state.audio);
         let dir = next.local_music_dir.clone();
@@ -1775,5 +1819,52 @@ mod tests {
         pl.tracks.retain(|x| x.id != "dz_2");
         assert_eq!(pl.tracks.len(), 1);
         assert_eq!(pl.tracks[0].id, "dz_1");
+    }
+
+    #[test]
+    fn test_settings_eq_and_crossfade_validation() {
+        let mut settings = Settings::default();
+        assert!(!settings.eq_enabled);
+        assert_eq!(settings.eq_preset, "flat");
+        assert_eq!(settings.eq_bands.len(), 10);
+        assert_eq!(settings.crossfade_sec, 0);
+
+        let valid_patch = SettingsPatch {
+            eq_enabled: Some(true),
+            eq_preset: Some("Bass-Boost".to_string()),
+            eq_bands: Some(vec![15.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 2.0, 2.5, -18.0]),
+            crossfade_sec: Some(6),
+            ..Default::default()
+        };
+        apply_settings_patch(&mut settings, valid_patch).expect("valid eq patch");
+        assert!(settings.eq_enabled);
+        assert_eq!(settings.eq_preset, "bass-boost");
+        assert_eq!(settings.eq_bands[0], 12.0);
+        assert_eq!(settings.eq_bands[9], -12.0);
+        assert_eq!(settings.crossfade_sec, 6);
+
+        let bad_preset = SettingsPatch {
+            eq_preset: Some("invalid-mode".to_string()),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, bad_preset).is_err());
+
+        let bad_band_len = SettingsPatch {
+            eq_bands: Some(vec![1.0, 2.0, 3.0]),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, bad_band_len).is_err());
+
+        let bad_band_nan = SettingsPatch {
+            eq_bands: Some(vec![f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, bad_band_nan).is_err());
+
+        let bad_crossfade = SettingsPatch {
+            crossfade_sec: Some(13),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, bad_crossfade).is_err());
     }
 }

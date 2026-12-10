@@ -1,4 +1,4 @@
-import { PulseStore } from "./store.js";
+import { PulseStore, EQ_FREQUENCIES, EQ_PRESETS, sanitizeEqBands } from "./store.js";
 import {
   LIVE_THEMES,
   STATIC_THEMES,
@@ -72,6 +72,7 @@ const dom = {
   npSpectrum: document.getElementById("np-spectrum"),
   npTitle: document.getElementById("np-title"),
   btnNpArtist: document.getElementById("btn-np-artist"),
+  btnNpSleep: document.getElementById("btn-np-sleep"),
   btnNpLyrics: document.getElementById("btn-np-lyrics"),
   btnNpLike: document.getElementById("btn-np-like"),
   btnNpAddPl: document.getElementById("btn-np-add-pl"),
@@ -548,9 +549,32 @@ function renderLibrary() {
   `;
 }
 
+const PWA_EQ_LABELS = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
+const PWA_EQ_PRESETS = [
+  { id: "flat", label: "Flat" },
+  { id: "bass-boost", label: "Bass Boost" },
+  { id: "vocal", label: "Vocal" },
+  { id: "electronic", label: "Electronic" },
+  { id: "acoustic", label: "Acoustic" },
+  { id: "late-night", label: "Late Night" }
+];
+
+function formatSleepStatus(ps) {
+  if (ps.sleepTimerMode === "end-of-track") return "End of Track";
+  if (ps.sleepTimerMode === "timed" && ps.sleepTimerEndsAt > Date.now()) {
+    const sec = Math.max(0, Math.ceil((ps.sleepTimerEndsAt - Date.now()) / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+  return "Off";
+}
+
 function renderThemes() {
   const curTheme = store.settings.themeId;
   const stats = store.cacheStats();
+  const eqBands = sanitizeEqBands(store.settings.eqBands);
+  const sleepStatus = formatSleepStatus(playback.state);
 
   const renderCard = (t) => `
     <button type="button" class="theme-card ${curTheme === t.id ? "active" : ""}" data-select-theme="${esc(t.id)}">
@@ -573,6 +597,41 @@ function renderThemes() {
 
     <div class="section-head"><h2>Static Themes</h2><span>6 studio palettes</span></div>
     <div class="theme-grid">${STATIC_THEMES.map(renderCard).join("")}</div>
+
+    <div class="section-head"><h2>Audio &amp; Equalizer</h2></div>
+    <div class="setting-group">
+      <div class="setting-row">
+        <div>
+          <strong>Sleep Timer</strong>
+          <span class="tabular" id="themes-sleep-status">${esc(sleepStatus)}</span>
+        </div>
+        <button type="button" class="pill-btn secondary" id="btn-open-sleep-sheet" style="padding:7px 12px;font-size:12px;">Set Timer</button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>10-Band Equalizer</strong>
+          <span>Applies on Web Audio compatible streams</span>
+        </div>
+        <button type="button" class="toggle ${store.settings.eqEnabled ? "on" : ""}" id="toggle-eq" aria-label="Toggle equalizer"></button>
+      </div>
+      <div class="pwa-eq-presets">
+        ${PWA_EQ_PRESETS.map(
+          (p) =>
+            `<button type="button" class="pwa-chip ${store.settings.eqPreset === p.id && store.settings.eqEnabled ? "active" : ""}" data-eq-preset="${esc(p.id)}">${esc(p.label)}</button>`
+        ).join("")}
+      </div>
+      <div class="pwa-eq-grid ${store.settings.eqEnabled ? "" : "disabled"}">
+        ${EQ_FREQUENCIES.map(
+          (_, idx) => `
+            <div class="pwa-eq-col">
+              <span class="pwa-eq-db tabular" data-eq-val="${idx}">${eqBands[idx] > 0 ? `+${eqBands[idx].toFixed(0)}` : eqBands[idx].toFixed(0)}</span>
+              <input type="range" class="pwa-eq-slider" data-eq-band="${idx}" min="-12" max="12" step="1" value="${eqBands[idx]}" aria-label="${PWA_EQ_LABELS[idx]} Hz" />
+              <span class="pwa-eq-freq">${PWA_EQ_LABELS[idx]}</span>
+            </div>
+          `
+        ).join("")}
+      </div>
+    </div>
 
     <div class="section-head"><h2>Playback &amp; Performance</h2></div>
     <div class="setting-group">
@@ -839,6 +898,9 @@ function renderPlaybackUi(ps) {
 
   dom.npTimeCur.textContent = fmtTime(ps.positionSec);
   dom.npTimeDur.textContent = fmtTime(ps.durationSec);
+  dom.btnNpSleep?.classList.toggle("active", ps.sleepTimerMode !== "off");
+  const themesSleepEl = document.getElementById("themes-sleep-status");
+  if (themesSleepEl) themesSleepEl.textContent = formatSleepStatus(ps);
 
   // Heartbeat waveform bars
   if (state.currentWaveformTrackId !== track.id) {
@@ -1012,6 +1074,34 @@ function openSheet(title, html) {
 
 function closeSheet() {
   dom.sheetOverlay.classList.add("hidden");
+}
+
+function openSleepTimerSheet() {
+  const status = formatSleepStatus(playback.state);
+  const options = [
+    { id: "off", label: "Off", minutes: 0 },
+    { id: "15", label: "15 minutes", minutes: 15 },
+    { id: "30", label: "30 minutes", minutes: 30 },
+    { id: "60", label: "60 minutes", minutes: 60 },
+    { id: "end-of-track", label: "End of current track", minutes: 0 }
+  ];
+  openSheet(
+    "Sleep Timer",
+    `
+      <div class="sleep-sheet-status tabular">Current: <strong>${esc(status)}</strong></div>
+      <div class="sleep-option-list">
+        ${options
+          .map(
+            (opt) => `
+              <button type="button" class="sleep-option-btn" data-sleep-opt="${esc(opt.id)}" data-sleep-min="${opt.minutes}">
+                <span>${esc(opt.label)}</span>
+              </button>
+            `
+          )
+          .join("")}
+      </div>
+    `
+  );
 }
 
 function openQueueSheet() {
@@ -1230,6 +1320,7 @@ const toggleCurrentLike = () => {
 dom.btnMiniLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpAddPl.addEventListener("click", () => openAddToPlaylistSheet(playback.state.currentTrack));
+dom.btnNpSleep?.addEventListener("click", openSleepTimerSheet);
 dom.btnNpLyrics?.addEventListener("click", () => setPwaLyricsOpen(!state.npLyricsOpen));
 dom.npLyricsStage?.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-lyric-ms]");
@@ -1305,6 +1396,28 @@ dom.sheetBody.addEventListener("click", (e) => {
   if (row) {
     playback.playQueueAt(Number(row.dataset.queueIdx));
     closeSheet();
+    return;
+  }
+
+  const sleepOpt = e.target.closest("[data-sleep-opt]");
+  if (sleepOpt) {
+    const mode = sleepOpt.dataset.sleepOpt;
+    const mins = Number(sleepOpt.dataset.sleepMin) || 0;
+    const onDone = (kind) => {
+      showToast(kind === "end-of-track" ? "Sleep timer finished after track" : "Sleep timer paused playback");
+    };
+    if (mode === "off") {
+      playback.clearSleepTimer();
+      showToast("Sleep timer off");
+    } else if (mode === "end-of-track") {
+      playback.setSleepTimer("end-of-track", 0, onDone);
+      showToast("Sleep timer: End of track");
+    } else {
+      playback.setSleepTimer("timed", mins, onDone);
+      showToast(`Sleep timer set for ${mins}m`);
+    }
+    closeSheet();
+    if (state.tab === "themes") renderThemes();
     return;
   }
 
@@ -1453,6 +1566,28 @@ dom.mainScroll.addEventListener("click", (e) => {
     return;
   }
   if (e.target.closest("#btn-yt-search-fallback")) { runSearch(state.searchQuery, true); return; }
+  if (e.target.closest("#btn-open-sleep-sheet")) {
+    openSleepTimerSheet();
+    return;
+  }
+  if (e.target.closest("#toggle-eq")) {
+    const enabled = !store.settings.eqEnabled;
+    store.updateSettings({ eqEnabled: enabled });
+    playback.applyEq(enabled, store.settings.eqBands);
+    renderThemes();
+    return;
+  }
+  const eqPresetBtn = e.target.closest("[data-eq-preset]");
+  if (eqPresetBtn) {
+    const preset = eqPresetBtn.dataset.eqPreset;
+    const bands = (EQ_PRESETS[preset] || EQ_PRESETS.flat).slice();
+    const enabled = preset !== "flat" ? true : store.settings.eqEnabled;
+    store.updateSettings({ eqEnabled: enabled, eqPreset: preset, eqBands: bands });
+    playback.applyEq(enabled, bands);
+    renderThemes();
+    showToast(`EQ: ${eqPresetBtn.textContent}`);
+    return;
+  }
   if (e.target.closest("#toggle-motion")) {
     store.updateSettings({ motionEnabled: !store.settings.motionEnabled });
     applyTheme();
@@ -1469,6 +1604,19 @@ dom.mainScroll.addEventListener("click", (e) => {
     renderThemes();
     showToast("Cleared audio cache");
   }
+});
+
+dom.mainScroll.addEventListener("input", (e) => {
+  const slider = e.target.closest("[data-eq-band]");
+  if (!slider) return;
+  const idx = Number(slider.dataset.eqBand);
+  const val = Number(slider.value) || 0;
+  const bands = sanitizeEqBands(store.settings.eqBands);
+  bands[idx] = val;
+  store.updateSettings({ eqEnabled: true, eqPreset: "custom", eqBands: bands });
+  playback.applyEq(true, bands);
+  const lbl = dom.mainScroll.querySelector(`[data-eq-val="${idx}"]`);
+  if (lbl) lbl.textContent = val > 0 ? `+${val}` : String(val);
 });
 
 dom.mainScroll.addEventListener("submit", (e) => {

@@ -1,3 +1,5 @@
+import { EQ_FREQUENCIES, sanitizeEqBands } from "./store.js";
+
 const SEED_INVIDIOUS_MIRRORS = [
   "https://yt.chocolatemoo53.com",
   "https://inv.nadeko.net",
@@ -372,13 +374,21 @@ export class PlaybackController {
       streamBadge: "",
       error: null,
       beatEnergy: 0,
-      spectrum: new Array(48).fill(0)
+      spectrum: new Array(48).fill(0),
+      sleepTimerMode: "off",
+      sleepTimerEndsAt: 0
     };
 
     this._playToken = 0;
     this._beatInterval = null;
     this._ytPollInterval = null;
+    this._sleepInterval = null;
+    this._onSleepFinished = null;
     this._beatPhase = 0;
+    this._audioCtx = null;
+    this._eqFilters = [];
+    this._eqEnabled = Boolean(store?.settings?.eqEnabled);
+    this._eqBands = sanitizeEqBands(store?.settings?.eqBands);
 
     this._bindAudioEvents();
     this._bindMediaSession();
@@ -850,7 +860,125 @@ export class PlaybackController {
     this._setState({ repeatMode: next });
   }
 
+  _ensureEqGraph() {
+    if (this._audioCtx) {
+      if (this._audioCtx.state === "suspended") {
+        this._audioCtx.resume().catch(() => {});
+      }
+      return true;
+    }
+    if (typeof window === "undefined" || !this.audio || typeof HTMLAudioElement === "undefined" || !(this.audio instanceof HTMLAudioElement)) {
+      return false;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    try {
+      this._audioCtx = new AudioCtx();
+      const source = this._audioCtx.createMediaElementSource(this.audio);
+      this._eqFilters = EQ_FREQUENCIES.map((freq, idx) => {
+        const node = this._audioCtx.createBiquadFilter();
+        if (idx === 0) node.type = "lowshelf";
+        else if (idx === EQ_FREQUENCIES.length - 1) node.type = "highshelf";
+        else {
+          node.type = "peaking";
+          node.Q.value = 1.4;
+        }
+        node.frequency.value = freq;
+        node.gain.value = 0;
+        return node;
+      });
+      let chain = source;
+      for (const f of this._eqFilters) {
+        chain.connect(f);
+        chain = f;
+      }
+      chain.connect(this._audioCtx.destination);
+      return true;
+    } catch {
+      this._audioCtx = null;
+      this._eqFilters = [];
+      return false;
+    }
+  }
+
+  applyEq(enabled, bands) {
+    this._eqEnabled = Boolean(enabled);
+    this._eqBands = sanitizeEqBands(bands);
+    if (this._eqEnabled) {
+      this._ensureEqGraph();
+    }
+    if (!this._audioCtx || this._eqFilters.length !== EQ_FREQUENCIES.length) return;
+    const now = this._audioCtx.currentTime;
+    for (let i = 0; i < this._eqFilters.length; i++) {
+      const target = this._eqEnabled ? this._eqBands[i] : 0;
+      this._eqFilters[i].gain.setTargetAtTime(target, now, 0.02);
+    }
+  }
+
+  setSleepTimer(mode, minutes = 0, onFinished = null, nowMs = Date.now()) {
+    if (this._sleepInterval) {
+      clearInterval(this._sleepInterval);
+      this._sleepInterval = null;
+    }
+    if (this.audio && typeof this.audio.volume === "number") {
+      this.audio.volume = 1;
+    }
+    this._onSleepFinished = typeof onFinished === "function" ? onFinished : null;
+
+    if (mode === "off") {
+      this._setState({ sleepTimerMode: "off", sleepTimerEndsAt: 0 });
+      return;
+    }
+    if (mode === "end-of-track") {
+      this._setState({ sleepTimerMode: "end-of-track", sleepTimerEndsAt: 0 });
+      return;
+    }
+
+    const durationMs = Math.max(1000, Math.round(Number(minutes) * 60 * 1000));
+    const endsAt = nowMs + durationMs;
+    this._setState({ sleepTimerMode: "timed", sleepTimerEndsAt: endsAt });
+    this._sleepInterval = setInterval(() => this.tickSleepTimer(), 500);
+    if (typeof this._sleepInterval.unref === "function") this._sleepInterval.unref();
+  }
+
+  clearSleepTimer() {
+    this.setSleepTimer("off");
+  }
+
+  tickSleepTimer(nowMs = Date.now()) {
+    if (this.state.sleepTimerMode !== "timed") return false;
+    const remMs = this.state.sleepTimerEndsAt - nowMs;
+    if (remMs <= 0) {
+      if (this._sleepInterval) {
+        clearInterval(this._sleepInterval);
+        this._sleepInterval = null;
+      }
+      this.pause();
+      if (this.audio && typeof this.audio.volume === "number") {
+        this.audio.volume = 1;
+      }
+      const cb = this._onSleepFinished;
+      this._onSleepFinished = null;
+      this._setState({ sleepTimerMode: "off", sleepTimerEndsAt: 0 });
+      if (cb) cb("timed");
+      return true;
+    }
+    if (remMs <= 5000 && this.audio && typeof this.audio.volume === "number") {
+      this.audio.volume = Math.max(0.05, Math.min(1, remMs / 5000));
+    }
+    this._emit();
+    return false;
+  }
+
   _handleTrackEnded() {
+    if (this.state.sleepTimerMode === "end-of-track") {
+      this.pause();
+      const cb = this._onSleepFinished;
+      this._onSleepFinished = null;
+      this._setState({ sleepTimerMode: "off", sleepTimerEndsAt: 0 });
+      if (cb) cb("end-of-track");
+      return;
+    }
     if (this.state.repeatMode === "one") {
       this.seek(0);
       this.resume();

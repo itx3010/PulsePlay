@@ -96,6 +96,17 @@ export async function extractAlbumAccentRgb(imageUrl) {
     }
 }
 
+export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+export const EQ_PRESETS = {
+    flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    'bass-boost': [6, 5, 4, 2, 0, 0, 1, 2, 2.5, 2],
+    vocal: [-2, -1, 0, 2, 4, 4.5, 3, 1.5, 0, -1],
+    electronic: [5, 4, 2, 0, -1, 1.5, 3, 4, 4.5, 3.5],
+    acoustic: [2, 1.5, 1, 0.5, 1.5, 1.5, 2, 2.5, 2, 1],
+    'late-night': [-4, -2.5, -1, 1, 2, 1.5, 0, -1.5, -3, -4],
+};
+
 export class PulseEngine {
     constructor({ audioEl, waveCanvas, waveScrubber, visualizerCanvas, playAnchors, onSeekRatio }) {
         this.audioEl = audioEl;
@@ -107,6 +118,10 @@ export class PulseEngine {
 
         this.ctx = null;
         this.analyser = null;
+        this.gainNode = null;
+        this.filters = [];
+        this.eqEnabled = false;
+        this.eqBands = new Array(EQ_FREQUENCIES.length).fill(0);
         this.freqData = null;
         this.energy = 0;
         this.prevBass = 0;
@@ -132,15 +147,87 @@ export class PulseEngine {
         try {
             this.ctx = new AudioCtx();
             const source = this.ctx.createMediaElementSource(this.audioEl);
+            this.filters = EQ_FREQUENCIES.map((freq, idx) => {
+                const node = this.ctx.createBiquadFilter();
+                if (idx === 0) node.type = 'lowshelf';
+                else if (idx === EQ_FREQUENCIES.length - 1) node.type = 'highshelf';
+                else {
+                    node.type = 'peaking';
+                    node.Q.value = 1.4;
+                }
+                node.frequency.value = freq;
+                node.gain.value = 0;
+                return node;
+            });
+            this.gainNode = this.ctx.createGain();
+            this.gainNode.gain.value = 1;
             this.analyser = this.ctx.createAnalyser();
             this.analyser.fftSize = 256;
             this.analyser.smoothingTimeConstant = 0.78;
-            source.connect(this.analyser);
+            let chain = source;
+            for (const filter of this.filters) {
+                chain.connect(filter);
+                chain = filter;
+            }
+            chain.connect(this.gainNode);
+            this.gainNode.connect(this.analyser);
             this.analyser.connect(this.ctx.destination);
             this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+            this.applyEqNodes(true);
         } catch {
             this.analyser = null;
+            this.gainNode = null;
+            this.filters = [];
         }
+    }
+
+    applyEqNodes(immediate = false) {
+        if (!this.ctx || this.filters.length !== EQ_FREQUENCIES.length) return;
+        const now = this.ctx.currentTime;
+        for (let i = 0; i < this.filters.length; ++i) {
+            const target = this.eqEnabled ? this.eqBands[i] : 0;
+            const param = this.filters[i].gain;
+            if (immediate) {
+                param.cancelScheduledValues(now);
+                param.setValueAtTime(target, now);
+            } else {
+                param.setTargetAtTime(target, now, 0.018);
+            }
+        }
+    }
+
+    setEq(enabled, bands) {
+        this.eqEnabled = Boolean(enabled);
+        if (Array.isArray(bands) && bands.length === EQ_FREQUENCIES.length) {
+            this.eqBands = bands.map((v) => {
+                const n = Number(v);
+                return Number.isFinite(n) ? Math.max(-12, Math.min(12, n)) : 0;
+            });
+        }
+        this.applyEqNodes(false);
+    }
+
+    rampGain(targetGain, durationSec = 0) {
+        const clamped = Math.max(0.0001, Math.min(1, Number(targetGain) || 0.0001));
+        if (!this.ctx || !this.gainNode) return false;
+        const now = this.ctx.currentTime;
+        const param = this.gainNode.gain;
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(Math.max(0.0001, param.value), now);
+        if (durationSec > 0.02) {
+            param.linearRampToValueAtTime(clamped, now + durationSec);
+        } else {
+            param.setValueAtTime(clamped, now);
+        }
+        return true;
+    }
+
+    resetGain(targetGain = 1) {
+        if (!this.ctx || !this.gainNode) return;
+        const now = this.ctx.currentTime;
+        const param = this.gainNode.gain;
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(Math.max(0.0001, Math.min(1, targetGain)), now);
     }
 
     setTrackSeed(seed) {
