@@ -2035,3 +2035,238 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, .wave-scrubbe
         grid-template-columns: 1fr;
     }
 }
+
+.native-win-controls {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    margin-left: 2px;
+}
+
+html.native-window .sp-topbar {
+    grid-template-columns: 210px minmax(240px, 1fr) auto;
+    padding-right: 10px;
+}
+
+html.native-window .native-win-controls {
+    display: inline-flex;
+}
+
+.win-chrome-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--stroke-strong);
+    margin: 0 4px;
+    flex-shrink: 0;
+}
+
+.win-ctl-btn {
+    appearance: none;
+    border: 0;
+    width: 34px;
+    height: 30px;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 110ms ease, color 110ms ease, transform 80ms ease;
+}
+
+.win-ctl-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.win-ctl-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.win-ctl-btn:active {
+    transform: scale(0.93);
+}
+
+.win-ctl-btn.close:hover {
+    background: var(--danger);
+    color: #ffffff;
+}
+
+.win-ctl-btn.mini-active {
+    background: var(--accent-tint);
+    color: var(--accent);
+}
+
+html:not(.window-maximized) .win-icon-restore {
+    display: none;
+}
+
+html.window-maximized .win-icon-max {
+    display: none;
+}
+
+.mini-bar-head {
+    display: none;
+}
+
+.discord-section {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--stroke);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.discord-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.field-error-text {
+    font-size: 12px;
+    color: var(--danger);
+    min-height: 16px;
+}
+
+body.mini-player-mode .sp-topbar,
+body.mini-player-mode .sp-workspace,
+body.mini-player-mode .pulse-overlay,
+body.mini-player-mode .audio-popover,
+body.mini-player-mode .onboarding-modal,
+body.mini-player-mode .pl-modal {
+    display: none !important;
+}
+
+body.mini-player-mode .sp-player {
+    position: fixed;
+    inset: 0;
+    height: 100vh;
+    width: 100vw;
+    margin: 0;
+    padding: 8px 12px 9px;
+    border-radius: 0;
+    border: 1px solid rgba(var(--dynamic-rgb), calc(0.28 + var(--beat-energy) * 0.3));
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 5px;
+    background: color-mix(in srgb, var(--bg-panel) 92%, transparent);
+}
+
+body.mini-player-mode .mini-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 24px;
+    width: 100%;
+    cursor: grab;
+}
+
+body.mini-player-mode .mini-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+body.mini-player-mode .mini-brand-name {
+    font-family: var(--font-display);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+
+body.mini-player-mode .mini-pill {
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    background: var(--accent-tint);
+    padding: 1px 6px;
+    border-radius: 999px;
+}
+
+body.mini-player-mode .mini-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+body.mini-player-mode .win-ctl-btn.mini-ctl {
+    width: 26px;
+    height: 22px;
+    border-radius: 5px;
+}
+
+body.mini-player-mode .pl-left {
+    width: 100%;
+    gap: 10px;
+}
+
+body.mini-player-mode .np-cover {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+}
+
+body.mini-player-mode .np-meta {
+    flex: 1;
+}
+
+body.mini-player-mode .np-title {
+    font-size: 13.5px;
+}
+
+body.mini-player-mode .np-artist-link {
+    font-size: 11.5px;
+}
+
+body.mini-player-mode #btn-np-add-pl,
+body.mini-player-mode #btn-np-download,
+body.mini-player-mode #np-source,
+body.mini-player-mode #btn-shuffle,
+body.mini-player-mode #btn-repeat,
+body.mini-player-mode .pl-right {
+    display: none !important;
+}
+
+body.mini-player-mode .pl-center {
+    width: 100%;
+    gap: 3px;
+}
+
+body.mini-player-mode .transport-row {
+    gap: 16px;
+}
+
+body.mini-player-mode .sp-play-btn {
+    width: 34px;
+    height: 34px;
+}
+
+body.mini-player-mode .seek-row {
+    width: 100%;
+    gap: 8px;
+}
+
+body.mini-player-mode .wave-scrubber {
+    height: 20px;
+}
+
+body.mini-player-mode .time-num {
+    font-size: 10.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .win-ctl-btn {
+        transition: none;
+    }
+}

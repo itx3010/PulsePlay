@@ -60,7 +60,10 @@ const state = {
         eqPreset: 'flat',
         eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         crossfadeSec: 0,
+        discordRpcEnabled: true,
+        discordClientId: '',
     },
+    miniPlayerMode: false,
     audioPopoverOpen: false,
     sleepTimerMode: 'off',
     sleepTimerEndsAt: 0,
@@ -3401,6 +3404,92 @@ function renderThemesView() {
         placeholder: 'C:\\Users\\you\\Music',
         value: state.settings.localMusicDir || '',
     });
+    const discordSwitch = el('button', {
+        className: `eq-switch${state.settings.discordRpcEnabled !== false ? ' on' : ''}`,
+        type: 'button',
+        role: 'switch',
+        'aria-checked': String(state.settings.discordRpcEnabled !== false),
+        'aria-label': 'Enable Discord Rich Presence',
+        onclick: async () => {
+            const next = state.settings.discordRpcEnabled === false;
+            try {
+                const res = await api('/api/settings', {
+                    method: 'POST',
+                    body: JSON.stringify({ discordRpcEnabled: next }),
+                });
+                state.settings = res.settings;
+                schedulePresenceSync(true);
+                renderView();
+                toast(next ? 'Discord Rich Presence enabled.' : 'Discord Rich Presence paused.');
+            } catch (e) {
+                toast(e.message || 'Could not update Discord Rich Presence.', true);
+            }
+        },
+    });
+    const discordIdError = el('div', { className: 'field-error-text', text: '' });
+    const discordIdInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        inputmode: 'numeric',
+        maxlength: '22',
+        placeholder: 'Default Pulse Play App ID (optional)',
+        value: state.settings.discordClientId || '',
+    });
+    discordIdInput.addEventListener('input', () => {
+        discordIdError.textContent = '';
+    });
+    const discordSection = el(
+        'div',
+        { className: 'discord-section' },
+        el(
+            'div',
+            { className: 'audio-pop-row' },
+            el('span', { className: 'sync-col-title', text: 'Discord Rich Presence' }),
+            discordSwitch
+        ),
+        el('p', {
+            className: 'discord-hint',
+            text: 'Broadcasts your current song, artist, album art, and live progress bar to Discord Desktop automatically.',
+        }),
+        el(
+            'div',
+            { className: 'field' },
+            el('label', { text: 'Discord App Client ID (optional)' }),
+            discordIdInput,
+            discordIdError
+        ),
+        el(
+            'div',
+            { className: 'row-btns' },
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Save Discord ID',
+                onclick: async () => {
+                    const val = discordIdInput.value.trim();
+                    try {
+                        const res = await api('/api/settings', {
+                            method: 'POST',
+                            body: JSON.stringify({ discordClientId: val }),
+                        });
+                        state.settings = res.settings;
+                        schedulePresenceSync(true);
+                        toast(val ? 'Saved custom Discord App ID.' : 'Reset Discord App ID to default.');
+                    } catch (e) {
+                        discordIdError.textContent = e.message || 'Invalid Discord App ID.';
+                    }
+                },
+            }),
+            window.__PULSEPLAY_NATIVE__
+                ? el('button', {
+                      className: 'btn ghost',
+                      type: 'button',
+                      text: 'Mini Player (Ctrl+Shift+M)',
+                      onclick: () => postNativeIpc('window-mini-player'),
+                  })
+                : null
+        )
+    );
     const pAudio = el(
         'div',
         { className: 'panel' },
@@ -3430,7 +3519,8 @@ function renderThemesView() {
                     toast(`Indexed ${res.localTrackCount} local audio files.`);
                 },
             })
-        )
+        ),
+        discordSection
     );
 
     const eqBands = normalizedEqBands(state.settings.eqBands);
@@ -4213,7 +4303,13 @@ function togglePulseOverlay(open) {
     }
 }
 document.getElementById('pv-toggle-lyrics')?.addEventListener('click', () => setPulseViewLyrics(!state.pvLyricsOpen));
-document.getElementById('np-cover').addEventListener('click', () => togglePulseOverlay(true));
+document.getElementById('np-cover').addEventListener('click', () => {
+    if (state.miniPlayerMode) {
+        postNativeIpc('window-exit-mini-player');
+        return;
+    }
+    togglePulseOverlay(true);
+});
 document.getElementById('btn-expand-pulse').addEventListener('click', () => togglePulseOverlay(pulseOverlay.classList.contains('hidden')));
 document.getElementById('btn-close-pulse').addEventListener('click', () => togglePulseOverlay(false));
 document.getElementById('pv-play').addEventListener('click', togglePlayPause);
@@ -4260,24 +4356,147 @@ document.addEventListener('click', (ev) => {
     setAudioPopoverOpen(false);
 });
 
+function postNativeIpc(cmd) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(cmd);
+        return true;
+    }
+    return false;
+}
+
+window.__PULSEPLAY_SET_MINI__ = (enabled) => {
+    const next = Boolean(enabled);
+    state.miniPlayerMode = next;
+    document.body.classList.toggle('mini-player-mode', next);
+    document.getElementById('btn-mini-player')?.classList.toggle('mini-active', next);
+    if (next) {
+        togglePulseOverlay(false);
+        setAudioPopoverOpen(false);
+        closePlaylistModal();
+    }
+    requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+    });
+};
+
+function setupNativeWindowChrome() {
+    if (window.__PULSEPLAY_NATIVE__) {
+        document.documentElement.classList.add('native-window');
+    }
+    document.getElementById('btn-mini-player')?.addEventListener('click', () => postNativeIpc('window-mini-player'));
+    document.getElementById('btn-win-min')?.addEventListener('click', () => postNativeIpc('window-minimize'));
+    document.getElementById('btn-win-max')?.addEventListener('click', () => postNativeIpc('window-toggle-maximize'));
+    document.getElementById('btn-win-close')?.addEventListener('click', () => postNativeIpc('window-close'));
+    document.getElementById('btn-mini-expand')?.addEventListener('click', () => postNativeIpc('window-exit-mini-player'));
+    document.getElementById('btn-mini-min')?.addEventListener('click', () => postNativeIpc('window-minimize'));
+    document.getElementById('btn-mini-close')?.addEventListener('click', () => postNativeIpc('window-close'));
+
+    const topbarEl = document.querySelector('.sp-topbar');
+    topbarEl?.addEventListener('mousedown', (ev) => {
+        if (!window.__PULSEPLAY_NATIVE__ || ev.button !== 0) return;
+        if (ev.target.closest('button, input, form, a, select, textarea, [data-no-drag]')) return;
+        ev.preventDefault();
+        if (ev.detail === 2) postNativeIpc('window-toggle-maximize');
+        else postNativeIpc('window-drag');
+    });
+
+    const miniHeadEl = document.getElementById('mini-bar-head');
+    miniHeadEl?.addEventListener('mousedown', (ev) => {
+        if (!window.__PULSEPLAY_NATIVE__ || ev.button !== 0) return;
+        if (ev.target.closest('button, input, a')) return;
+        ev.preventDefault();
+        if (ev.detail === 2) postNativeIpc('window-exit-mini-player');
+        else postNativeIpc('window-drag');
+    });
+
+    const playerBarEl = document.querySelector('.sp-player');
+    playerBarEl?.addEventListener('mousedown', (ev) => {
+        if (!window.__PULSEPLAY_NATIVE__ || !state.miniPlayerMode || ev.button !== 0) return;
+        if (ev.target.closest('button, input, a, canvas, .wave-scrubber')) return;
+        ev.preventDefault();
+        postNativeIpc('window-drag');
+    });
+}
+
+let presenceTimer = null;
+let lastPresenceSig = '';
+function schedulePresenceSync(force = false) {
+    if (presenceTimer) {
+        clearTimeout(presenceTimer);
+        presenceTimer = null;
+    }
+    const run = () => {
+        presenceTimer = null;
+        const track = currentTrack();
+        const playing = Boolean(track && !audioEl.paused && !audioEl.ended && state.settings.discordRpcEnabled !== false);
+        const durMs =
+            Number.isFinite(audioEl.duration) && audioEl.duration > 0
+                ? Math.round(audioEl.duration * 1000)
+                : Math.max(0, Number(track?.durationMs) || 0);
+        const posMs = Math.max(0, Math.round((audioEl.currentTime || 0) * 1000));
+        const payload = playing
+            ? {
+                  title: String(track.title || ''),
+                  artist: String(track.artist || ''),
+                  album: String(track.album || ''),
+                  image: String(track.image || ''),
+                  durationMs: durMs,
+                  positionMs: posMs,
+                  playing: true,
+              }
+            : {
+                  title: '',
+                  artist: '',
+                  album: '',
+                  image: '',
+                  durationMs: 0,
+                  positionMs: 0,
+                  playing: false,
+              };
+        const sig = `${payload.playing}|${payload.title}|${payload.artist}|${Math.floor(payload.positionMs / 2000)}|${payload.durationMs}`;
+        if (!force && sig === lastPresenceSig) return;
+        lastPresenceSig = sig;
+        api('/api/presence', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        }).catch(() => {});
+    };
+    if (force) run();
+    else presenceTimer = setTimeout(run, 250);
+}
+
+setupNativeWindowChrome();
+
 audioEl.addEventListener('play', () => {
     pulseEngine.ensureAudioGraph();
     applyEqToEngine();
     updatePlayButtonUi();
     syncEqualizerState();
+    schedulePresenceSync(false);
 });
 audioEl.addEventListener('pause', () => {
     cancelCrossfade(true);
     updatePlayButtonUi();
     syncEqualizerState();
+    schedulePresenceSync(true);
+});
+audioEl.addEventListener('seeked', () => {
+    schedulePresenceSync(false);
+});
+audioEl.addEventListener('loadedmetadata', () => {
+    if (!audioEl.paused) schedulePresenceSync(false);
 });
 audioEl.addEventListener('ended', () => {
     cancelCrossfade(true);
     if (state.sleepTimerMode === 'end-of-track') {
         setSleepTimer('off', 0, true);
         audioEl.pause();
+        schedulePresenceSync(true);
         toast('Sleep timer finished after current track.');
         return;
+    }
+    if (state.queueIndex + 1 >= state.queue.length && !state.repeat && !state.shuffle) {
+        schedulePresenceSync(true);
     }
     playNext();
 });
@@ -4339,6 +4558,7 @@ window.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape') document.activeElement.blur();
         return;
     }
+    if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
     if (ev.key === ' ') { ev.preventDefault(); togglePlayPause(); }
     else if (ev.key === '/') { ev.preventDefault(); searchInput.focus(); }
     else if (ev.key === 'n' || ev.key === 'N') playNext();
@@ -4350,9 +4570,13 @@ window.addEventListener('keydown', (ev) => {
         else document.getElementById('btn-toggle-lyrics')?.click();
     }
     else if (ev.key === 'e' || ev.key === 'E') setAudioPopoverOpen(!state.audioPopoverOpen);
-    else if (ev.key === 'f' || ev.key === 'F') togglePulseOverlay(pulseOverlay.classList.contains('hidden'));
+    else if (ev.key === 'f' || ev.key === 'F') {
+        if (state.miniPlayerMode) postNativeIpc('window-exit-mini-player');
+        else togglePulseOverlay(pulseOverlay.classList.contains('hidden'));
+    }
     else if (ev.key === 'Escape' && state.audioPopoverOpen) setAudioPopoverOpen(false);
     else if (ev.key === 'Escape' && !pulseOverlay.classList.contains('hidden')) togglePulseOverlay(false);
+    else if (ev.key === 'Escape' && state.miniPlayerMode) postNativeIpc('window-exit-mini-player');
 });
 
 async function loadDiscover() {

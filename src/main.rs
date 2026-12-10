@@ -3,6 +3,7 @@
 mod audio;
 mod backup;
 mod catalog;
+mod discord_rpc;
 mod downloads;
 mod lan_sync;
 mod library_ops;
