@@ -1,6 +1,8 @@
 use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
+use crate::backup::{apply_backup_bundle, build_backup_bundle, BackupBundle, ImportMode};
 use crate::catalog::CatalogClient;
 use crate::downloads::DownloadManager;
+use crate::lan_sync::LanSyncManager;
 use crate::lyrics::LyricsClient;
 use crate::models::{
     is_valid_eq_preset, sanitize_eq_bands, History, Library, Playlist, RecentTrack, Session,
@@ -62,6 +64,7 @@ pub struct AppState {
     pub catalog: Arc<CatalogClient>,
     pub lyrics: Arc<LyricsClient>,
     pub downloads: Arc<DownloadManager>,
+    pub lan_sync: Arc<LanSyncManager>,
     pub audio: Arc<AudioResolver>,
     pub web_dir: PathBuf,
     pub canon_web_dir: Option<PathBuf>,
@@ -116,6 +119,7 @@ impl AppState {
         let catalog = Arc::new(CatalogClient::new(http.clone()));
         let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
         let downloads = Arc::new(DownloadManager::new(&data_dir, Arc::clone(&store)));
+        let lan_sync = Arc::new(LanSyncManager::new());
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
 
         let initial_settings: Settings = store.read("settings.json");
@@ -132,6 +136,7 @@ impl AppState {
             catalog,
             lyrics,
             downloads,
+            lan_sync,
             audio,
             web_dir,
             canon_web_dir,
@@ -206,6 +211,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/downloads/pin-playlist", post(handle_downloads_pin_playlist))
         .route("/api/downloads/remove", post(handle_downloads_remove))
         .route("/api/downloads/clear", post(handle_downloads_clear))
+        .route("/api/backup/export", get(handle_backup_export))
+        .route("/api/backup/import", post(handle_backup_import))
+        .route("/api/lan-sync/status", get(handle_lan_sync_status))
+        .route("/api/lan-sync/start", post(handle_lan_sync_start))
+        .route("/api/lan-sync/stop", post(handle_lan_sync_stop))
         .route("/api/resolve", post(handle_resolve))
         .route("/api/prefetch", post(handle_prefetch))
         .route("/api/stream/{id}", get(handle_stream))
@@ -415,6 +425,93 @@ async fn handle_settings(
         "settings": next,
         "localTrackCount": local_track_count,
     }))
+}
+
+async fn handle_backup_export(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.store_lock.lock().await;
+    let library: Library = state.store.read("library.json");
+    let settings: Settings = state.store.read("settings.json");
+    let history: History = state.store.read("history.json");
+    let bundle = build_backup_bundle(&library, &settings, &history);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(bundle),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupImportBody {
+    #[serde(default)]
+    mode: ImportMode,
+    backup: BackupBundle,
+}
+
+async fn handle_backup_import(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BackupImportBody>,
+) -> Response {
+    let _guard = state.store_lock.lock().await;
+    let mut library: Library = match state.store.read_strict("library.json") {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut settings: Settings = match state.store.read_strict("settings.json") {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut history: History = match state.store.read_strict("history.json") {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let summary = match apply_backup_bundle(
+        body.backup,
+        body.mode,
+        &mut library,
+        &mut settings,
+        &mut history,
+    ) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+
+    if let Err(e) = state.store.write("library.json", &library) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    if let Err(e) = state.store.write("settings.json", &settings) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    if let Err(e) = state.store.write("history.json", &history) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    state.library_revision.fetch_add(1, Ordering::Relaxed);
+
+    json_ok(json!({
+        "ok": true,
+        "summary": summary,
+        "library": library,
+        "settings": settings,
+    }))
+}
+
+async fn handle_lan_sync_status(State(state): State<Arc<AppState>>) -> Response {
+    let status = state.lan_sync.status().await;
+    json_ok(json!({ "ok": true, "lanSync": status }))
+}
+
+async fn handle_lan_sync_start(State(state): State<Arc<AppState>>) -> Response {
+    match state.lan_sync.start(Arc::clone(&state)).await {
+        Ok(status) => json_ok(json!({ "ok": true, "lanSync": status })),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_lan_sync_stop(State(state): State<Arc<AppState>>) -> Response {
+    state.lan_sync.stop().await;
+    json_ok(json!({ "ok": true, "lanSync": crate::lan_sync::LanSyncStatus::default() }))
 }
 
 #[derive(Deserialize, Default)]

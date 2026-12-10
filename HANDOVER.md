@@ -102,6 +102,17 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Cross-Device Library Backup & Opt-In LAN Wi-Fi QR Sync
+  (`feat/backup-and-lan-sync`): added `src/backup.rs` (`BackupBundle` schema v1 export/import with
+  strict bounds, merge deduplication, replace mode, and explicit exclusion of `spotifyClientId`,
+  `localMusicDir`, and `session.json` tokens), `src/lan_sync.rs` (disabled-by-default temporary LAN
+  listener on `0.0.0.0:<ephemeral_port>` with 6-digit pairing code, constant-time code check,
+  per-IP rate limiting, 10-minute auto-expiry, mobile-friendly landing page + CORS `/sync/export`
+  & `/sync/import`, and zero-dependency pure-Rust QR code SVG encoder), wired `/api/backup/*` and
+  `/api/lan-sync/*` in `src/server.rs`, added Desktop Backup & LAN QR Sync panel in `web/`, and
+  added Safari PWA `exportBackupBundle` / `importBackupBundle` + LAN Pull/Push UI in `pwa/`
+  (`sw.js` `v7`). Verified 45/45 Rust tests and 15/15 PWA tests.
+
 - **2026-12-10** — 10-Band EQ, Crossfade & Sleep Timer (`feat/audio-eq-crossfade-sleep`):
   extended `Settings` and `SettingsPatch` in `src/models.rs` and `src/server.rs` with strict
   boundary validation for `eq_enabled`, `eq_preset`, 10-band `eq_bands` (`-12.0..=12.0` dB), and

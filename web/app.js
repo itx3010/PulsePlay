@@ -66,6 +66,8 @@ const state = {
     sleepTimerEndsAt: 0,
     crossfadeActive: false,
     crossfadeFadeInNext: false,
+    lanSync: { active: false, url: '', baseUrl: '', code: '', expiresAtMs: 0, qrSvg: '' },
+    backupImportMode: 'merge',
     obStep: 0,
     obSelectedGenres: new Set(),
     obSelectedArtists: new Set(),
@@ -181,6 +183,75 @@ let eqSaveTimer = null;
 let crossfadeTimer = null;
 let sleepTimerInterval = null;
 let sleepFadeStarted = false;
+let lanSyncInterval = null;
+
+function syncLanTimerLoop() {
+    if (lanSyncInterval) {
+        clearInterval(lanSyncInterval);
+        lanSyncInterval = null;
+    }
+    if (!state.lanSync.active || !state.lanSync.expiresAtMs) return;
+    lanSyncInterval = setInterval(() => {
+        const rem = state.lanSync.expiresAtMs - Date.now();
+        if (rem <= 0) {
+            clearInterval(lanSyncInterval);
+            lanSyncInterval = null;
+            state.lanSync = { active: false, url: '', baseUrl: '', code: '', expiresAtMs: 0, qrSvg: '' };
+            if (state.view === 'themes') renderView();
+            toast('LAN sync session expired.');
+            return;
+        }
+        const ttlEl = document.getElementById('lan-sync-ttl');
+        if (ttlEl) ttlEl.textContent = `${formatCountdown(rem)} remaining`;
+    }, 1000);
+}
+
+async function exportDesktopBackup() {
+    try {
+        const bundle = await api('/api/backup/export');
+        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const day = new Date().toISOString().slice(0, 10);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `pulseplay-backup-${day}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast(`Exported backup (${bundle.library?.playlists?.length || 0} playlists, ${bundle.library?.likedTracks?.length || 0} liked songs).`);
+    } catch (err) {
+        toast(err.message || 'Could not export backup.', true);
+    }
+}
+
+async function importDesktopBackupFile(file) {
+    if (!file) return;
+    const mode = state.backupImportMode === 'replace' ? 'replace' : 'merge';
+    if (mode === 'replace') {
+        const ok = window.confirm('Replace your entire desktop library, playlists, and listening history with this backup?');
+        if (!ok) return;
+    }
+    try {
+        const raw = await file.text();
+        const parsed = JSON.parse(raw);
+        const res = await api('/api/backup/import', {
+            method: 'POST',
+            body: JSON.stringify({ mode, backup: parsed }),
+        });
+        if (res.library) state.library = res.library;
+        if (res.settings) {
+            state.settings = { ...state.settings, ...res.settings };
+            applyThemeToDocument(state.settings.theme, state.settings.customCss);
+            applyEqToEngine();
+        }
+        renderSidebar();
+        renderView();
+        toast(`Backup imported (${res.summary.playlists} playlists, ${res.summary.likedTracks} liked songs).`);
+    } catch (err) {
+        toast(err.message || 'Invalid backup file.', true);
+    }
+}
 
 function formatDbLabel(val) {
     const num = Number(val) || 0;
@@ -3538,7 +3609,163 @@ function renderThemesView() {
         )
     );
 
-    grid.append(pEq, pTheme, pAudio);
+    const backupFileInput = el('input', {
+        type: 'file',
+        accept: '.json,application/json',
+        className: 'hidden',
+    });
+    backupFileInput.addEventListener('change', () => {
+        const f = backupFileInput.files?.[0];
+        backupFileInput.value = '';
+        if (f) importDesktopBackupFile(f);
+    });
+
+    const modeChips = el(
+        'div',
+        { className: 'chip-row' },
+        el('button', {
+            className: `audio-chip${state.backupImportMode === 'merge' ? ' active' : ''}`,
+            type: 'button',
+            text: 'Merge (Keep existing)',
+            onclick: () => {
+                state.backupImportMode = 'merge';
+                renderView();
+            },
+        }),
+        el('button', {
+            className: `audio-chip${state.backupImportMode === 'replace' ? ' active' : ''}`,
+            type: 'button',
+            text: 'Replace Library',
+            onclick: () => {
+                state.backupImportMode = 'replace';
+                renderView();
+            },
+        })
+    );
+
+    const lanCol = el('div', { className: 'sync-col' });
+    lanCol.append(
+        el('div', { className: 'sync-col-title', text: 'LAN Wi-Fi QR Sync (Opt-In)' }),
+        el('p', {
+            className: 'sync-desc',
+            text: 'Transfer your library to iPhone Safari PWA or another device on the same Wi-Fi. Off by default; sessions auto-expire after 10 minutes and never share Spotify tokens.',
+        })
+    );
+
+    if (state.lanSync.active && state.lanSync.expiresAtMs > Date.now()) {
+        const qrSrc = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(state.lanSync.qrSvg || '')}`;
+        const formattedCode = `${state.lanSync.code.slice(0, 3)} ${state.lanSync.code.slice(3)}`;
+        lanCol.append(
+            el(
+                'div',
+                { className: 'lan-active-box' },
+                el('img', { className: 'lan-qr-img', src: qrSrc, alt: 'LAN Wi-Fi Sync QR code' }),
+                el(
+                    'div',
+                    { className: 'lan-meta' },
+                    el('div', { className: 'lan-code-pill', text: formattedCode }),
+                    el('div', { className: 'lan-url-text', text: state.lanSync.baseUrl }),
+                    el('div', {
+                        className: 'lan-ttl-text',
+                        id: 'lan-sync-ttl',
+                        text: `${formatCountdown(state.lanSync.expiresAtMs - Date.now())} remaining`,
+                    }),
+                    el(
+                        'div',
+                        { className: 'row-btns' },
+                        el('button', {
+                            className: 'btn ghost',
+                            type: 'button',
+                            text: 'Copy URL',
+                            onclick: () => {
+                                navigator.clipboard?.writeText(state.lanSync.baseUrl).catch(() => {});
+                                toast('Copied LAN sync URL.');
+                            },
+                        }),
+                        el('button', {
+                            className: 'btn danger',
+                            type: 'button',
+                            text: 'Stop LAN Sync',
+                            onclick: async () => {
+                                try {
+                                    await api('/api/lan-sync/stop', { method: 'POST' });
+                                    state.lanSync = { active: false, url: '', baseUrl: '', code: '', expiresAtMs: 0, qrSvg: '' };
+                                    syncLanTimerLoop();
+                                    renderView();
+                                    toast('Stopped LAN sync.');
+                                } catch (e) {
+                                    toast(e.message || 'Could not stop LAN sync.', true);
+                                }
+                            },
+                        })
+                    )
+                )
+            )
+        );
+    } else {
+        lanCol.append(
+            el(
+                'div',
+                { className: 'row-btns' },
+                el('button', {
+                    className: 'btn primary',
+                    type: 'button',
+                    text: 'Start LAN Sync',
+                    onclick: async () => {
+                        try {
+                            const res = await api('/api/lan-sync/start', { method: 'POST' });
+                            state.lanSync = res.lanSync || state.lanSync;
+                            syncLanTimerLoop();
+                            renderView();
+                            toast('LAN Wi-Fi Sync started (expires in 10 min).');
+                        } catch (e) {
+                            toast(e.message || 'Could not start LAN sync.', true);
+                        }
+                    },
+                })
+            )
+        );
+    }
+
+    const pSync = el(
+        'div',
+        { className: 'panel sync-panel' },
+        el('h3', { style: 'margin:0;', text: 'Backup & Cross-Device Sync' }),
+        el(
+            'div',
+            { className: 'sync-grid' },
+            el(
+                'div',
+                { className: 'sync-col' },
+                el('div', { className: 'sync-col-title', text: 'Library Backup File (.json)' }),
+                el('p', {
+                    className: 'sync-desc',
+                    text: 'Export or import liked songs, playlists, EQ, and theme settings as a portable JSON file.',
+                }),
+                modeChips,
+                backupFileInput,
+                el(
+                    'div',
+                    { className: 'row-btns' },
+                    el('button', {
+                        className: 'btn primary',
+                        type: 'button',
+                        text: 'Export Backup (.json)',
+                        onclick: exportDesktopBackup,
+                    }),
+                    el('button', {
+                        className: state.backupImportMode === 'replace' ? 'btn danger' : 'btn ghost',
+                        type: 'button',
+                        text: state.backupImportMode === 'replace' ? 'Import & Replace...' : 'Import & Merge...',
+                        onclick: () => backupFileInput.click(),
+                    })
+                )
+            ),
+            lanCol
+        )
+    );
+
+    grid.append(pEq, pSync, pTheme, pAudio);
     viewRoot.appendChild(grid);
     updateSleepTimerUi();
 }
