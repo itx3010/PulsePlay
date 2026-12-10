@@ -79,6 +79,8 @@ final class PulseViewModel: ObservableObject {
 
     private var searchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
+    private var pendingImmediateQuery: String? = nil
 
     init() {
         let store = PulseStore()
@@ -150,8 +152,15 @@ final class PulseViewModel: ObservableObject {
     // MARK: - Debounced Search with YouTube Fallback
 
     func onSearchQueryChanged(_ newValue: String) {
-        searchTask?.cancel()
         let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pending = pendingImmediateQuery, pending == clean {
+            pendingImmediateQuery = nil
+            return
+        }
+        pendingImmediateQuery = nil
+        searchTask?.cancel()
+        searchGeneration &+= 1
+        let gen = searchGeneration
         if clean.isEmpty {
             isSearching = false
             hasSearched = false
@@ -161,28 +170,40 @@ final class PulseViewModel: ObservableObject {
 
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 340_000_000)
-            guard !Task.isCancelled, let self else { return }
-            await self.performSearch(query: clean)
+            guard !Task.isCancelled, let self, self.searchGeneration == gen else { return }
+            await self.performSearch(query: clean, generation: gen)
         }
+    }
+
+    func selectQuickSeed(_ seed: String) {
+        let clean = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingImmediateQuery = clean
+        searchQuery = seed
+        submitSearch()
     }
 
     func submitSearch() {
         searchTask?.cancel()
+        searchGeneration &+= 1
+        let gen = searchGeneration
         let clean = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty else {
+            isSearching = false
+            return
+        }
         searchTask = Task { [weak self] in
-            await self?.performSearch(query: clean)
+            await self?.performSearch(query: clean, generation: gen)
         }
     }
 
-    private func performSearch(query: String) async {
+    private func performSearch(query: String, generation: UInt64) async {
         isSearching = true
         let deezer = await catalog.searchCatalog(query: query)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, searchGeneration == generation else { return }
 
         if deezer.tracks.isEmpty && deezer.artists.isEmpty && deezer.albums.isEmpty {
             let ytTracks = await audioResolver.searchTracks(query: query, limit: 15)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, searchGeneration == generation else { return }
             searchResponse = SearchResponse(
                 source: "youtube",
                 topResult: ytTracks.first.map { .track($0) },
@@ -200,8 +221,12 @@ final class PulseViewModel: ObservableObject {
     func searchYouTubeDirectly() async {
         let clean = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        searchTask?.cancel()
+        searchGeneration &+= 1
+        let gen = searchGeneration
         isSearching = true
         let ytTracks = await audioResolver.searchTracks(query: clean, limit: 18)
+        guard !Task.isCancelled, searchGeneration == gen else { return }
         searchResponse = SearchResponse(
             source: "youtube",
             topResult: ytTracks.first.map { .track($0) },
@@ -316,21 +341,32 @@ final class PulseViewModel: ObservableObject {
         }
     }
 
-    func importExportFile(url: URL) {
+    nonisolated static func readAndParseExportFile(url: URL, importer: SpotifyImporter) throws -> [Playlist] {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let data = try Data(contentsOf: url)
-            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
-                showToast("Could not decode file as UTF-8 text.", isError: true)
-                return
+        let data = try Data(contentsOf: url)
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+            throw SpotifyImportError.message("Could not decode file as UTF-8 text.")
+        }
+        return try importer.importExportFile(fileName: url.lastPathComponent, content: text)
+    }
+
+    func importExportFile(url: URL) {
+        guard !isImporting else { return }
+        isImporting = true
+        let importer = self.importer
+        Task {
+            defer { isImporting = false }
+            do {
+                let playlists = try await Task.detached(priority: .userInitiated) {
+                    try Self.readAndParseExportFile(url: url, importer: importer)
+                }.value
+                store.upsertPlaylists(playlists)
+                let total = playlists.reduce(0) { $0 + $1.tracks.count }
+                showToast("Imported \(playlists.count) playlist(s) (\(total) tracks)")
+            } catch {
+                showToast(error.localizedDescription, isError: true)
             }
-            let playlists = try importer.importExportFile(fileName: url.lastPathComponent, content: text)
-            store.upsertPlaylists(playlists)
-            let total = playlists.reduce(0) { $0 + $1.tracks.count }
-            showToast("Imported \(playlists.count) playlist(s) (\(total) tracks)")
-        } catch {
-            showToast(error.localizedDescription, isError: true)
         }
     }
 

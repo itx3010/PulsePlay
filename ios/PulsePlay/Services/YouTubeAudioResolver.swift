@@ -155,6 +155,30 @@ actor YouTubeAudioResolver {
         persistCache()
     }
 
+    func invalidateCachedStream(for track: Track, videoId: String? = nil) {
+        var didChange = false
+        let lookupKey = !track.youtubeId.isEmpty
+            ? "yt::\(track.youtubeId)"
+            : Self.makeLookupKey(artist: track.artist, title: track.title)
+
+        if streamCache.removeValue(forKey: lookupKey) != nil {
+            didChange = true
+        }
+        if let videoId, !videoId.isEmpty {
+            if streamCache.removeValue(forKey: "yt::\(videoId)") != nil {
+                didChange = true
+            }
+            let matchingKeys = streamCache.filter { $0.value.videoId == videoId }.map(\.key)
+            for key in matchingKeys {
+                streamCache.removeValue(forKey: key)
+                didChange = true
+            }
+        }
+        if didChange {
+            persistCache()
+        }
+    }
+
     private func persistCache() {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let live = streamCache.filter { $0.value.expiresAtMs > nowMs }

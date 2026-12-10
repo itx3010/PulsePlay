@@ -195,4 +195,105 @@ final class PulsePlayTests: XCTestCase {
         XCTAssertNotEqual(waveA1, waveB)
         XCTAssertTrue(waveA1.allSatisfy { $0 >= 0.15 && $0 <= 1.0 })
     }
+
+    func testYouTubeResolverInvalidatesCachedStream() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = await MainActor.run { PulseStore(directory: tempDir) }
+        let futureMs = Int64(Date().timeIntervalSince1970 * 1000) + 3_600_000
+        let cachedStream = ResolvedAudioStream(
+            videoId: "dQw4w9WgXcQ",
+            streamUrl: "https://example.com/audio.m4a",
+            mimeType: "audio/mp4",
+            bitrateKbps: 128,
+            durationSec: 212,
+            title: "Never Gonna Give You Up",
+            expiresAtMs: futureMs
+        )
+        let track = Track(
+            id: "yt_dQw4w9WgXcQ",
+            title: "Never Gonna Give You Up",
+            artist: "Rick Astley",
+            youtubeId: "dQw4w9WgXcQ"
+        )
+        store.writeAudioCache(AudioCacheSnapshot(
+            ytMap: ["rick astley::never gonna give you up": "dQw4w9WgXcQ"],
+            streamCache: ["yt::dQw4w9WgXcQ": cachedStream]
+        ))
+
+        let resolver = YouTubeAudioResolver(store: store)
+        let before = await resolver.cacheStats()
+        XCTAssertEqual(before.0, 1)
+        XCTAssertEqual(before.1, 1)
+
+        await resolver.invalidateCachedStream(for: track, videoId: "dQw4w9WgXcQ")
+        let after = await resolver.cacheStats()
+        XCTAssertEqual(after.1, 0)
+        XCTAssertTrue(store.readAudioCache().streamCache.isEmpty)
+    }
+
+    @MainActor
+    func testPlaybackManagerSeekGuardAndBeatTimerLifecycle() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PulseStore(directory: tempDir)
+        let resolver = YouTubeAudioResolver(store: store)
+        let playback = PlaybackManager(audioResolver: resolver, store: store)
+
+        XCTAssertEqual(playback.durationMs, 0)
+        XCTAssertEqual(playback.positionMs, 0)
+        XCTAssertFalse(playback.isBeatTimerActive)
+
+        playback.seekTo(ms: 15_000)
+        XCTAssertEqual(playback.positionMs, 0)
+
+        playback.isPlaying = true
+        XCTAssertTrue(playback.isBeatTimerActive)
+
+        playback.pause()
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertFalse(playback.isBeatTimerActive)
+    }
+
+    func testPreviewFallbackEligibilityPreventsInfiniteLoop() {
+        let trackWithPreview = Track(
+            id: "dz_1",
+            title: "Song",
+            artist: "Artist",
+            previewUrl: "https://cdns-preview.dzcdn.net/sample.mp3"
+        )
+        let trackWithoutPreview = Track(
+            id: "dz_2",
+            title: "No Preview",
+            artist: "Artist",
+            previewUrl: ""
+        )
+
+        XCTAssertTrue(PlaybackManager.canFallbackToPreview(track: trackWithPreview, isAlreadyPlayingPreview: false))
+        XCTAssertFalse(PlaybackManager.canFallbackToPreview(track: trackWithPreview, isAlreadyPlayingPreview: true))
+        XCTAssertFalse(PlaybackManager.canFallbackToPreview(track: trackWithoutPreview, isAlreadyPlayingPreview: false))
+    }
+
+    func testBackgroundImportParserReadsAndParsesExportCsv() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let csvUrl = tempDir.appendingPathComponent("Night_Drive.csv")
+        let csv = "Track Name,Artist Name(s),Album Name,Duration (ms),Track URI\n" +
+            "Midnight City,M83,Hurry Up We're Dreaming,243000,spotify:track:1234567890abcd\n"
+        try csv.write(to: csvUrl, atomically: true, encoding: .utf8)
+
+        let importer = SpotifyImporter()
+        let playlists = try await Task.detached(priority: .userInitiated) {
+            try PulseViewModel.readAndParseExportFile(url: csvUrl, importer: importer)
+        }.value
+
+        XCTAssertEqual(playlists.count, 1)
+        XCTAssertEqual(playlists[0].name, "Night_Drive")
+        XCTAssertEqual(playlists[0].tracks.count, 1)
+        XCTAssertEqual(playlists[0].tracks[0].title, "Midnight City")
+    }
 }

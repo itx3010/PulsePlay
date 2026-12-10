@@ -223,7 +223,7 @@ struct HomeView: View {
                 vm.navigate(.recentlyPlayed)
             }
             LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(items) { recent in
+                ForEach(Array(items.enumerated()), id: \.offset) { _, recent in
                     let trk = recent.toTrack()
                     Button {
                         let list = store.history.recentTracks.map { $0.toTrack() }
@@ -265,7 +265,7 @@ struct HomeView: View {
             }
 
             VStack(spacing: 2) {
-                ForEach(tracks) { track in
+                ForEach(Array(tracks.enumerated()), id: \.offset) { _, track in
                     TrackRow(
                         track: track,
                         isCurrent: playback.currentTrack?.id == track.id,
