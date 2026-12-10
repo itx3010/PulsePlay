@@ -105,6 +105,37 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Android v1.2.0 Full Parity & Release `v1.2.0` APK Refresh (PR #30,
+  `feat/android-v1-2-0-parity`):
+  - **In-App Auto-Updater**: bumped `versionCode = 2` / `versionName = "1.2.0"`, added
+    `REQUEST_INSTALL_PACKAGES` and `FileProvider` (`android/app/src/main/res/xml/file_paths.xml`),
+    implemented `AppUpdater.kt` (SemVer parser, GitHub Releases `latest` parser for
+    `PulsePlay-Android.apk`, strict HTTPS GitHub host allowlist, SHA-256 verification against asset
+    `digest` / `SHA256SUMS.txt` / release body, APK ZIP magic check, and `FileProvider` package
+    installer with `ACTION_MANAGE_UNKNOWN_APP_SOURCES` guidance), plus dismissible
+    `UpdateAvailableBanner` in `PulsePlayRoot` and **App Updates** card in `ThemesSettingsScreen`.
+  - **Endless Radio / Smart Autoplay**: persisted `autoplayEnabled` (default `true`) in
+    `AppSettings`/`PulseStore`, added `DeezerCatalogClient.deduplicateRadioTracks` and
+    `getRelatedTracksForSeed`, wired `PlaybackController.onTrackEnded()` auto-append and
+    `startTrackRadio`, track `⋯` menu / Now Playing **Start Radio**, and Autoplay toggles in Queue
+    sheet & Settings.
+  - **SponsorBlock Auto-Skip & Volume Normalization**: added `sponsorblockEnabled` (default `true`)
+    and `loudnessNormEnabled` (default `false`), fail-open cached `SponsorBlockClient.kt`,
+    auto-skip in `PlaybackController` with waveform segment markers and `SponsorSkipUndoBanner`,
+    and `LoudnessEnhancer` wired via `onAudioSessionIdChanged` in `PulsePlaybackService.kt`.
+  - **Local Listening Stats ("Pulse Wrapped")**: added `ListeningStats.kt` + `PulseStore`
+    (`listening_stats.json`, 5,000-event cap, session-ID upsert), seek-safe listening session
+    tracking in `PlaybackController`, **Pulse Wrapped** highlight card in `LibraryScreen`,
+    `PulseWrappedScreen` (`DetailRoute.Wrapped`) across all 17 themes, and 1080×1350 PNG Share Card
+    via `WrappedShareCardRenderer.kt` + `FileProvider` + `ACTION_SEND`.
+  - **Verification & Release `v1.2.0` Refresh**: added `AndroidV120ParityTest.kt` (24/24 Android
+    unit tests + `assembleRelease`/`assembleDebug`/`lintVitalRelease` green locally and in CI
+    `Android APK Build` run `48516142276`), 73/73 Rust tests, and 22/22 PWA tests. Downloaded the
+    CI-built `PulsePlay-Android.apk` (`16,534,656` bytes, SHA-256
+    `d115ba70dabe7148ab2a03d4e746617cac1e4fe089e8cdbe2cf478ecb7572a73`), refreshed
+    `PulsePlay-Android.apk`, `SHA256SUMS.txt` (matching all three hosted Release `v1.2.0` binary
+    digests), and Release `v1.2.0` notes.
+
 - **2026-12-10** — PulsePlay v1.2.0 4-Feature Release (PRs #25–#28):
   - **PR #25 (`feat/in-app-auto-updater`)**: added `src/updater.rs` (non-blocking GitHub Releases
     `latest` check on launch + manual check in Settings, semver tag comparison against `Cargo.toml`
