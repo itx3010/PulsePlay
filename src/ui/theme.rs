@@ -163,6 +163,116 @@ pub fn all_themes() -> Vec<ThemePalette> {
             danger: c(0xff5c8aff),
         },
         ThemePalette {
+            id: "velvet-synthwave",
+            name: "Velvet Synthwave",
+            subtitle: "Retro sunset grid & horizon glow",
+            live: true,
+            bg_outer: c(0x090414ff),
+            bg_panel: c(0x120922f0),
+            bg_elevated: c(0x20103af2),
+            bg_hover: c(0x301854f5),
+            bg_card: c(0x180c2cf0),
+            stroke: c(0xff4fd82e),
+            stroke_strong: c(0xffb34757),
+            text_primary: c(0xfdf4ffff),
+            text_secondary: c(0xccb0dcff),
+            text_muted: c(0x8b6e9eff),
+            accent: c(0xff4fd8ff),
+            accent_hover: c(0xff80e4ff),
+            secondary: c(0xffb347ff),
+            accent_tint: c(0xff4fd833),
+            accent_fg: c(0xffffffff),
+            danger: c(0xff4d6dff),
+        },
+        ThemePalette {
+            id: "emerald-matrix",
+            name: "Emerald Matrix",
+            subtitle: "Digital rain & cyber pulses",
+            live: true,
+            bg_outer: c(0x020b06ff),
+            bg_panel: c(0x04140cf0),
+            bg_elevated: c(0x0a2416f2),
+            bg_hover: c(0x103622f5),
+            bg_card: c(0x071a10f0),
+            stroke: c(0x00f59b2e),
+            stroke_strong: c(0x38f2ff52),
+            text_primary: c(0xecfff6ff),
+            text_secondary: c(0x98ccb5ff),
+            text_muted: c(0x5c917bff),
+            accent: c(0x00f59bff),
+            accent_hover: c(0x52ffc0ff),
+            secondary: c(0x38f2ffff),
+            accent_tint: c(0x00f59b2e),
+            accent_fg: c(0x02140cff),
+            danger: c(0xff5566ff),
+        },
+        ThemePalette {
+            id: "crimson-eclipse",
+            name: "Crimson Eclipse",
+            subtitle: "Solar corona & orbiting embers",
+            live: true,
+            bg_outer: c(0x0d0306ff),
+            bg_panel: c(0x18070df0),
+            bg_elevated: c(0x2c0e18f2),
+            bg_hover: c(0x401422f5),
+            bg_card: c(0x200a12f0),
+            stroke: c(0xff2e4c33),
+            stroke_strong: c(0xff944d57),
+            text_primary: c(0xfff3f5ff),
+            text_secondary: c(0xd4a8b1ff),
+            text_muted: c(0x926771ff),
+            accent: c(0xff2e4cff),
+            accent_hover: c(0xff5c74ff),
+            secondary: c(0xff944dff),
+            accent_tint: c(0xff2e4c33),
+            accent_fg: c(0xffffffff),
+            danger: c(0xff4d6dff),
+        },
+        ThemePalette {
+            id: "glacial-prism",
+            name: "Glacial Prism",
+            subtitle: "Refracting ice shards & frost",
+            live: true,
+            bg_outer: c(0x030912ff),
+            bg_panel: c(0x081322f0),
+            bg_elevated: c(0x10233cf2),
+            bg_hover: c(0x193456f5),
+            bg_card: c(0x0b1a2ef0),
+            stroke: c(0x6ee7ff2e),
+            stroke_strong: c(0xc4b5fd52),
+            text_primary: c(0xf2faffff),
+            text_secondary: c(0xa2c4dcff),
+            text_muted: c(0x6788a3ff),
+            accent: c(0x6ee7ffff),
+            accent_hover: c(0xa5f3ffff),
+            secondary: c(0xc4b5fdff),
+            accent_tint: c(0x6ee7ff2e),
+            accent_fg: c(0x04131cff),
+            danger: c(0xff5c8aff),
+        },
+        ThemePalette {
+            id: "golden-mirage",
+            name: "Golden Mirage",
+            subtitle: "Desert dunes & shimmering heat",
+            live: true,
+            bg_outer: c(0x0e0904ff),
+            bg_panel: c(0x1a1108f0),
+            bg_elevated: c(0x2e1e0ef2),
+            bg_hover: c(0x422c14f5),
+            bg_card: c(0x22160af0),
+            stroke: c(0xf5b9422e),
+            stroke_strong: c(0xff7b5457),
+            text_primary: c(0xfff9eeff),
+            text_secondary: c(0xd4bf9dff),
+            text_muted: c(0x937f5fff),
+            accent: c(0xf5b942ff),
+            accent_hover: c(0xffd16bff),
+            secondary: c(0xff7b54ff),
+            accent_tint: c(0xf5b94233),
+            accent_fg: c(0x180f04ff),
+            danger: c(0xff5c6cff),
+        },
+        ThemePalette {
             id: "pulse-coral",
             name: "Pulse Coral",
             subtitle: "Signature PulsePlay dark",
@@ -352,13 +462,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_all_twelve_themes_registered_with_six_live_and_six_static() {
+    fn test_all_seventeen_themes_registered_with_eleven_live_and_six_static() {
         let themes = all_themes();
-        assert_eq!(themes.len(), 12);
-        assert_eq!(themes.iter().filter(|t| t.live).count(), 6);
+        assert_eq!(themes.len(), 17);
+        assert_eq!(themes.iter().filter(|t| t.live).count(), 11);
         assert_eq!(themes.iter().filter(|t| !t.live).count(), 6);
         assert_eq!(theme_by_id("unknown-theme").id, "pulse-coral");
         assert_eq!(theme_by_id("cyber-rain").name, "Cyber Rain");
+        assert_eq!(theme_by_id("velvet-synthwave").name, "Velvet Synthwave");
+        assert_eq!(theme_by_id("emerald-matrix").name, "Emerald Matrix");
+        assert_eq!(theme_by_id("crimson-eclipse").name, "Crimson Eclipse");
+        assert_eq!(theme_by_id("glacial-prism").name, "Glacial Prism");
+        assert_eq!(theme_by_id("golden-mirage").name, "Golden Mirage");
     }
 
     #[test]

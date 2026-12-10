@@ -119,8 +119,10 @@ private class LiveSceneState(val themeId: String) {
     private data class Petal(var x: Float, var y: Float, val size: Float, val vy: Float, val phase: Float, var rot: Float, val spin: Float, val tint: Color)
     private data class Mote(var x: Float, var y: Float, val r: Float, val vy: Float, val phase: Float, val color: Color)
 
-    // Abyssal Jellyfish
     private data class Jellyfish(var x: Float, var y: Float, val radius: Float, val phase: Float, val speed: Float, val color: Color)
+    private data class MatrixColumn(val x: Float, var y: Float, val speed: Float, val length: Float, val phase: Float, val isCyan: Boolean)
+    private data class CrystalShard(var x: Float, var y: Float, val size: Float, val vy: Float, var rot: Float, val spin: Float, val phase: Float, val isLavender: Boolean)
+    private data class EclipseEmber(var angle: Float, val orbitScale: Float, val speed: Float, val r: Float, val phase: Float, val isAmber: Boolean)
 
     private val stars = MutableList(140) {
         val tints = listOf(Color(0xFFFFFFFF), Color(0xFFCFE0FF), Color(0xFFD9CCFF), Color(0xFFA8F0FF))
@@ -156,6 +158,8 @@ private class LiveSceneState(val themeId: String) {
             "aurora-borealis" -> listOf(Color(0xFF2EF2B8), Color(0xFF72F6DA), Color(0xFFA855F7))[rng.nextInt(3)]
             "sakura-breeze" -> Color(0xFFFFD6A5)
             "solar-ember" -> listOf(Color(0xFFFF6A2B), Color(0xFFFFC247), Color(0xFFFF9248))[rng.nextInt(3)]
+            "glacial-prism" -> listOf(Color(0xFF6EE7FF), Color(0xFFC4B5FD), Color(0xFFA5F3FF))[rng.nextInt(3)]
+            "golden-mirage" -> listOf(Color(0xFFF5B942), Color(0xFFFFD16B), Color(0xFFFF7B54))[rng.nextInt(3)]
             else -> listOf(Color(0xFF24D8FF), Color(0xFF8066FF), Color(0xFF7CE8FF))[rng.nextInt(3)]
         }
         Mote(rng.nextFloat(), rng.nextFloat(), 1.6f + rng.nextFloat() * 3.4f, 0.025f + rng.nextFloat() * 0.09f, rng.nextFloat() * 6.28f, c)
@@ -163,6 +167,39 @@ private class LiveSceneState(val themeId: String) {
     private val jellies = MutableList(6) {
         val c = if (it % 2 == 0) Color(0xFF24D8FF) else Color(0xFF9C7BFF)
         Jellyfish(0.12f + rng.nextFloat() * 0.76f, rng.nextFloat(), 22f + rng.nextFloat() * 18f, rng.nextFloat() * 6.28f, 0.018f + rng.nextFloat() * 0.018f, c)
+    }
+    private val matrixColumns = MutableList(32) { idx ->
+        MatrixColumn(
+            x = (idx + 0.5f) / 32f,
+            y = rng.nextFloat(),
+            speed = 0.24f + rng.nextFloat() * 0.42f,
+            length = 0.14f + rng.nextFloat() * 0.24f,
+            phase = rng.nextFloat() * 6.28f,
+            isCyan = rng.nextFloat() < 0.22f
+        )
+    }
+    private val crystalShards = MutableList(30) {
+        CrystalShard(
+            x = rng.nextFloat(),
+            y = rng.nextFloat(),
+            size = 10f + rng.nextFloat() * 16f,
+            vy = 0.025f + rng.nextFloat() * 0.045f,
+            rot = rng.nextFloat() * 360f,
+            spin = (rng.nextFloat() - 0.5f) * 52f,
+            phase = rng.nextFloat() * 6.28f,
+            isLavender = rng.nextFloat() < 0.42f
+        )
+    }
+    private val eclipseEmbers = MutableList(46) { idx ->
+        val dir = if (idx % 2 == 0) 1f else -1f
+        EclipseEmber(
+            angle = rng.nextFloat() * 6.28f,
+            orbitScale = 1.18f + rng.nextFloat() * 2.15f,
+            speed = (0.25f + rng.nextFloat() * 0.65f) * dir,
+            r = 1.8f + rng.nextFloat() * 2.6f,
+            phase = rng.nextFloat() * 6.28f,
+            isAmber = rng.nextFloat() < 0.42f
+        )
     }
 
     private fun spawnAsteroid(initial: Boolean): Asteroid {
@@ -191,6 +228,11 @@ private class LiveSceneState(val themeId: String) {
             "sakura-breeze" -> stepSakura(dt, energy)
             "solar-ember" -> stepMotes(dt, energy, 0.85f)
             "abyssal-biolume" -> stepAbyssal(dt, energy)
+            "velvet-synthwave" -> Unit
+            "emerald-matrix" -> stepMatrix(dt, energy)
+            "crimson-eclipse" -> stepEclipse(dt, energy)
+            "glacial-prism" -> stepPrism(dt, energy)
+            "golden-mirage" -> stepMotes(dt, energy, 0.55f)
         }
     }
 
@@ -306,6 +348,34 @@ private class LiveSceneState(val themeId: String) {
         stepMotes(dt, energy, 0.3f)
     }
 
+    private fun stepMatrix(dt: Float, energy: Float) {
+        val boost = 1f + energy * 0.75f
+        for (c in matrixColumns) {
+            c.y += c.speed * dt * boost
+            if (c.y - c.length > 1.05f) {
+                c.y = -0.08f
+            }
+        }
+    }
+
+    private fun stepEclipse(dt: Float, energy: Float) {
+        val boost = 1f + energy * 0.75f
+        for (e in eclipseEmbers) {
+            e.angle += e.speed * dt * boost
+        }
+    }
+
+    private fun stepPrism(dt: Float, energy: Float) {
+        val boost = 1f + energy * 0.45f
+        for (sh in crystalShards) {
+            sh.y -= sh.vy * dt * boost
+            sh.x += sin(timeSec * 0.7f + sh.phase) * 0.01f * dt
+            sh.rot += sh.spin * dt
+            if (sh.y < -0.08f) { sh.y = 1.08f; sh.x = rng.nextFloat() }
+        }
+        stepMotes(dt, energy, 0.35f)
+    }
+
     fun draw(scope: DrawScope, energy: Float) {
         when (themeId) {
             "cosmic-drift" -> drawCosmic(scope, energy)
@@ -314,6 +384,11 @@ private class LiveSceneState(val themeId: String) {
             "sakura-breeze" -> drawSakura(scope)
             "solar-ember" -> drawSolarEmber(scope, energy)
             "abyssal-biolume" -> drawAbyssal(scope, energy)
+            "velvet-synthwave" -> drawVelvetSynthwave(scope, energy)
+            "emerald-matrix" -> drawEmeraldMatrix(scope, energy)
+            "crimson-eclipse" -> drawCrimsonEclipse(scope, energy)
+            "glacial-prism" -> drawGlacialPrism(scope, energy)
+            "golden-mirage" -> drawGoldenMirage(scope, energy)
         }
     }
 
@@ -590,10 +665,260 @@ private class LiveSceneState(val themeId: String) {
             }
         }
 
-        // Glowing plankton motes
         for (m in motes) {
             val glow = 0.4f + 0.6f * ((sin(timeSec * 2.1f + m.phase) + 1f) * 0.5f)
             drawCircle(m.color.copy(alpha = glow * 0.65f), m.r * 0.85f, Offset(m.x * size.width, m.y * size.height))
+        }
+    }
+
+    private fun drawVelvetSynthwave(scope: DrawScope, energy: Float) = with(scope) {
+        val horizonY = size.height * 0.56f
+        val pulse = 1f + energy * 0.22f
+        val sunR = minOf(size.width, size.height) * 0.2f * pulse
+        val sunCenter = Offset(size.width * 0.5f, horizonY - sunR * 0.22f)
+
+        for (i in 0 until 65) {
+            val s = stars[i]
+            val tw = 0.3f + 0.7f * ((sin(timeSec * 2.1f + s.phase) + 1f) * 0.5f)
+            drawCircle(
+                color = Color(0xFFFFDDF6).copy(alpha = tw * 0.65f),
+                radius = s.r * 0.8f,
+                center = Offset(s.x * size.width, s.y * horizonY * 0.92f)
+            )
+        }
+
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(Color(0xFFFFB347).copy(alpha = 0.24f + energy * 0.14f), Color(0xFFFF4FD8).copy(alpha = 0.18f + energy * 0.1f), Color.Transparent),
+                center = sunCenter,
+                radius = sunR * 2.4f
+            ),
+            radius = sunR * 2.4f,
+            center = sunCenter
+        )
+
+        drawCircle(
+            brush = Brush.verticalGradient(
+                listOf(Color(0xFFFFCE67), Color(0xFFFF4FD8), Color(0xFF8C24FF)),
+                startY = sunCenter.y - sunR,
+                endY = sunCenter.y + sunR
+            ),
+            radius = sunR,
+            center = sunCenter
+        )
+
+        for (slice in 0 until 6) {
+            val sy = sunCenter.y + sunR * (0.04f + slice * 0.14f)
+            val sh = 3f + slice * 2.4f
+            drawRect(
+                color = Color(0xFF090414),
+                topLeft = Offset(sunCenter.x - sunR - 2f, sy),
+                size = Size(sunR * 2f + 4f, sh)
+            )
+        }
+
+        val gridColor = Color(0xFFFF4FD8).copy(alpha = (0.26f + energy * 0.2f).coerceAtMost(0.55f))
+        for (i in -8..8) {
+            val topX = size.width * 0.5f + i * size.width * 0.05f
+            val botX = size.width * 0.5f + i * size.width * 0.22f
+            drawLine(gridColor, Offset(topX, horizonY), Offset(botX, size.height), strokeWidth = 1.6f)
+        }
+        for (j in 0 until 10) {
+            val frac = ((j / 10f) + timeSec * (0.22f + energy * 0.08f)) % 1f
+            val y = horizonY + frac * frac * (size.height - horizonY)
+            drawLine(
+                color = Color(0xFFFFB347).copy(alpha = 0.08f + frac * (0.28f + energy * 0.12f)),
+                start = Offset(0f, y),
+                end = Offset(size.width, y),
+                strokeWidth = 1.4f
+            )
+        }
+    }
+
+    private fun drawEmeraldMatrix(scope: DrawScope, energy: Float) = with(scope) {
+        drawRect(
+            brush = Brush.verticalGradient(
+                listOf(Color(0xFF00F59B).copy(alpha = 0.12f + energy * 0.08f), Color.Transparent),
+                startY = 0f,
+                endY = size.height * 0.35f
+            )
+        )
+        for (c in matrixColumns) {
+            val x = c.x * size.width
+            val headY = c.y * size.height
+            val tailY = (c.y - c.length) * size.height
+            val col = if (c.isCyan) Color(0xFF38F2FF) else Color(0xFF00F59B)
+            drawLine(
+                brush = Brush.linearGradient(
+                    listOf(Color.Transparent, col.copy(alpha = (0.72f + energy * 0.18f).coerceAtMost(0.95f))),
+                    start = Offset(x, tailY),
+                    end = Offset(x, headY)
+                ),
+                start = Offset(x, tailY),
+                end = Offset(x, headY),
+                strokeWidth = 3f,
+                cap = StrokeCap.Round
+            )
+            for (s in 1 until 6) {
+                val sy = headY - (s / 6f) * (headY - tailY)
+                val blink = 0.4f + 0.6f * ((sin(timeSec * 6.5f + c.phase + s * 1.8f) + 1f) * 0.5f)
+                drawRect(
+                    color = col.copy(alpha = (1f - s / 6f) * 0.45f * blink),
+                    topLeft = Offset(x - 2.5f, sy),
+                    size = Size(5f, 3f)
+                )
+            }
+            drawRect(
+                color = Color(0xFFE0FFF2).copy(alpha = 0.9f),
+                topLeft = Offset(x - 2.6f, headY - 3f),
+                size = Size(5.2f, 6f)
+            )
+        }
+    }
+
+    private fun drawCrimsonEclipse(scope: DrawScope, energy: Float) = with(scope) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.36f
+        val discR = minOf(size.width, size.height) * 0.145f
+        val pulse = 1f + energy * 0.24f
+
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(
+                    Color(0xFFFF944D).copy(alpha = 0.36f + energy * 0.2f),
+                    Color(0xFFFF2E4C).copy(alpha = 0.26f + energy * 0.14f),
+                    Color.Transparent
+                ),
+                center = Offset(cx, cy),
+                radius = discR * 3.1f * pulse
+            ),
+            radius = discR * 3.1f * pulse,
+            center = Offset(cx, cy)
+        )
+
+        for (ring in 0 until 3) {
+            val r = discR * (1.08f + ring * 0.26f) * (1f + energy * (0.14f + ring * 0.05f))
+            val startDeg = (timeSec * (24f + ring * 16f) + ring * 110f) % 360f
+            drawArc(
+                color = if (ring == 0) Color(0xFFFF944D).copy(alpha = 0.56f) else Color(0xFFFF2E4C).copy(alpha = 0.34f - ring * 0.08f),
+                startAngle = startDeg,
+                sweepAngle = 250f,
+                useCenter = false,
+                topLeft = Offset(cx - r, cy - r),
+                size = Size(r * 2f, r * 2f),
+                style = Stroke(width = if (ring == 0) 3.2f else 1.8f, cap = StrokeCap.Round)
+            )
+        }
+
+        drawCircle(color = Color(0xFF0D0306), radius = discR, center = Offset(cx, cy))
+
+        for (e in eclipseEmbers) {
+            val orbitR = discR * e.orbitScale * (1f + energy * 0.1f)
+            val px = cx + cos(e.angle) * orbitR
+            val py = cy + sin(e.angle) * orbitR * 0.72f
+            val flicker = 0.45f + 0.55f * ((sin(timeSec * 3.0f + e.phase) + 1f) * 0.5f)
+            val col = if (e.isAmber) Color(0xFFFF944D) else Color(0xFFFF2E4C)
+            drawCircle(col.copy(alpha = flicker * 0.24f), e.r * 3f, Offset(px, py))
+            drawCircle(col.copy(alpha = flicker * 0.88f), e.r, Offset(px, py))
+        }
+    }
+
+    private fun drawGlacialPrism(scope: DrawScope, energy: Float) = with(scope) {
+        for (b in 0 until 4) {
+            val topX = size.width * (0.12f + b * 0.26f) + sin(timeSec * 0.34f + b * 1.4f) * 38f
+            val beamW = 68f + b * 14f
+            val col = if (b % 2 == 0) Color(0xFF6EE7FF) else Color(0xFFC4B5FD)
+            val path = Path().apply {
+                moveTo(topX - beamW * 0.45f, 0f)
+                lineTo(topX + beamW * 0.45f, 0f)
+                lineTo(topX + beamW * 1.9f, size.height)
+                lineTo(topX + beamW * 0.6f, size.height)
+                close()
+            }
+            drawPath(
+                path = path,
+                brush = Brush.verticalGradient(
+                    listOf(col.copy(alpha = 0.08f + energy * 0.05f), Color.Transparent),
+                    startY = 0f,
+                    endY = size.height
+                ),
+                blendMode = BlendMode.Plus
+            )
+        }
+
+        for (sh in crystalShards) {
+            val cx = sh.x * size.width
+            val cy = sh.y * size.height
+            val sz = sh.size * (1f + energy * 0.14f)
+            val col = if (sh.isLavender) Color(0xFFC4B5FD) else Color(0xFF6EE7FF)
+            withTransform({
+                translate(cx, cy)
+                rotate(sh.rot)
+            }) {
+                val path = Path().apply {
+                    moveTo(0f, -sz)
+                    lineTo(sz * 0.58f, 0f)
+                    lineTo(0f, sz)
+                    lineTo(-sz * 0.58f, 0f)
+                    close()
+                }
+                drawPath(path, col.copy(alpha = 0.22f))
+                drawPath(path, col.copy(alpha = 0.55f), style = Stroke(width = 1.4f))
+            }
+        }
+
+        for (m in motes) {
+            val glow = 0.35f + 0.65f * ((sin(timeSec * 2.0f + m.phase) + 1f) * 0.5f)
+            drawCircle(m.color.copy(alpha = glow * 0.55f), m.r * 0.8f, Offset(m.x * size.width, m.y * size.height))
+        }
+    }
+
+    private fun drawGoldenMirage(scope: DrawScope, energy: Float) = with(scope) {
+        val pulse = 1f + energy * 0.22f
+        val sunCenter = Offset(size.width * 0.52f, size.height * 0.24f)
+        val sunR = minOf(size.width, size.height) * 0.44f * pulse
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(Color(0xFFFFD16B).copy(alpha = 0.24f + energy * 0.12f), Color(0xFFF5B942).copy(alpha = 0.12f), Color.Transparent),
+                center = sunCenter,
+                radius = sunR
+            ),
+            radius = sunR,
+            center = sunCenter
+        )
+
+        val dunes = listOf(
+            Triple(0.62f, Color(0xFFF5B942), 0.22f),
+            Triple(0.73f, Color(0xFFFF7B54), 0.18f),
+            Triple(0.84f, Color(0xFFFFD16B), 0.15f)
+        )
+        dunes.forEachIndexed { idx, (yFrac, color, alpha) ->
+            val baseY = size.height * yFrac
+            val path = Path().apply {
+                moveTo(0f, size.height)
+                val steps = 20
+                for (i in 0..steps) {
+                    val f = i.toFloat() / steps
+                    val x = f * size.width
+                    val wave = sin(f * 4.4f + timeSec * (0.4f + idx * 0.14f) + idx * 1.5f) * (24f + idx * 6f) * pulse
+                    lineTo(x, baseY + wave)
+                }
+                lineTo(size.width, size.height)
+                close()
+            }
+            drawPath(
+                path = path,
+                brush = Brush.verticalGradient(
+                    listOf(color.copy(alpha = alpha + energy * 0.08f), Color(0xFF0E0904).copy(alpha = 0.08f)),
+                    startY = baseY - 30f,
+                    endY = size.height
+                )
+            )
+        }
+
+        for (m in motes) {
+            val shimmer = 0.35f + 0.65f * ((sin(timeSec * 2.4f + m.phase) + 1f) * 0.5f)
+            drawCircle(m.color.copy(alpha = shimmer * 0.68f), m.r * 0.9f, Offset(m.x * size.width, m.y * size.height))
         }
     }
 }

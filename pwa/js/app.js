@@ -48,6 +48,14 @@ const state = {
   lyricsActiveIndex: -1,
   currentWaveformTrackId: null,
   isScrubbing: false,
+  scrubPreviewSec: 0,
+  lastPlayBtnState: "",
+  lastMiniArt: "",
+  lastNpArt: "",
+  pickerPlaylistId: null,
+  pickerQuery: "",
+  pickerReqId: 0,
+  pickerDebounce: null,
   backupImportMode: "merge",
   lanSyncUrl: "",
   lanSyncCode: ""
@@ -62,6 +70,7 @@ const dom = {
   miniArt: document.getElementById("mini-art"),
   miniTitle: document.getElementById("mini-title"),
   miniSub: document.getElementById("mini-sub"),
+  btnMiniAddPl: document.getElementById("btn-mini-add-pl"),
   btnMiniLike: document.getElementById("btn-mini-like"),
   btnMiniPlay: document.getElementById("btn-mini-play"),
   btnOpenNowPlaying: document.getElementById("btn-open-now-playing"),
@@ -100,12 +109,12 @@ const dom = {
   metaThemeColor: document.getElementById("meta-theme-color")
 };
 
-// SVG helpers
 const SVG_PLAY = `<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
 const SVG_PAUSE = `<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>`;
 const SVG_SPINNER = `<span class="spinner" aria-hidden="true"></span>`;
 const SVG_HEART = `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z"/></svg>`;
 const SVG_PLUS = `<svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="10" y1="4.5" x2="10" y2="15.5"/><line x1="4.5" y1="10" x2="15.5" y2="10"/></svg>`;
+const SVG_PLAYLIST_ADD = `<svg viewBox="0 0 22 22" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="3" y1="6" x2="14" y2="6"/><line x1="3" y1="11" x2="14" y2="11"/><line x1="3" y1="16" x2="10" y2="16"/><line x1="16.5" y1="12" x2="16.5" y2="18.5"/><line x1="13.2" y1="15.2" x2="19.8" y2="15.2"/></svg>`;
 const SVG_BACK = `<svg viewBox="0 0 22 22" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="14 5 8 11 14 17"/></svg>`;
 
 function esc(str) {
@@ -206,8 +215,8 @@ function renderTrackListHtml(tracks, listKey, opts = {}) {
             <span class="track-dur">${fmtDurationMs(t.durationMs)}</span>
             <button type="button" class="icon-btn sm ${liked ? "liked" : ""}" data-like-track="${esc(t.id)}" aria-label="Like track">${SVG_HEART}</button>
             ${removePlId
-              ? `<button type="button" class="icon-btn sm" data-remove-pl-track="${esc(t.id)}" data-remove-pl-id="${esc(removePlId)}" aria-label="Remove from playlist">×</button>`
-              : `<button type="button" class="icon-btn sm" data-add-pl="${esc(t.id)}" aria-label="Add to playlist">${SVG_PLUS}</button>`}
+              ? `<button type="button" class="icon-btn sm" data-remove-pl-track="${esc(t.id)}" data-remove-pl-id="${esc(removePlId)}" aria-label="Remove from playlist" title="Remove from playlist">×</button>`
+              : `<button type="button" class="icon-btn sm" data-add-pl="${esc(t.id)}" aria-label="Add to playlist" title="Add to playlist">${SVG_PLAYLIST_ADD}</button>`}
           </div>
         </div>
       `;
@@ -596,7 +605,7 @@ function renderThemes() {
   dom.mainScroll.innerHTML = `
     <h1 class="page-title">Themes &amp; Settings</h1>
 
-    <div class="section-head" style="margin-top:8px;"><h2>Live Animated Themes</h2><span>6 GPU themes</span></div>
+    <div class="section-head" style="margin-top:8px;"><h2>Live Animated Themes</h2><span>11 GPU themes</span></div>
     <div class="theme-grid">${LIVE_THEMES.map(renderCard).join("")}</div>
 
     <div class="section-head"><h2>Static Themes</h2><span>6 studio palettes</span></div>
@@ -750,7 +759,8 @@ async function renderRoute(route) {
         </div>
       </div>
       <div class="detail-actions">
-        ${pl.tracks.length ? `<button type="button" class="pill-btn" data-play-list="pl_${esc(pl.id)}">Play All</button>` : `<button type="button" class="pill-btn" id="btn-pl-go-search">Add Songs</button>`}
+        ${pl.tracks.length ? `<button type="button" class="pill-btn" data-play-list="pl_${esc(pl.id)}">Play All</button>` : ""}
+        <button type="button" class="pill-btn ${pl.tracks.length ? "secondary" : ""}" id="btn-pl-add-songs" data-pl-add-songs="${esc(pl.id)}">+ Add Songs</button>
         <button type="button" class="pill-btn danger" data-delete-playlist="${esc(pl.id)}">Delete</button>
       </div>
       ${showFilter ? `
@@ -890,28 +900,71 @@ async function renderRoute(route) {
   }
 }
 
-// Mini Player & Now Playing sync
-function renderPlaybackUi(ps) {
+function renderBeatFrame(ps) {
+  backdrop.setBeatEnergy(ps.beatEnergy);
+  if (state.nowPlayingOpen) {
+    const scale = 1 + ps.beatEnergy * 0.035;
+    dom.npArtFrame.style.transform = `scale(${scale.toFixed(4)})`;
+    dom.npPulseRing.style.transform = `scale(${(1 + ps.beatEnergy * 0.09).toFixed(4)})`;
+    dom.npPulseRing.style.opacity = String((0.18 + ps.beatEnergy * 0.55).toFixed(2));
+    drawSpectrum(ps.spectrum);
+  }
+}
+
+function updateWaveformVisual(displayPos, dur) {
+  const progress = dur > 0 ? Math.max(0, Math.min(100, (displayPos / dur) * 100)) : 0;
+  dom.miniProgressFill.style.width = `${progress.toFixed(2)}%`;
+  dom.npTimeCur.textContent = fmtTime(displayPos);
+  dom.npTimeDur.textContent = fmtTime(dur);
+  const bars = dom.npWaveform.children;
+  const filledCount = Math.round((progress / 100) * bars.length);
+  for (let i = 0; i < bars.length; i++) {
+    bars[i].classList.toggle("filled", i < filledCount);
+  }
+  dom.npWaveform.setAttribute("aria-valuenow", String(Math.round(progress)));
+}
+
+function renderPlaybackUi(ps, kind = "state") {
+  if (kind === "beat") {
+    renderBeatFrame(ps);
+    return;
+  }
+
   const track = ps.currentTrack;
   dom.miniPlayer.classList.toggle("hidden", !track);
 
   if (!track) return;
 
-  const progress = ps.durationSec > 0 ? Math.min(100, (ps.positionSec / ps.durationSec) * 100) : 0;
-  dom.miniProgressFill.style.width = `${progress.toFixed(2)}%`;
-  dom.miniArt.src = track.image || "./icons/icon-192.png";
+  const displayPos = state.isScrubbing ? state.scrubPreviewSec : ps.positionSec;
+  const miniArtUrl = track.image || "./icons/icon-192.png";
+  if (state.lastMiniArt !== miniArtUrl) {
+    state.lastMiniArt = miniArtUrl;
+    dom.miniArt.src = miniArtUrl;
+  }
   dom.miniTitle.textContent = track.title;
   dom.miniSub.textContent = ps.isLoading ? "Resolving audio..." : `${track.artist}${ps.streamBadge ? ` · ${ps.streamBadge}` : ""}`;
   dom.btnMiniLike.classList.toggle("liked", store.isLiked(track.id));
-  dom.btnMiniPlay.innerHTML = ps.isLoading ? SVG_SPINNER : ps.isPlaying ? SVG_PAUSE : SVG_PLAY;
 
-  // Now Playing Sheet
+  const playBtnState = ps.isLoading ? "loading" : ps.isPlaying ? "playing" : "paused";
+  if (state.lastPlayBtnState !== playBtnState) {
+    state.lastPlayBtnState = playBtnState;
+    const iconHtml = playBtnState === "loading" ? SVG_SPINNER : playBtnState === "playing" ? SVG_PAUSE : SVG_PLAY;
+    const btnLabel = playBtnState === "loading" ? "Loading" : playBtnState === "playing" ? "Pause" : "Play";
+    dom.btnMiniPlay.innerHTML = iconHtml;
+    dom.btnMiniPlay.setAttribute("aria-label", btnLabel);
+    dom.btnNpPlay.innerHTML = iconHtml;
+    dom.btnNpPlay.setAttribute("aria-label", btnLabel);
+  }
+
   dom.npStreamBadge.textContent = ps.streamBadge || "HD M4A";
-  dom.npArt.src = track.image || "./icons/icon-512.png";
+  const npArtUrl = track.image || "./icons/icon-512.png";
+  if (state.lastNpArt !== npArtUrl) {
+    state.lastNpArt = npArtUrl;
+    dom.npArt.src = npArtUrl;
+  }
   dom.npTitle.textContent = track.title;
   dom.btnNpArtist.textContent = track.artist;
   dom.btnNpLike.classList.toggle("liked", store.isLiked(track.id));
-  dom.btnNpPlay.innerHTML = ps.isLoading ? SVG_SPINNER : ps.isPlaying ? SVG_PAUSE : SVG_PLAY;
   dom.btnNpShuffle.classList.toggle("active", ps.shuffle);
   dom.btnNpRepeat.classList.toggle("active", ps.repeatMode !== "off");
   dom.btnNpRepeat.title = `Repeat: ${ps.repeatMode}`;
@@ -923,13 +976,10 @@ function renderPlaybackUi(ps) {
     dom.npError.classList.add("hidden");
   }
 
-  dom.npTimeCur.textContent = fmtTime(ps.positionSec);
-  dom.npTimeDur.textContent = fmtTime(ps.durationSec);
   dom.btnNpSleep?.classList.toggle("active", ps.sleepTimerMode !== "off");
   const themesSleepEl = document.getElementById("themes-sleep-status");
   if (themesSleepEl) themesSleepEl.textContent = formatSleepStatus(ps);
 
-  // Heartbeat waveform bars
   if (state.currentWaveformTrackId !== track.id) {
     state.currentWaveformTrackId = track.id;
     const heights = generateHeartbeatWaveform(track.id, 72);
@@ -937,21 +987,10 @@ function renderPlaybackUi(ps) {
       .map((h, idx) => `<span class="wf-bar" data-idx="${idx}" style="height:${Math.round(h * 100)}%"></span>`)
       .join("");
   }
-  const bars = dom.npWaveform.children;
-  const filledCount = Math.round((progress / 100) * bars.length);
-  for (let i = 0; i < bars.length; i++) {
-    bars[i].classList.toggle("filled", i < filledCount);
-  }
-  dom.npWaveform.setAttribute("aria-valuenow", String(Math.round(progress)));
+  updateWaveformVisual(displayPos, ps.durationSec);
 
-  // Beat-reactive artwork & spectrum
-  backdrop.setBeatEnergy(ps.beatEnergy);
+  renderBeatFrame(ps);
   if (state.nowPlayingOpen) {
-    const scale = 1 + ps.beatEnergy * 0.035;
-    dom.npArtFrame.style.transform = `scale(${scale.toFixed(4)})`;
-    dom.npPulseRing.style.transform = `scale(${(1 + ps.beatEnergy * 0.09).toFixed(4)})`;
-    dom.npPulseRing.style.opacity = String((0.18 + ps.beatEnergy * 0.55).toFixed(2));
-    drawSpectrum(ps.spectrum);
     syncPwaLyrics(ps);
   }
 }
@@ -1026,7 +1065,7 @@ function syncPwaLyrics(ps) {
   }
   const data = state.lyricsData;
   if (!data || !data.synced || !data.lines.length || !dom.npLyricsStage) return;
-  const idx = findActiveLyricIndex(data.lines, (ps.currentTimeSec || 0) * 1000);
+  const idx = findActiveLyricIndex(data.lines, (ps.positionSec || 0) * 1000);
   if (idx === state.lyricsActiveIndex) return;
   state.lyricsActiveIndex = idx;
   const nodes = dom.npLyricsStage.querySelectorAll(".np-lyric-line");
@@ -1134,6 +1173,7 @@ function openSleepTimerSheet() {
 function openQueueSheet() {
   const q = playback.state.queue;
   const curIdx = playback.state.currentIndex;
+  registerTracks("queue_sheet", q);
   openSheet(
     `Up Next (${q.length})`,
     q.length
@@ -1144,7 +1184,10 @@ function openQueueSheet() {
               <div class="track-title">${esc(t.title)}</div>
               <div class="track-artist">${esc(t.artist)}</div>
             </div>
-            <span class="track-dur">${fmtDurationMs(t.durationMs)}</span>
+            <div class="track-right">
+              <span class="track-dur">${fmtDurationMs(t.durationMs)}</span>
+              <button type="button" class="icon-btn sm" data-sheet-add-pl="${esc(t.id)}" aria-label="Add to playlist" title="Add to playlist">${SVG_PLAYLIST_ADD}</button>
+            </div>
           </div>
         `).join("")
       : `<div class="empty-state"><strong>Queue is empty</strong><p>Tap any song to start playing.</p></div>`
@@ -1242,23 +1285,30 @@ function openAddToPlaylistSheet(track) {
   openSheet(
     "Add to Playlist",
     `
+      <div class="pl-add-track-banner">
+        <img src="${esc(track.image || "./icons/icon-192.png")}" alt="" />
+        <div class="track-text">
+          <div class="track-title">${esc(track.title)}</div>
+          <div class="track-artist">${esc(track.artist)}</div>
+        </div>
+      </div>
       ${playlists.length ? `
-        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);">Tap a playlist</div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);">Choose a playlist</div>
         ${playlists.map((pl) => {
           const alreadyIn = (pl.tracks || []).some((t) => t.id === track.id);
           return `
             <button type="button" class="lib-card-row" data-pick-pl="${esc(pl.id)}">
-              <div class="lib-thumb">${pl.image ? `<img src="${esc(pl.image)}" alt="" />` : SVG_PLUS}</div>
+              <div class="lib-thumb">${pl.image ? `<img src="${esc(pl.image)}" alt="" />` : SVG_PLAYLIST_ADD}</div>
               <div class="track-text">
                 <div class="track-title">${esc(pl.name)}</div>
-                <div class="track-artist">${(pl.tracks || []).length} track${(pl.tracks || []).length === 1 ? "" : "s"}${alreadyIn ? " · Added" : ""}</div>
+                <div class="track-artist">${(pl.tracks || []).length} track${(pl.tracks || []).length === 1 ? "" : "s"}</div>
               </div>
-              <span style="font-size:12px;font-weight:700;color:${alreadyIn ? "var(--accent)" : "var(--text-muted)"};">${alreadyIn ? "✓" : "+"}</span>
+              <span class="pl-add-pill ${alreadyIn ? "added" : ""}">${alreadyIn ? "Added ✓" : "+ Add"}</span>
             </button>
           `;
         }).join("")}
-      ` : ""}
-      <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-top:${playlists.length ? "6px" : "0"};">Or create a new playlist</div>
+      ` : `<div style="font-size:12.5px;color:var(--text-secondary);">No playlists yet — create one below to add this song right away.</div>`}
+      <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-top:${playlists.length ? "6px" : "0"};">Create new playlist</div>
       <form id="quick-create-pl-form" style="display:flex;gap:8px;">
         <input type="text" class="input-field" id="quick-new-pl-name" placeholder="New playlist name..." />
         <button type="submit" class="pill-btn" id="btn-quick-create-pl">Create</button>
@@ -1286,6 +1336,100 @@ function openAddToPlaylistSheet(track) {
     refreshLibraryViewsIfActive();
     showToast(`Added to "${pl.name}"`);
   });
+}
+
+function buildPlaylistPickerListHtml(playlistId, tracks) {
+  const pl = store.library.playlists.find((p) => p.id === playlistId);
+  if (!pl) return "";
+  if (!tracks.length) {
+    return `<div class="empty-state"><strong>No matching songs</strong><p>Search any song or artist above to add it.</p></div>`;
+  }
+  registerTracks("pl_picker_tracks", tracks);
+  const existingIds = new Set((pl.tracks || []).map((t) => t.id));
+  return `<div class="pl-picker-list">
+    ${tracks.slice(0, 24).map((t) => {
+      const inPl = existingIds.has(t.id);
+      return `
+        <div class="pl-picker-row">
+          <img class="track-art" src="${esc(t.image || "./icons/icon-192.png")}" alt="" loading="lazy" />
+          <div class="track-text">
+            <div class="track-title">${esc(t.title)}</div>
+            <div class="track-artist">${esc(t.artist)}</div>
+          </div>
+          <button type="button" class="pl-add-pill ${inPl ? "added" : ""}" data-picker-add-track="${esc(t.id)}" data-picker-pl-id="${esc(playlistId)}">${inPl ? "Added ✓" : "+ Add"}</button>
+        </div>
+      `;
+    }).join("")}
+  </div>`;
+}
+
+function collectSuggestedTracksForPicker() {
+  const seen = new Set();
+  const out = [];
+  const pushAll = (list) => {
+    for (const t of list || []) {
+      if (t && t.id && !seen.has(t.id)) {
+        seen.add(t.id);
+        out.push(t);
+      }
+    }
+  };
+  pushAll(store.library.likedTracks);
+  pushAll(store.history.recentTracks);
+  if (state.homeFeed) {
+    pushAll(state.homeFeed.quickPicks);
+    pushAll(state.homeFeed.trending);
+  }
+  return out;
+}
+
+function openAddSongsToPlaylistSheet(playlistId) {
+  const pl = store.library.playlists.find((p) => p.id === playlistId);
+  if (!pl) return;
+  state.pickerPlaylistId = playlistId;
+  state.pickerQuery = "";
+  const initialTracks = collectSuggestedTracksForPicker();
+
+  openSheet(
+    `Add Songs to ${pl.name}`,
+    `
+      <div class="search-bar" style="margin-bottom:4px;">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="var(--text-muted)" stroke-width="1.9"><circle cx="9" cy="9" r="5.5"/><line x1="13.2" y1="13.2" x2="17" y2="17"/></svg>
+        <input type="search" id="pl-picker-search" placeholder="Search songs to add..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+      </div>
+      <div id="pl-picker-results">${buildPlaylistPickerListHtml(playlistId, initialTracks)}</div>
+    `
+  );
+
+  const inp = document.getElementById("pl-picker-search");
+  if (inp) {
+    inp.addEventListener("input", () => {
+      const q = inp.value.trim();
+      state.pickerQuery = q;
+      clearTimeout(state.pickerDebounce);
+      const root = document.getElementById("pl-picker-results");
+      if (!q) {
+        state.pickerReqId++;
+        if (root) root.innerHTML = buildPlaylistPickerListHtml(playlistId, collectSuggestedTracksForPicker());
+        return;
+      }
+      if (root) root.innerHTML = `<div class="skeleton-row"></div><div class="skeleton-row"></div>`;
+      state.pickerDebounce = setTimeout(async () => {
+        const reqId = ++state.pickerReqId;
+        try {
+          const res = await catalog.searchAll(q);
+          const tracks = res.tracks.length ? res.tracks : await resolver.searchTracksFallback(q);
+          if (reqId !== state.pickerReqId) return;
+          const targetRoot = document.getElementById("pl-picker-results");
+          if (targetRoot) targetRoot.innerHTML = buildPlaylistPickerListHtml(playlistId, tracks);
+        } catch {
+          if (reqId !== state.pickerReqId) return;
+          const targetRoot = document.getElementById("pl-picker-results");
+          if (targetRoot) targetRoot.innerHTML = `<div class="empty-state"><strong>Search failed</strong><p>Check your connection and try again.</p></div>`;
+        }
+      }, 320);
+    });
+  }
 }
 
 function openCreatePlaylistSheet() {
@@ -1344,6 +1488,7 @@ const toggleCurrentLike = () => {
   showToast(liked ? "Saved to Liked Songs" : "Removed from Liked Songs");
   renderPlaybackUi(playback.state);
 };
+dom.btnMiniAddPl?.addEventListener("click", () => openAddToPlaylistSheet(playback.state.currentTrack));
 dom.btnMiniLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpLike.addEventListener("click", toggleCurrentLike);
 dom.btnNpAddPl.addEventListener("click", () => openAddToPlaylistSheet(playback.state.currentTrack));
@@ -1370,25 +1515,36 @@ dom.btnNpArtist.addEventListener("click", async () => {
   }
 });
 
-// Touch/Pointer scrubbing on Heartbeat Waveform
-function scrubFromEvent(e) {
+function previewScrubFromEvent(e) {
   const rect = dom.npWaveform.getBoundingClientRect();
   const clientX = e.touches ? e.touches[0].clientX : e.clientX;
   const pct = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
   if (playback.state.durationSec > 0) {
-    playback.seek(pct * playback.state.durationSec);
+    state.scrubPreviewSec = pct * playback.state.durationSec;
+    updateWaveformVisual(state.scrubPreviewSec, playback.state.durationSec);
   }
 }
 dom.npWaveform.addEventListener("pointerdown", (e) => {
+  if (playback.state.durationSec <= 0) return;
   state.isScrubbing = true;
   dom.npWaveform.setPointerCapture?.(e.pointerId);
-  scrubFromEvent(e);
+  previewScrubFromEvent(e);
 });
 dom.npWaveform.addEventListener("pointermove", (e) => {
-  if (state.isScrubbing) scrubFromEvent(e);
+  if (state.isScrubbing) previewScrubFromEvent(e);
 });
-dom.npWaveform.addEventListener("pointerup", () => { state.isScrubbing = false; });
-dom.npWaveform.addEventListener("pointercancel", () => { state.isScrubbing = false; });
+dom.npWaveform.addEventListener("pointerup", (e) => {
+  if (!state.isScrubbing) return;
+  previewScrubFromEvent(e);
+  state.isScrubbing = false;
+  if (playback.state.durationSec > 0) {
+    playback.seek(state.scrubPreviewSec);
+  }
+});
+dom.npWaveform.addEventListener("pointercancel", () => {
+  state.isScrubbing = false;
+  renderPlaybackUi(playback.state);
+});
 
 dom.backupFileInput?.addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
@@ -1432,8 +1588,31 @@ dom.spotifyFileInput.addEventListener("change", async (e) => {
   }
 });
 
-// Sheet clicks (queue selection & add-to-playlist delegation)
 dom.sheetBody.addEventListener("click", (e) => {
+  const sheetAddPl = e.target.closest("[data-sheet-add-pl]");
+  if (sheetAddPl) {
+    e.stopPropagation();
+    const track = trackRegistry.get(sheetAddPl.dataset.sheetAddPl);
+    if (track) openAddToPlaylistSheet(track);
+    return;
+  }
+
+  const pickerAddBtn = e.target.closest("[data-picker-add-track]");
+  if (pickerAddBtn) {
+    e.stopPropagation();
+    const track = trackRegistry.get(pickerAddBtn.dataset.pickerAddTrack);
+    const plId = pickerAddBtn.dataset.pickerPlId;
+    const pl = store.library.playlists.find((p) => p.id === plId);
+    if (track && pl) {
+      const added = store.addTrackToPlaylist(plId, track);
+      pickerAddBtn.classList.add("added");
+      pickerAddBtn.textContent = "Added ✓";
+      refreshLibraryViewsIfActive();
+      showToast(added ? `Added to "${pl.name}"` : `Already in "${pl.name}"`);
+    }
+    return;
+  }
+
   const row = e.target.closest("[data-queue-idx]");
   if (row) {
     playback.playQueueAt(Number(row.dataset.queueIdx));
@@ -1585,6 +1764,8 @@ dom.mainScroll.addEventListener("click", (e) => {
     return;
   }
 
+  const plAddSongsBtn = e.target.closest("[data-pl-add-songs]");
+  if (plAddSongsBtn) { openAddSongsToPlaylistSheet(plAddSongsBtn.dataset.plAddSongs); return; }
   if (e.target.closest("#btn-route-back")) { popRoute(); return; }
   if (e.target.closest("#btn-pl-go-search")) { switchTab("search"); return; }
   if (e.target.closest("#btn-retry-home")) { loadHomeFeed(); return; }
@@ -1730,10 +1911,9 @@ dom.mainScroll.addEventListener("submit", (e) => {
   }
 });
 
-// Subscriptions
-playback.subscribe((ps) => {
-  renderPlaybackUi(ps);
-  // Highlight active track row without losing scroll position
+playback.subscribe((ps, kind) => {
+  renderPlaybackUi(ps, kind);
+  if (kind === "beat") return;
   const curId = ps.currentTrack?.id;
   dom.mainScroll.querySelectorAll(".track-row").forEach((el) => {
     el.classList.toggle("playing", Boolean(curId && el.dataset.playTrack === curId));

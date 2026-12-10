@@ -20,7 +20,7 @@ struct ThemesSettingsView: View {
                         .font(.system(size: 26, weight: .bold))
                         .tracking(-0.5)
                         .foregroundStyle(theme.textPrimary)
-                    Text("6 live beat-reactive scenes & 6 studio dark themes")
+                    Text("11 live beat-reactive scenes & 6 studio dark themes")
                         .font(.system(size: 13))
                         .foregroundStyle(theme.textSecondary)
                 }

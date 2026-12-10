@@ -109,12 +109,17 @@ test("Search renders results in #search-results-root without remounting #search-
   assert.ok(appSrc.includes("refreshLibraryViewsIfActive()"));
 });
 
-test("Theme registry has 6 live + 6 static unique themes and deterministic waveform", () => {
-  assert.equal(LIVE_THEMES.length, 6);
+test("Theme registry has 11 live + 6 static unique themes and deterministic waveform", () => {
+  assert.equal(LIVE_THEMES.length, 11);
   assert.equal(STATIC_THEMES.length, 6);
-  assert.equal(PULSE_THEMES.length, 12);
-  assert.equal(new Set(PULSE_THEMES.map((t) => t.id)).size, 12);
+  assert.equal(PULSE_THEMES.length, 17);
+  assert.equal(new Set(PULSE_THEMES.map((t) => t.id)).size, 17);
   assert.equal(getThemeById("nonexistent").id, "cosmic-drift");
+  for (const id of ["velvet-synthwave", "emerald-matrix", "crimson-eclipse", "glacial-prism", "golden-mirage"]) {
+    const theme = getThemeById(id);
+    assert.equal(theme.id, id);
+    assert.equal(theme.isLive, true);
+  }
 
   const w1 = generateHeartbeatWaveform("dz_12345", 72);
   const w2 = generateHeartbeatWaveform("dz_12345", 72);
@@ -463,4 +468,70 @@ test("PulseStore exportBackupBundle and importBackupBundle handle merge, replace
   assert.equal(s2.library.likedTracks[0].id, "dz_10");
 
   assert.throws(() => s2.importBackupBundle({ schemaVersion: 2, library: {} }, "merge"));
+});
+
+test("PlaybackController keeps loaded audio URL on unlockAudioOnGesture, reconciles stuck loading, and syncs finite duration", async () => {
+  const store = new PulseStore(makeMemoryStorage());
+  const mockAudio = makeMockAudio();
+  mockAudio.paused = true;
+  mockAudio.readyState = 4;
+  mockAudio.duration = Number.POSITIVE_INFINITY;
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    mockAudio.playCalls.push(mockAudio.src);
+    return Promise.resolve();
+  };
+  mockAudio.pause = () => {
+    mockAudio.paused = true;
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack() {
+      return { mode: "audio", videoId: "vid99999999", url: "https://example.com/full.m4a", bitrateKbps: 128, durationSec: 215 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const track = { id: "dz_77", title: "Safari Fix", artist: "Artist", durationMs: 215000 };
+
+  await controller.playTrack(track, [track]);
+  assert.equal(mockAudio.src, "https://example.com/full.m4a");
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.isLoading, false);
+  assert.equal(controller.state.durationSec, 215);
+
+  controller.audioUnlocked = false;
+  controller.unlockAudioOnGesture();
+  assert.equal(mockAudio.src, "https://example.com/full.m4a");
+
+  mockAudio.dispatch("waiting");
+  assert.equal(controller.state.isLoading, true);
+  mockAudio.currentTime = 42.5;
+  mockAudio.duration = 214.2;
+  mockAudio.dispatch("timeupdate");
+  assert.equal(controller.state.isLoading, false);
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.positionSec, 42.5);
+  assert.equal(controller.state.durationSec, 214.2);
+
+  controller.pause();
+  assert.equal(controller.state.isPlaying, false);
+  assert.equal(controller.state.isLoading, false);
+
+  controller.resume();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(controller.state.isPlaying, true);
+  assert.equal(controller.state.isLoading, false);
+  controller.pause();
+});
+
+test("Safari PWA caches play button DOM state, syncs lyrics from positionSec, and exposes playlist add controls", () => {
+  const appSrc = fs.readFileSync(path.join(pwaRoot, "js/app.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(pwaRoot, "index.html"), "utf8");
+  assert.ok(appSrc.includes("state.lastPlayBtnState"));
+  assert.ok(appSrc.includes("ps.positionSec"));
+  assert.ok(!appSrc.includes("ps.currentTimeSec"));
+  assert.ok(appSrc.includes("openAddSongsToPlaylistSheet"));
+  assert.ok(appSrc.includes("data-pl-add-songs"));
+  assert.ok(htmlSrc.includes('id="btn-mini-add-pl"'));
+  assert.ok(htmlSrc.includes('id="btn-np-add-pl"'));
 });

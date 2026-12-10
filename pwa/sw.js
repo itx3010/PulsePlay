@@ -1,4 +1,4 @@
-const CACHE_NAME = "pulseplay-pwa-v7";
+const CACHE_NAME = "pulseplay-pwa-v9";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

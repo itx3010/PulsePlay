@@ -411,19 +411,13 @@ const LIVE_THEMES = new Set([
     'sakura-breeze',
     'solar-ember',
     'abyssal-biolume',
+    'velvet-synthwave',
+    'emerald-matrix',
+    'crimson-eclipse',
+    'glacial-prism',
+    'golden-mirage',
 ]);
 
-/**
- * Multi-scene beat-reactive animated canvas backdrop for all Live Themes:
- * - cosmic-drift: parallax starfield + tumbling rocky asteroids + shooting meteors
- * - aurora-borealis: flowing northern-lights plasma curtains + arctic stars + ice motes
- * - cyber-rain: neon Tokyo angled rain streaks + bokeh city orbs + bass lightning shimmer
- * - sakura-breeze: moonlit tumbling cherry blossom petals + warm floating fireflies
- * - solar-ember: volcanic rising glowing embers + drifting ash flakes + bass flares
- * - abyssal-biolume: underwater swaying light shafts + pulsing jellyfish + glowing plankton
- *
- * Pauses completely (0% CPU) when a static theme is selected or window is hidden.
- */
 export class ThemeBackdrop {
     constructor(canvas, getEnergy = () => 0) {
         this.canvas = canvas;
@@ -435,7 +429,6 @@ export class ThemeBackdrop {
         this.dpr = 1;
         this.lastTime = 0;
 
-        // Scene entity pools
         this.stars = [];
         this.asteroids = [];
         this.meteors = [];
@@ -446,6 +439,9 @@ export class ThemeBackdrop {
         this.embers = [];
         this.jellies = [];
         this.motes = [];
+        this.columns = [];
+        this.shards = [];
+        this.orbiters = [];
         this.flashAlpha = 0;
         this.nextMeteorIn = 1.4;
         this.nextAsteroidIn = 0.8;
@@ -519,6 +515,9 @@ export class ThemeBackdrop {
         this.embers = [];
         this.jellies = [];
         this.motes = [];
+        this.columns = [];
+        this.shards = [];
+        this.orbiters = [];
         this.flashAlpha = 0;
 
         if (mode === 'cosmic-drift') {
@@ -632,6 +631,72 @@ export class ThemeBackdrop {
                     vy: -(5 + Math.random() * 16),
                     phase: Math.random() * Math.PI * 2,
                     color: Math.random() < 0.65 ? '86, 232, 255' : '168, 146, 255',
+                });
+            }
+        } else if (mode === 'velvet-synthwave') {
+            this.seedStars(110, false);
+        } else if (mode === 'emerald-matrix') {
+            const colCount = Math.min(72, Math.max(24, Math.floor(this.width / 22)));
+            const colW = this.width / colCount;
+            for (let i = 0; i < colCount; i++) {
+                this.columns.push({
+                    x: (i + 0.5) * colW,
+                    y: Math.random() * this.height,
+                    speed: 140 + Math.random() * 280,
+                    len: 90 + Math.random() * 190,
+                    phase: Math.random() * Math.PI * 2,
+                    cyan: Math.random() < 0.22,
+                });
+            }
+        } else if (mode === 'crimson-eclipse') {
+            this.seedStars(70, false);
+            for (let i = 0; i < 64; i++) {
+                this.orbiters.push({
+                    angle: Math.random() * Math.PI * 2,
+                    orbitFrac: 1.15 + Math.random() * 2.4,
+                    speed: (0.18 + Math.random() * 0.55) * (Math.random() < 0.5 ? 1 : -1),
+                    r: 1.1 + Math.random() * 2.4,
+                    phase: Math.random() * Math.PI * 2,
+                    amber: Math.random() < 0.45,
+                });
+            }
+        } else if (mode === 'glacial-prism') {
+            for (let i = 0; i < 38; i++) {
+                const depth = Math.random();
+                this.shards.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    size: 7 + depth * 15,
+                    vx: (Math.random() - 0.5) * 14,
+                    vy: -(10 + depth * 26),
+                    rot: Math.random() * Math.PI * 2,
+                    vrot: (Math.random() - 0.5) * 0.9,
+                    phase: Math.random() * Math.PI * 2,
+                    alpha: 0.16 + depth * 0.28,
+                    lavender: Math.random() < 0.42,
+                });
+            }
+            for (let i = 0; i < 56; i++) {
+                this.motes.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 0.8 + Math.random() * 1.8,
+                    vx: (Math.random() - 0.5) * 10,
+                    vy: -(6 + Math.random() * 14),
+                    phase: Math.random() * Math.PI * 2,
+                    color: Math.random() < 0.6 ? '110, 231, 255' : '196, 181, 253',
+                });
+            }
+        } else if (mode === 'golden-mirage') {
+            for (let i = 0; i < 78; i++) {
+                this.motes.push({
+                    x: Math.random() * this.width,
+                    y: Math.random() * this.height,
+                    r: 0.9 + Math.random() * 2.2,
+                    vx: (Math.random() - 0.5) * 16,
+                    vy: -(10 + Math.random() * 24),
+                    phase: Math.random() * Math.PI * 2,
+                    color: Math.random() < 0.65 ? '255, 209, 107' : '255, 123, 84',
                 });
             }
         }
@@ -1182,7 +1247,284 @@ export class ThemeBackdrop {
             ctx.restore();
         }
 
-        // Bioluminescent plankton
+        this.drawMotes(ctx, dt, t, energy);
+    }
+
+    renderVelvetSynthwave(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        const horizonY = h * 0.56;
+        const pulse = 1 + energy * 0.24;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, w, horizonY);
+        ctx.clip();
+        this.drawStars(ctx, dt, t, energy, 0.4);
+        ctx.restore();
+
+        const sunR = Math.min(w, h) * 0.2 * pulse;
+        const sunY = horizonY - sunR * 0.22;
+        const glow = ctx.createRadialGradient(w * 0.5, sunY, sunR * 0.2, w * 0.5, sunY, sunR * 2.5);
+        glow.addColorStop(0, `rgba(255, 179, 71, ${(0.28 + energy * 0.14).toFixed(3)})`);
+        glow.addColorStop(0.45, `rgba(255, 79, 216, ${(0.22 + energy * 0.12).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(9, 4, 20, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(w * 0.5, sunY, sunR * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(w * 0.5, sunY, sunR, 0, Math.PI * 2);
+        ctx.clip();
+        const sunGrad = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
+        sunGrad.addColorStop(0, 'rgba(255, 208, 102, 0.92)');
+        sunGrad.addColorStop(0.55, 'rgba(255, 79, 216, 0.84)');
+        sunGrad.addColorStop(1, 'rgba(130, 32, 240, 0.5)');
+        ctx.fillStyle = sunGrad;
+        ctx.fillRect(w * 0.5 - sunR, sunY - sunR, sunR * 2, sunR * 2);
+        ctx.fillStyle = '#090414';
+        for (let s = 0; s < 6; s++) {
+            const sliceY = sunY + sunR * (0.04 + s * 0.14);
+            ctx.fillRect(w * 0.5 - sunR, sliceY, sunR * 2, 2.2 + s * 1.9);
+        }
+        ctx.restore();
+
+        const haze = ctx.createLinearGradient(0, horizonY - 24, 0, horizonY + 34);
+        haze.addColorStop(0, 'rgba(255, 79, 216, 0)');
+        haze.addColorStop(0.5, `rgba(255, 79, 216, ${(0.26 + energy * 0.2).toFixed(3)})`);
+        haze.addColorStop(1, 'rgba(255, 79, 216, 0)');
+        ctx.fillStyle = haze;
+        ctx.fillRect(0, horizonY - 24, w, 58);
+
+        ctx.lineWidth = 1.15;
+        ctx.strokeStyle = `rgba(255, 79, 216, ${(0.24 + energy * 0.22).toFixed(3)})`;
+        for (let i = -10; i <= 10; i++) {
+            const topX = w * 0.5 + i * (w * 0.04);
+            const botX = w * 0.5 + i * (w * 0.22);
+            ctx.beginPath();
+            ctx.moveTo(topX, horizonY);
+            ctx.lineTo(botX, h);
+            ctx.stroke();
+        }
+        for (let j = 0; j < 12; j++) {
+            const frac = ((j / 12) + t * (0.22 + energy * 0.08)) % 1;
+            const y = horizonY + frac * frac * (h - horizonY);
+            ctx.strokeStyle = `rgba(255, 179, 71, ${(0.08 + frac * (0.28 + energy * 0.14)).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+            ctx.stroke();
+        }
+    }
+
+    renderEmeraldMatrix(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        const speedMul = 1 + energy * 0.75;
+
+        const topGlow = ctx.createLinearGradient(0, 0, 0, h * 0.35);
+        topGlow.addColorStop(0, `rgba(0, 245, 155, ${(0.12 + energy * 0.09).toFixed(3)})`);
+        topGlow.addColorStop(1, 'rgba(0, 245, 155, 0)');
+        ctx.fillStyle = topGlow;
+        ctx.fillRect(0, 0, w, h * 0.35);
+
+        for (let i = 0; i < this.columns.length; i++) {
+            const c = this.columns[i];
+            if (dt > 0) {
+                c.y += c.speed * dt * speedMul;
+                if (c.y - c.len > h) {
+                    c.y = -20 - Math.random() * 140;
+                    c.speed = 140 + Math.random() * 280;
+                    c.len = 90 + Math.random() * 190;
+                }
+            }
+            const rgb = c.cyan ? '56, 242, 255' : '0, 245, 155';
+            const grad = ctx.createLinearGradient(c.x, c.y - c.len, c.x, c.y);
+            grad.addColorStop(0, `rgba(${rgb}, 0)`);
+            grad.addColorStop(0.7, `rgba(${rgb}, ${(0.28 + energy * 0.16).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${rgb}, ${(0.76 + energy * 0.18).toFixed(3)})`);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.moveTo(c.x, c.y - c.len);
+            ctx.lineTo(c.x, c.y);
+            ctx.stroke();
+
+            const segCount = 7;
+            const segStep = c.len / segCount;
+            for (let s = 1; s < segCount; s++) {
+                const sy = c.y - s * segStep;
+                const blink = 0.45 + 0.55 * Math.sin(t * 7.0 + c.phase + s * 1.9);
+                const alpha = (1 - s / segCount) * 0.5 * blink;
+                ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+                ctx.fillRect(c.x - 2.2, sy, 4.4, 2.2);
+            }
+
+            ctx.fillStyle = 'rgba(225, 255, 242, 0.9)';
+            ctx.fillRect(c.x - 2.4, c.y - 2.5, 4.8, 5);
+        }
+    }
+
+    renderCrimsonEclipse(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        const cx = w * 0.5;
+        const cy = h * 0.38;
+        const discR = Math.min(w, h) * 0.145;
+        const pulse = 1 + energy * 0.22;
+
+        this.drawStars(ctx, dt, t, energy, 0.35);
+
+        const outer = ctx.createRadialGradient(cx, cy, discR * 0.85, cx, cy, discR * 3.4 * pulse);
+        outer.addColorStop(0, `rgba(255, 148, 77, ${(0.42 + energy * 0.22).toFixed(3)})`);
+        outer.addColorStop(0.28, `rgba(255, 46, 76, ${(0.3 + energy * 0.16).toFixed(3)})`);
+        outer.addColorStop(1, 'rgba(13, 3, 6, 0)');
+        ctx.fillStyle = outer;
+        ctx.beginPath();
+        ctx.arc(cx, cy, discR * 3.4 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+
+        for (let ring = 0; ring < 3; ring++) {
+            const r = discR * (1.06 + ring * 0.26) * (1 + energy * (0.14 + ring * 0.05));
+            const start = t * (0.35 + ring * 0.24) + ring * 2.1;
+            ctx.strokeStyle = ring === 0
+                ? `rgba(255, 148, 77, ${(0.58 + energy * 0.24).toFixed(3)})`
+                : `rgba(255, 46, 76, ${(0.34 - ring * 0.08 + energy * 0.14).toFixed(3)})`;
+            ctx.lineWidth = ring === 0 ? 2.6 : 1.5;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, start, start + Math.PI * 1.48);
+            ctx.stroke();
+        }
+
+        ctx.fillStyle = '#0d0306';
+        ctx.beginPath();
+        ctx.arc(cx, cy, discR, 0, Math.PI * 2);
+        ctx.fill();
+
+        for (let i = 0; i < this.orbiters.length; i++) {
+            const o = this.orbiters[i];
+            if (dt > 0) {
+                o.angle += o.speed * dt * (1 + energy * 0.85);
+            }
+            const orbitR = discR * o.orbitFrac * (1 + energy * 0.1);
+            const px = cx + Math.cos(o.angle) * orbitR;
+            const py = cy + Math.sin(o.angle) * orbitR * 0.72;
+            const flicker = 0.45 + 0.55 * Math.sin(t * 3.2 + o.phase);
+            const rgb = o.amber ? '255, 148, 77' : '255, 46, 76';
+            const glow = ctx.createRadialGradient(px, py, 0, px, py, o.r * 3.4);
+            glow.addColorStop(0, `rgba(255, 232, 216, ${(0.85 * flicker).toFixed(3)})`);
+            glow.addColorStop(0.4, `rgba(${rgb}, ${(0.58 * flicker).toFixed(3)})`);
+            glow.addColorStop(1, `rgba(${rgb}, 0)`);
+            ctx.fillStyle = glow;
+            ctx.beginPath();
+            ctx.arc(px, py, o.r * 3.4, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    renderGlacialPrism(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let b = 0; b < 4; b++) {
+            const bx = w * (0.12 + b * 0.26) + Math.sin(t * 0.34 + b * 1.5) * 44;
+            const beamW = 72 + b * 16;
+            const rgb = b % 2 === 0 ? '110, 231, 255' : '196, 181, 253';
+            const grad = ctx.createLinearGradient(bx, 0, bx + 160, h);
+            grad.addColorStop(0, `rgba(${rgb}, ${(0.09 + energy * 0.06).toFixed(3)})`);
+            grad.addColorStop(0.55, `rgba(${rgb}, ${(0.04 + energy * 0.04).toFixed(3)})`);
+            grad.addColorStop(1, `rgba(${rgb}, 0)`);
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.moveTo(bx - beamW * 0.5, 0);
+            ctx.lineTo(bx + beamW * 0.5, 0);
+            ctx.lineTo(bx + beamW * 2.1, h);
+            ctx.lineTo(bx + beamW * 0.7, h);
+            ctx.closePath();
+            ctx.fill();
+        }
+        ctx.restore();
+
+        for (let i = 0; i < this.shards.length; i++) {
+            const sh = this.shards[i];
+            if (dt > 0) {
+                sh.x += (sh.vx + Math.sin(t * 0.7 + sh.phase) * 9) * dt;
+                sh.y += sh.vy * dt * (1 + energy * 0.45);
+                sh.rot += sh.vrot * dt;
+                if (sh.y < -30) {
+                    sh.y = h + 30;
+                    sh.x = Math.random() * w;
+                }
+                if (sh.x < -30) sh.x = w + 30;
+                if (sh.x > w + 30) sh.x = -30;
+            }
+            const sz = sh.size * (1 + energy * 0.14);
+            const rgb = sh.lavender ? '196, 181, 253' : '110, 231, 255';
+            ctx.save();
+            ctx.translate(sh.x, sh.y);
+            ctx.rotate(sh.rot);
+            ctx.fillStyle = `rgba(${rgb}, ${sh.alpha.toFixed(3)})`;
+            ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.85, sh.alpha + 0.34).toFixed(3)})`;
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.moveTo(0, -sz);
+            ctx.lineTo(sz * 0.58, 0);
+            ctx.lineTo(0, sz);
+            ctx.lineTo(-sz * 0.58, 0);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        this.drawMotes(ctx, dt, t, energy);
+    }
+
+    renderGoldenMirage(ctx, dt, t, energy) {
+        const w = this.width;
+        const h = this.height;
+        const pulse = 1 + energy * 0.22;
+
+        const sunX = w * 0.52;
+        const sunY = h * 0.24;
+        const sunGlow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, Math.min(w, h) * 0.45 * pulse);
+        sunGlow.addColorStop(0, `rgba(255, 224, 138, ${(0.24 + energy * 0.12).toFixed(3)})`);
+        sunGlow.addColorStop(0.45, `rgba(245, 185, 66, ${(0.12 + energy * 0.08).toFixed(3)})`);
+        sunGlow.addColorStop(1, 'rgba(14, 9, 4, 0)');
+        ctx.fillStyle = sunGlow;
+        ctx.beginPath();
+        ctx.arc(sunX, sunY, Math.min(w, h) * 0.45 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+
+        const dunes = [
+            { yFrac: 0.62, amp: 24, freq: 0.0042, speed: 0.35, c1: '245, 185, 66', alpha: 0.2 },
+            { yFrac: 0.72, amp: 30, freq: 0.0056, speed: -0.28, c1: '255, 123, 84', alpha: 0.18 },
+            { yFrac: 0.83, amp: 22, freq: 0.0068, speed: 0.44, c1: '255, 209, 107', alpha: 0.15 },
+        ];
+        for (let d = 0; d < dunes.length; d++) {
+            const dune = dunes[d];
+            const baseY = h * dune.yFrac;
+            ctx.beginPath();
+            ctx.moveTo(0, h);
+            for (let x = 0; x <= w + 28; x += 28) {
+                const wave =
+                    Math.sin(x * dune.freq + t * dune.speed + d * 1.6) * dune.amp * pulse +
+                    Math.cos(x * dune.freq * 1.8 - t * dune.speed * 0.6) * (dune.amp * 0.35);
+                ctx.lineTo(x, baseY + wave);
+            }
+            ctx.lineTo(w + 28, h);
+            ctx.closePath();
+            const grad = ctx.createLinearGradient(0, baseY - 36, 0, h);
+            grad.addColorStop(0, `rgba(${dune.c1}, ${(dune.alpha + energy * 0.08).toFixed(3)})`);
+            grad.addColorStop(1, 'rgba(14, 9, 4, 0.06)');
+            ctx.fillStyle = grad;
+            ctx.fill();
+        }
+
         this.drawMotes(ctx, dt, t, energy);
     }
 
@@ -1216,6 +1558,21 @@ export class ThemeBackdrop {
                 break;
             case 'abyssal-biolume':
                 this.renderAbyssal(ctx, dt, t, energy);
+                break;
+            case 'velvet-synthwave':
+                this.renderVelvetSynthwave(ctx, dt, t, energy);
+                break;
+            case 'emerald-matrix':
+                this.renderEmeraldMatrix(ctx, dt, t, energy);
+                break;
+            case 'crimson-eclipse':
+                this.renderCrimsonEclipse(ctx, dt, t, energy);
+                break;
+            case 'glacial-prism':
+                this.renderGlacialPrism(ctx, dt, t, energy);
+                break;
+            case 'golden-mirage':
+                this.renderGoldenMirage(ctx, dt, t, energy);
                 break;
             default:
                 break;
