@@ -63,7 +63,8 @@ fun HomeScreen(
     onPlayTracks: (List<Track>, Int) -> Unit,
     onToggleLike: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
-    onOpenStation: (String, String) -> Unit, // artistId, kind ("mix" | "radio")
+    onStartRadio: (Track) -> Unit,
+    onOpenStation: (String, String) -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     bottomContentPadding: PaddingValues = PaddingValues(bottom = 12.dp)
@@ -245,6 +246,7 @@ fun HomeScreen(
                             onClick = { onPlayTracks(feed.arabTrending, idx) },
                             onToggleLike = { onToggleLike(track) },
                             onQueueClick = { onAddToQueue(track) },
+                            onStartRadio = { onStartRadio(track) },
                             indexLabel = idx + 1
                         )
                     }
@@ -309,6 +311,7 @@ fun HomeScreen(
                             onClick = { onPlayTracks(feed.globalTracks, idx) },
                             onToggleLike = { onToggleLike(track) },
                             onQueueClick = { onAddToQueue(track) },
+                            onStartRadio = { onStartRadio(track) },
                             indexLabel = idx + 1
                         )
                     }

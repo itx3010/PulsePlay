@@ -79,7 +79,10 @@ data class HistoryData(
 data class AppSettings(
     val themeId: String = "cosmic-drift",
     val liveMotionEnabled: Boolean = true,
-    val favoriteArtists: List<String> = emptyList()
+    val favoriteArtists: List<String> = emptyList(),
+    val autoplayEnabled: Boolean = true,
+    val sponsorblockEnabled: Boolean = true,
+    val loudnessNormEnabled: Boolean = false
 )
 
 @Serializable

@@ -1,0 +1,237 @@
+package com.pulseplay.android
+
+import com.pulseplay.android.data.audio.SponsorBlockClient
+import com.pulseplay.android.data.catalog.DeezerCatalogClient
+import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.stats.ListeningEvent
+import com.pulseplay.android.data.stats.ListeningStatsData
+import com.pulseplay.android.data.stats.ListeningStatsEngine
+import com.pulseplay.android.data.stats.StatsRange
+import com.pulseplay.android.data.store.PulseStore
+import com.pulseplay.android.data.updater.AppUpdater
+import com.pulseplay.android.data.updater.SemVer
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class AndroidV120ParityTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun appUpdater_semVerAndComparison_handlePrefixesAndPrereleases() {
+        assertTrue(AppUpdater.isNewerVersion("1.2.0", "1.2.1"))
+        assertTrue(AppUpdater.isNewerVersion("1.2.0", "v1.3.0"))
+        assertTrue(AppUpdater.isNewerVersion("1.2.0-beta.1", "1.2.0"))
+        assertFalse(AppUpdater.isNewerVersion("1.2.0", "1.2.0"))
+        assertFalse(AppUpdater.isNewerVersion("1.2.0", "1.2.0-rc.1"))
+        assertFalse(AppUpdater.isNewerVersion("1.2.0", "1.1.9"))
+        assertNull(SemVer.parse("not-a-version"))
+        assertEquals("1.2.0", AppUpdater.sanitizeVersionFilename("v1.2.0+build42"))
+    }
+
+    @Test
+    fun appUpdater_urlAllowlistAndApkHeader_enforceSecurityBoundaries() {
+        assertTrue(AppUpdater.isAllowedUpdateUrl("https://github.com/itx3010/PulsePlay/releases/download/v1.3.0/PulsePlay-Android.apk"))
+        assertTrue(AppUpdater.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(AppUpdater.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/abc"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("http://github.com/itx3010/PulsePlay/releases/download/v1.3.0/PulsePlay-Android.apk"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://evil.example.com/PulsePlay-Android.apk"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com.evil.com/PulsePlay-Android.apk"))
+
+        assertTrue(AppUpdater.hasValidApkZipHeader(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14)))
+        assertFalse(AppUpdater.hasValidApkZipHeader(byteArrayOf(0x4D, 0x5A, 0x90.toByte(), 0x00)))
+    }
+
+    @Test
+    fun appUpdater_parseLatestReleaseJson_extractsApkAndChecksums() {
+        val digestHex = "a".repeat(64)
+        val payload = """
+            {
+              "tag_name": "v1.3.0",
+              "html_url": "https://github.com/itx3010/PulsePlay/releases/tag/v1.3.0",
+              "body": "What's new in 1.3.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "PulsePlay-Android.apk",
+                  "browser_download_url": "https://github.com/itx3010/PulsePlay/releases/download/v1.3.0/PulsePlay-Android.apk",
+                  "size": 15728640,
+                  "digest": "sha256:$digestHex"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/itx3010/PulsePlay/releases/download/v1.3.0/SHA256SUMS.txt",
+                  "size": 256
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdater.parseLatestReleaseJson(payload).getOrThrow()
+        assertEquals("1.3.0", parsed.version)
+        assertEquals("PulsePlay-Android.apk", parsed.assetName)
+        assertEquals(digestHex, parsed.sha256)
+        assertNotNull(parsed.checksumAssetUrl)
+
+        val sumsHash = "b".repeat(64)
+        val sha256Sums = """
+            9828d6b908b5d51789a974c120704c64325be1cac46526db1ee800569fdedbed  PulsePlay.exe
+            $sumsHash  PulsePlay-Android.apk
+        """.trimIndent()
+        assertEquals(sumsHash, AppUpdater.extractSha256ForAsset(sha256Sums, "PulsePlay-Android.apk"))
+
+        val draftPayload = payload.replace("\"draft\": false", "\"draft\": true")
+        assertTrue(AppUpdater.parseLatestReleaseJson(draftPayload).isFailure)
+
+        val untrustedHostPayload = payload.replace("https://github.com/itx3010/PulsePlay/releases/download", "https://evil.example.org/download")
+        assertTrue(AppUpdater.parseLatestReleaseJson(untrustedHostPayload).isFailure)
+    }
+
+    @Test
+    fun endlessRadio_deduplicateRadioTracks_removesDuplicatesAndBalancesArtists() {
+        val seed = Track(id = "dz_1", title = "Blinding Lights", artist = "The Weeknd")
+        val candidates = listOf(
+            Track(id = "dz_1", title = "Blinding Lights", artist = "The Weeknd"),
+            Track(id = "yt_99", title = "Blinding Lights (Official Audio)", artist = "The Weeknd"),
+            Track(id = "dz_2", title = "Save Your Tears", artist = "The Weeknd"),
+            Track(id = "dz_3", title = "Starboy", artist = "The Weeknd"),
+            Track(id = "dz_4", title = "Die For You", artist = "The Weeknd"),
+            Track(id = "dz_5", title = "Levitating", artist = "Dua Lipa"),
+            Track(id = "dz_6", title = "As It Was", artist = "Harry Styles")
+        )
+
+        val result = DeezerCatalogClient.deduplicateRadioTracks(
+            candidates = candidates,
+            excludeTracks = listOf(seed),
+            limit = 4
+        )
+        assertEquals(4, result.size)
+        assertFalse(result.any { it.id == "dz_1" || it.id == "yt_99" })
+        assertTrue(result.any { it.id == "dz_5" })
+        assertTrue(result.any { it.id == "dz_6" })
+        assertEquals(2, result.count { it.artist == "The Weeknd" })
+    }
+
+    @Test
+    fun sponsorBlock_prefixHashNormalizationAndActiveLookup_behaveDeterministically() {
+        assertEquals("5f6b", SponsorBlockClient.sha256Prefix4("dQw4w9WgXcQ"))
+
+        val json = """
+            [
+              {
+                "videoID": "dQw4w9WgXcQ",
+                "segments": [
+                  { "UUID": "u1", "category": "intro", "actionType": "skip", "segment": [0.0, 12.0] },
+                  { "UUID": "u2", "category": "music_offtopic", "actionType": "skip", "segment": [12.2, 20.5] },
+                  { "UUID": "u3", "category": "sponsor", "actionType": "mute", "segment": [30.0, 45.0] },
+                  { "UUID": "u4", "category": "outro", "actionType": "skip", "segment": [180.0, 210.0] },
+                  { "UUID": "u5", "category": "sponsor", "actionType": "skip", "segment": [50.0, 50.3] }
+                ]
+              },
+              {
+                "videoID": "otherVideo1",
+                "segments": [
+                  { "UUID": "u9", "category": "sponsor", "actionType": "skip", "segment": [5.0, 15.0] }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val segs = SponsorBlockClient.parseAndNormalizeSegments(json, "dQw4w9WgXcQ")
+        assertEquals(2, segs.size)
+        assertEquals(0.0, segs[0].startSec, 0.01)
+        assertEquals(20.5, segs[0].endSec, 0.01)
+        assertEquals("Outro", segs[1].label)
+
+        val active = SponsorBlockClient.findActiveSegment(segs, 5.0, emptySet())
+        assertEquals("u1", active?.uuid)
+        assertNull(SponsorBlockClient.findActiveSegment(segs, 5.0, setOf("u1")))
+        assertNull(SponsorBlockClient.findActiveSegment(segs, 20.3, emptySet()))
+    }
+
+    @Test
+    fun listeningStats_sessionDeduplicationStreaksAndSummary_areAccurate() {
+        val dayMs = 86_400_000L
+        val nowMs = 1_760_000_000_000L
+        val trackA = Track(id = "dz_10", title = "Tamally Maak", artist = "Amr Diab", artistId = "100")
+        val trackB = Track(id = "dz_20", title = "Ya Leil", artist = "AL SHAMI", artistId = "200")
+
+        var data = ListeningStatsData()
+        val ev1 = ListeningStatsEngine.buildListeningEvent(trackA, 30, "sess-1", nowMs)!!
+        val ev1Updated = ListeningStatsEngine.buildListeningEvent(trackA, 180, "sess-1", nowMs + 60_000L)!!
+        val ev2 = ListeningStatsEngine.buildListeningEvent(trackB, 120, "sess-2", nowMs - dayMs)!!
+        val ev3 = ListeningStatsEngine.buildListeningEvent(trackA, 240, "sess-3", nowMs - 2 * dayMs)!!
+        val evOld = ListeningStatsEngine.buildListeningEvent(trackB, 600, "sess-old", nowMs - 20 * dayMs)!!
+
+        data = ListeningStatsEngine.upsertEvent(data, ev1)
+        data = ListeningStatsEngine.upsertEvent(data, ev1Updated)
+        data = ListeningStatsEngine.upsertEvent(data, ev2)
+        data = ListeningStatsEngine.upsertEvent(data, ev3)
+        data = ListeningStatsEngine.upsertEvent(data, evOld)
+
+        assertEquals(4, data.events.size)
+
+        val week = ListeningStatsEngine.computeSummary(data.events, StatsRange.WEEK, nowMs = nowMs, zoneOffsetMinutes = 0)
+        assertEquals(3, week.totalPlays)
+        assertEquals(540L, week.totalSeconds)
+        assertEquals(3, week.currentStreakDays)
+        assertEquals(3, week.longestStreakDays)
+        assertEquals("Amr Diab", week.topArtists.first().artist)
+        assertEquals(7, week.dailyActivity.size)
+
+        val month = ListeningStatsEngine.computeSummary(data.events, StatsRange.MONTH, nowMs = nowMs, zoneOffsetMinutes = 0)
+        assertEquals(4, month.totalPlays)
+        assertEquals(1140L, month.totalSeconds)
+        assertEquals("AL SHAMI", month.topArtists.first().artist)
+        assertEquals(14, month.dailyActivity.size)
+
+        assertEquals("19m", ListeningStatsEngine.formatListeningTime(1140L))
+        assertEquals("2h 5m", ListeningStatsEngine.formatListeningTime(7500L))
+        assertEquals("12 AM", ListeningStatsEngine.formatPeakHour(0))
+        assertEquals("10 PM", ListeningStatsEngine.formatPeakHour(22))
+    }
+
+    @Test
+    fun pulseStore_persistsNewSettingsAndListeningStatsAtomically() = runTest {
+        val dir = tempFolder.newFolder("pulse_store_v120")
+        val store = PulseStore(dir)
+
+        assertTrue(store.settings.value.autoplayEnabled)
+        assertTrue(store.settings.value.sponsorblockEnabled)
+        assertFalse(store.settings.value.loudnessNormEnabled)
+
+        store.setAutoplayEnabled(false)
+        store.setSponsorblockEnabled(false)
+        store.setLoudnessNormEnabled(true)
+
+        val ev = ListeningEvent(
+            sessionId = "s-1",
+            trackId = "dz_1",
+            title = "Song One",
+            artist = "Artist One",
+            playedAtMs = 1_760_000_000_000L,
+            listenedSec = 95
+        )
+        store.recordListeningEvent(ev)
+        store.recordListeningEvent(ev.copy(listenedSec = 140))
+
+        val reloaded = PulseStore(dir)
+        assertFalse(reloaded.settings.value.autoplayEnabled)
+        assertFalse(reloaded.settings.value.sponsorblockEnabled)
+        assertTrue(reloaded.settings.value.loudnessNormEnabled)
+        assertEquals(1, reloaded.listeningStats.value.events.size)
+        assertEquals(140, reloaded.listeningStats.value.events.first().listenedSec)
+
+        reloaded.clearListeningStats()
+        assertTrue(PulseStore(dir).listeningStats.value.events.isEmpty())
+    }
+}

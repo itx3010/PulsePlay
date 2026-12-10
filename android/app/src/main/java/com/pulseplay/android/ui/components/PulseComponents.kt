@@ -23,19 +23,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Radio
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,12 +63,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.pulseplay.android.data.audio.SkipSegment
+import com.pulseplay.android.data.audio.SkippedSegmentNotice
 import com.pulseplay.android.data.model.AlbumSummary
 import com.pulseplay.android.data.model.Artist
 import com.pulseplay.android.data.model.MixCard
 import com.pulseplay.android.data.model.ShowcaseCard
 import com.pulseplay.android.data.model.StationCard
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.ui.theme.LocalPulseTheme
 import com.pulseplay.android.ui.theme.parseHexColor
 import kotlin.math.abs
@@ -157,10 +173,12 @@ fun TrackRow(
     onClick: () -> Unit,
     onToggleLike: () -> Unit,
     onQueueClick: (() -> Unit)? = null,
+    onStartRadio: (() -> Unit)? = null,
     indexLabel: Int? = null,
     modifier: Modifier = Modifier
 ) {
     val theme = LocalPulseTheme.current
+    var menuExpanded by remember { mutableStateOf(false) }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -230,7 +248,7 @@ fun TrackRow(
 
         IconButton(
             onClick = onToggleLike,
-            modifier = Modifier.size(34.dp)
+            modifier = Modifier.size(36.dp)
         ) {
             Icon(
                 imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
@@ -240,14 +258,66 @@ fun TrackRow(
             )
         }
 
-        if (onQueueClick != null) {
+        if (onQueueClick != null && onStartRadio != null) {
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Track actions",
+                        tint = theme.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = theme.bgElevated
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Add to Queue", color = theme.textPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.QueueMusic, contentDescription = null, tint = theme.textSecondary)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onQueueClick()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Start Radio", color = theme.textPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Radio, contentDescription = null, tint = theme.accent)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onStartRadio()
+                        }
+                    )
+                }
+            }
+        } else if (onQueueClick != null) {
             IconButton(
                 onClick = onQueueClick,
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(36.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.QueueMusic,
                     contentDescription = "Add to queue",
+                    tint = theme.textMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        } else if (onStartRadio != null) {
+            IconButton(
+                onClick = onStartRadio,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Radio,
+                    contentDescription = "Start radio",
                     tint = theme.textMuted,
                     modifier = Modifier.size(18.dp)
                 )
@@ -599,9 +669,6 @@ fun PulseFilterChip(
     }
 }
 
-/**
- * Deterministic 72-bar Heartbeat Waveform Scrubber (interactive tap + horizontal drag seek).
- */
 @Composable
 fun HeartbeatWaveformScrubber(
     trackId: String,
@@ -610,10 +677,14 @@ fun HeartbeatWaveformScrubber(
     activeColor: Color,
     headColor: Color,
     onSeekFraction: (Float) -> Unit,
+    skipSegments: List<SkipSegment> = emptyList(),
+    durationMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val bars = remember(trackId) { generateHeartbeatWaveform(trackId, 72) }
     val clampedProgress = progress.coerceIn(0f, 1f)
+    val durationSec = if (durationMs > 0L) durationMs / 1000.0 else 0.0
+    val sponsorMarkerColor = Color(0xFFFFB020)
 
     Canvas(
         modifier = modifier
@@ -639,6 +710,10 @@ fun HeartbeatWaveformScrubber(
         val headIdx = (clampedProgress * (count - 1)).toInt()
 
         for (i in 0 until count) {
+            val barTimeSec = if (durationSec > 0.0) (i.toDouble() / count.toDouble()) * durationSec else -1.0
+            val inSponsorSegment = barTimeSec >= 0.0 && skipSegments.any { seg ->
+                barTimeSec >= seg.startSec && barTimeSec <= seg.endSec
+            }
             val distFromHead = abs(i - headIdx)
             val beatBoost = if (distFromHead <= 3) beatEnergy * (1f - distFromHead * 0.25f) * 0.32f else 0f
             val h = ((bars[i] + beatBoost).coerceIn(0.14f, 1f)) * size.height * 0.92f
@@ -647,6 +722,7 @@ fun HeartbeatWaveformScrubber(
 
             val color = when {
                 i == headIdx -> headColor
+                inSponsorSegment -> sponsorMarkerColor.copy(alpha = if (i < headIdx) 0.85f else 0.55f)
                 i < headIdx -> activeColor
                 else -> Color.White.copy(alpha = 0.22f)
             }
@@ -656,6 +732,152 @@ fun HeartbeatWaveformScrubber(
                 size = Size(barWidth, h),
                 cornerRadius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
             )
+        }
+    }
+}
+
+@Composable
+fun UpdateAvailableBanner(
+    updateState: UpdateUiState,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val theme = LocalPulseTheme.current
+    val version = updateState.latestVersion ?: return
+    val isDownloading = updateState.status == UpdateCheckStatus.DOWNLOADING
+    val actionLabel = when (updateState.status) {
+        UpdateCheckStatus.DOWNLOADING -> "Downloading"
+        UpdateCheckStatus.READY_TO_INSTALL -> "Install"
+        UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> "Allow"
+        else -> "Update"
+    }
+    val subtitle = when (updateState.status) {
+        UpdateCheckStatus.DOWNLOADING -> {
+            val pct = (updateState.downloadProgress * 100f).toInt()
+            "Downloading verified APK ($pct%)..."
+        }
+        UpdateCheckStatus.READY_TO_INSTALL -> "Verified with SHA-256 · Ready to install"
+        UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> "Enable Install Unknown Apps, then tap Install"
+        else -> "PulsePlay v$version is ready to download"
+    }
+
+    Surface(
+        color = theme.bgElevated,
+        border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = theme.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Update Available · v$version",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = theme.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = theme.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!isDownloading) {
+                    Surface(
+                        onClick = onAction,
+                        color = theme.accent,
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = theme.accentFg,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss update banner",
+                            tint = theme.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+            if (isDownloading) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { updateState.downloadProgress },
+                    color = theme.accent,
+                    trackColor = theme.bgCard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun SponsorSkipUndoBanner(
+    notice: SkippedSegmentNotice,
+    onUndo: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val theme = LocalPulseTheme.current
+    Surface(
+        color = theme.bgElevated,
+        border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(999.dp),
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FastForward,
+                contentDescription = null,
+                tint = theme.accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Skipped ${notice.label}",
+                style = MaterialTheme.typography.bodySmall,
+                color = theme.textPrimary
+            )
+            Spacer(Modifier.width(6.dp))
+            TextButton(onClick = onUndo) {
+                Text("Undo", color = theme.accent, style = MaterialTheme.typography.labelMedium)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = theme.textMuted,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
