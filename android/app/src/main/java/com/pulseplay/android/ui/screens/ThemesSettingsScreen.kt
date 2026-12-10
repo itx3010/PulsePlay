@@ -72,6 +72,7 @@ fun ThemesSettingsScreen(
     onDownloadInstallUpdate: () -> Unit,
     onInstallReadyUpdate: () -> Unit,
     onOpenInstallPermission: () -> Unit,
+    onOpenUpdateDialog: () -> Unit = {},
     onClearAudioCache: () -> Unit,
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
@@ -283,6 +284,15 @@ fun ThemesSettingsScreen(
                                 }
                             }
                             else -> Unit
+                        }
+                    }
+                    if (updateState.hasActiveUpdate) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = onOpenUpdateDialog,
+                            border = BorderStroke(1.dp, active.accent.copy(alpha = 0.5f))
+                        ) {
+                            Text("What's New in v${updateState.latestVersion}", color = active.accent)
                         }
                     }
                 }

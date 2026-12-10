@@ -102,9 +102,9 @@ const state = {
         loaded: false,
     },
     connected: false,
-    appVersion: '1.2.2',
+    appVersion: '1.2.3',
     updateStatus: null,
-    updateToastDismissedVersion: '',
+    updateModalOpen: false,
     redirectUri: 'http://127.0.0.1:43821/callback',
     ytDlp: { available: false, version: '', bundled: false },
     localTrackCount: 0,
@@ -739,11 +739,59 @@ function toast(message, isError = false) {
     setTimeout(() => item.remove(), isError ? 5200 : 3000);
 }
 
+const UPDATE_DISMISSED_STORAGE_KEY = 'pulseplay_dismissed_update_ver';
+const UPDATE_BACKGROUND_POLL_MS = 15 * 60 * 1000;
 let updatePollTimer = null;
+let updateBgPollTimer = null;
 
 function formatUpdateMb(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getDismissedUpdateVersion() {
+    try {
+        return localStorage.getItem(UPDATE_DISMISSED_STORAGE_KEY) || '';
+    } catch {
+        return '';
+    }
+}
+
+function setDismissedUpdateVersion(ver) {
+    try {
+        if (ver) localStorage.setItem(UPDATE_DISMISSED_STORAGE_KEY, ver);
+        else localStorage.removeItem(UPDATE_DISMISSED_STORAGE_KEY);
+    } catch {}
+}
+
+function parseReleaseHighlights(notes) {
+    const raw = String(notes || '').replace(/\r\n/g, '\n');
+    const lines = raw.split('\n');
+    const highlights = [];
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith('#') || trimmed.startsWith('```') || trimmed.startsWith('|')) continue;
+        if (/^[0-9a-f]{40,}\s+/i.test(trimmed)) continue;
+        const cleaned = trimmed
+            .replace(/^[-*•+]\s+/, '')
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1')
+            .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+            .trim();
+        if (cleaned.length < 4) continue;
+        highlights.push(cleaned);
+        if (highlights.length >= 8) break;
+    }
+    if (highlights.length === 0) {
+        highlights.push('Includes reliability fixes, audio improvements, and polish.');
+    }
+    return highlights;
+}
+
+function hasActiveUpdateState(st) {
+    if (!st || !st.latestVersion) return false;
+    return st.state === 'available' || st.state === 'downloading' || st.state === 'ready' || Boolean(st.stagedReady);
 }
 
 function stopUpdatePoll() {
@@ -753,70 +801,228 @@ function stopUpdatePoll() {
     }
 }
 
-function syncUpdateToast() {
-    const existing = document.getElementById('pulseplay-update-toast');
+function syncTopbarUpdatePill() {
+    const btn = document.getElementById('btn-topbar-update');
+    const label = document.getElementById('topbar-update-label');
+    if (!btn || !label) return;
     const st = state.updateStatus;
-    if (!st || (st.state !== 'available' && st.state !== 'ready')) {
+    if (!hasActiveUpdateState(st)) {
+        btn.classList.add('hidden');
+        return;
+    }
+    const ver = st.latestVersion || '';
+    const isReady = st.state === 'ready' || Boolean(st.stagedReady);
+    const isDownloading = st.state === 'downloading';
+    const pct =
+        st.totalBytes > 0
+            ? Math.min(100, Math.round((st.downloadedBytes / st.totalBytes) * 100))
+            : 0;
+    if (isDownloading) {
+        label.textContent = `Updating ${pct}%`;
+        btn.title = `Downloading PulsePlay v${ver} (${pct}%)`;
+    } else if (isReady) {
+        label.textContent = `Restart v${ver}`;
+        btn.title = `PulsePlay v${ver} verified and ready to install`;
+    } else {
+        label.textContent = `Update v${ver}`;
+        btn.title = `PulsePlay v${ver} is available — click to see What's New`;
+    }
+    btn.classList.remove('hidden');
+}
+
+function closeUpdateModal(persistDismiss = true) {
+    const ver = state.updateStatus?.latestVersion || '';
+    if (persistDismiss && ver) {
+        setDismissedUpdateVersion(ver);
+    }
+    state.updateModalOpen = false;
+    const existing = document.getElementById('pulseplay-update-modal');
+    if (existing) existing.remove();
+}
+
+function openUpdateModal() {
+    if (!hasActiveUpdateState(state.updateStatus)) return;
+    state.updateModalOpen = true;
+    renderUpdateModal();
+}
+
+function renderUpdateModal() {
+    const existing = document.getElementById('pulseplay-update-modal');
+    const st = state.updateStatus;
+    if (!state.updateModalOpen || !hasActiveUpdateState(st)) {
         if (existing) existing.remove();
         return;
     }
     const ver = st.latestVersion || '';
-    if (!ver || state.updateToastDismissedVersion === ver) {
-        if (existing) existing.remove();
-        return;
-    }
-    const isReady = st.state === 'ready' || st.stagedReady;
-    const card = el(
-        'div',
-        { className: 'toast update-toast', id: 'pulseplay-update-toast', role: 'status' },
-        el(
-            'div',
-            { className: 'update-toast-head' },
-            el('span', { className: 'update-ver-pill', text: `v${ver}` }),
-            el('span', {
-                className: 'update-toast-title',
-                text: isReady ? 'Update verified & ready' : 'Update available',
-            }),
-            el('button', {
-                className: 'icon-btn sm',
-                type: 'button',
-                title: 'Dismiss',
-                'aria-label': 'Dismiss update notification',
-                text: '×',
-                onclick: () => {
-                    state.updateToastDismissedVersion = ver;
-                    card.remove();
-                },
-            })
-        ),
-        el(
-            'div',
-            { className: 'update-toast-actions' },
-            el('button', {
-                className: 'btn primary sm',
-                type: 'button',
-                text: isReady ? 'Update & Restart' : 'Download Update',
-                onclick: () => {
-                    if (isReady) applyStagedUpdate();
-                    else startUpdateDownload();
-                },
-            }),
-            el('button', {
-                className: 'btn ghost sm',
-                type: 'button',
-                text: 'Details',
-                onclick: () => {
-                    state.view = 'themes';
-                    renderView();
-                },
-            })
+    const curVer = st.currentVersion || state.appVersion;
+    const isDownloading = st.state === 'downloading';
+    const isReady = st.state === 'ready' || Boolean(st.stagedReady);
+    const pct =
+        st.totalBytes > 0
+            ? Math.min(100, Math.round((st.downloadedBytes / st.totalBytes) * 100))
+            : 0;
+    const highlights = parseReleaseHighlights(st.releaseNotes);
+
+    const notesList = el(
+        'ul',
+        { className: 'update-modal-notes' },
+        ...highlights.map((item) =>
+            el(
+                'li',
+                { className: 'update-modal-note-item' },
+                el('span', { className: 'update-modal-bullet', 'aria-hidden': 'true' }),
+                el('span', { text: item })
+            )
         )
     );
-    if (existing) existing.replaceWith(card);
-    else toastStack.appendChild(card);
+
+    const overlay = el(
+        'div',
+        {
+            className: 'update-modal',
+            id: 'pulseplay-update-modal',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': 'update-modal-title',
+            onclick: (ev) => {
+                if (ev.target === overlay) closeUpdateModal(true);
+            },
+        },
+        el(
+            'div',
+            { className: 'update-modal-card' },
+            el(
+                'div',
+                { className: 'update-modal-head' },
+                el(
+                    'div',
+                    {},
+                    el('div', { className: 'update-modal-kicker', text: 'PULSE PLAY UPDATE' }),
+                    el('h2', {
+                        className: 'update-modal-title',
+                        id: 'update-modal-title',
+                        text: isReady ? `v${ver} is ready to install` : `What's New in v${ver}`,
+                    }),
+                    el(
+                        'div',
+                        { className: 'update-modal-meta' },
+                        el('span', { className: 'update-ver-pill', text: `v${curVer} → v${ver}` }),
+                        st.assetSize > 0
+                            ? el('span', { className: 'update-status-pill', text: formatUpdateMb(st.assetSize) })
+                            : null,
+                        isReady
+                            ? el('span', { className: 'update-status-pill accent', text: 'SHA-256 VERIFIED' })
+                            : null
+                    )
+                ),
+                el('button', {
+                    className: 'icon-btn sm',
+                    type: 'button',
+                    title: 'Close (Esc)',
+                    'aria-label': 'Close update dialog',
+                    text: '×',
+                    onclick: () => closeUpdateModal(true),
+                })
+            ),
+            el(
+                'div',
+                { className: 'update-modal-body' },
+                el('div', { className: 'update-modal-section-label', text: 'Release Highlights' }),
+                notesList,
+                isDownloading
+                    ? el(
+                          'div',
+                          { className: 'update-modal-progress' },
+                          el(
+                              'div',
+                              { className: 'update-modal-progress-label' },
+                              el('span', { text: 'Downloading verified update...' }),
+                              el('span', {
+                                  text: `${pct}% • ${formatUpdateMb(st.downloadedBytes)} / ${formatUpdateMb(st.totalBytes)}`,
+                              })
+                          ),
+                          el(
+                              'div',
+                              {
+                                  className: 'update-progress-track',
+                                  role: 'progressbar',
+                                  'aria-valuenow': String(pct),
+                                  'aria-valuemin': '0',
+                                  'aria-valuemax': '100',
+                              },
+                              el('div', { className: 'update-progress-fill', style: `width:${pct}%` })
+                          )
+                      )
+                    : null,
+                isReady && st.sha256
+                    ? el('div', {
+                          className: 'update-sha-row',
+                          text: `SHA-256: ${st.sha256.slice(0, 16)}...${st.sha256.slice(-12)}`,
+                      })
+                    : null,
+                st.error
+                    ? el('p', { className: 'sync-desc error-text', text: st.error })
+                    : null
+            ),
+            el(
+                'div',
+                { className: 'update-modal-foot' },
+                el('button', {
+                    className: 'btn ghost',
+                    type: 'button',
+                    text: 'Later',
+                    onclick: () => closeUpdateModal(true),
+                }),
+                isReady
+                    ? el('button', {
+                          className: 'btn primary',
+                          type: 'button',
+                          text: 'Update & Restart',
+                          onclick: applyStagedUpdate,
+                      })
+                    : el('button', {
+                          className: 'btn primary',
+                          type: 'button',
+                          disabled: isDownloading,
+                          text: isDownloading ? `Downloading (${pct}%)...` : 'Download & Install',
+                          onclick: startUpdateDownload,
+                      })
+            )
+        )
+    );
+
+    if (existing) existing.replaceWith(overlay);
+    else document.body.appendChild(overlay);
 }
 
-async function fetchUpdateStatus(autoToast = false) {
+function syncUpdateUi(allowAutoOpen = false) {
+    const staleToast = document.getElementById('pulseplay-update-toast');
+    if (staleToast) staleToast.remove();
+    syncTopbarUpdatePill();
+    const st = state.updateStatus;
+    if (!hasActiveUpdateState(st)) {
+        if (state.updateModalOpen) closeUpdateModal(false);
+        return;
+    }
+    const ver = st.latestVersion || '';
+    const isPromptable = st.state === 'available' || st.state === 'ready' || Boolean(st.stagedReady);
+    const onboardingOpen = !document.getElementById('onboarding-modal')?.classList.contains('hidden');
+    if (
+        allowAutoOpen &&
+        isPromptable &&
+        !state.updateModalOpen &&
+        !state.miniPlayerMode &&
+        !onboardingOpen &&
+        getDismissedUpdateVersion() !== ver
+    ) {
+        state.updateModalOpen = true;
+    }
+    if (state.updateModalOpen) {
+        renderUpdateModal();
+    }
+}
+
+async function fetchUpdateStatus(allowAutoOpen = false) {
     try {
         const res = await api('/api/update/status');
         state.updateStatus = res.status || null;
@@ -828,9 +1034,7 @@ async function fetchUpdateStatus(autoToast = false) {
         } else {
             stopUpdatePoll();
         }
-        if (autoToast || document.getElementById('pulseplay-update-toast')) {
-            syncUpdateToast();
-        }
+        syncUpdateUi(allowAutoOpen);
         if (state.view === 'themes') renderView();
     } catch {
         stopUpdatePoll();
@@ -844,6 +1048,13 @@ function ensureUpdatePoll() {
     }, 450);
 }
 
+function startUpdateBackgroundPoll() {
+    if (updateBgPollTimer) return;
+    updateBgPollTimer = setInterval(() => {
+        fetchUpdateStatus(true);
+    }, UPDATE_BACKGROUND_POLL_MS);
+}
+
 async function checkForUpdatesManual() {
     state.updateStatus = {
         ...(state.updateStatus || { currentVersion: state.appVersion }),
@@ -854,15 +1065,14 @@ async function checkForUpdatesManual() {
     try {
         const res = await api('/api/update/check', { method: 'POST' });
         state.updateStatus = res.status || null;
-        syncUpdateToast();
-        if (state.view === 'themes') renderView();
         const st = state.updateStatus;
+        if (hasActiveUpdateState(st)) {
+            state.updateModalOpen = true;
+        }
+        syncUpdateUi(true);
+        if (state.view === 'themes') renderView();
         if (st?.state === 'up_to_date') {
             toast(`PulsePlay v${st.currentVersion} is up to date.`);
-        } else if (st?.state === 'available') {
-            toast(`PulsePlay v${st.latestVersion} is available.`);
-        } else if (st?.state === 'ready') {
-            toast(`PulsePlay v${st.latestVersion} is ready to install.`);
         } else if (st?.error) {
             toast(st.error, true);
         }
@@ -877,7 +1087,7 @@ async function startUpdateDownload() {
         const res = await api('/api/update/download', { method: 'POST' });
         state.updateStatus = res.status || null;
         ensureUpdatePoll();
-        syncUpdateToast();
+        syncUpdateUi(false);
         if (state.view === 'themes') renderView();
         toast('Downloading verified update in background...');
     } catch (e) {
@@ -1928,6 +2138,7 @@ async function playQueueIndex(index) {
                 if (isPlayablePreviewUrl(track.previewUrl)) {
                     activeBadge = 'Preview';
                     await attemptPlay(track.previewUrl.trim());
+                    toast('Full stream unavailable right now — playing 30s preview.');
                 } else {
                     let detail = '';
                     try {
@@ -4552,6 +4763,14 @@ function renderThemesView() {
                         onclick: startUpdateDownload,
                     })
                   : null,
+            isAvailable || isReady
+                ? el('button', {
+                      className: 'btn ghost',
+                      type: 'button',
+                      text: "What's New",
+                      onclick: openUpdateModal,
+                  })
+                : null,
             el('button', {
                 className: isReady || isAvailable ? 'btn ghost' : 'btn primary',
                 type: 'button',
@@ -4988,7 +5207,7 @@ function renderWrappedCanvasCard(canvas, summary) {
     ctx.fillText('100% Local • Private on your device', pad, h - 54);
     ctx.textAlign = 'right';
     ctx.fillStyle = textSecondary;
-    ctx.fillText(`PulsePlay v${state.appVersion || '1.2.2'}`, w - pad, h - 54);
+    ctx.fillText(`PulsePlay v${state.appVersion || '1.2.3'}`, w - pad, h - 54);
     ctx.textAlign = 'left';
     return true;
 }
@@ -5474,6 +5693,7 @@ document.getElementById('btn-nav-stats')?.addEventListener('click', () => {
     refreshStatsSummary(state.statsRange, false);
 });
 document.getElementById('btn-topbar-import').addEventListener('click', () => navigate('import'));
+document.getElementById('btn-topbar-update')?.addEventListener('click', openUpdateModal);
 document.getElementById('btn-lib-create').addEventListener('click', openCreatePlaylistModal);
 document.getElementById('btn-topbar-themes').addEventListener('click', () => navigate('themes'));
 document.getElementById('btn-sync-quick').addEventListener('click', syncSpotifyAccount);
@@ -5482,6 +5702,10 @@ plModal?.addEventListener('click', (ev) => {
     if (ev.target === plModal) closePlaylistModal();
 });
 document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.updateModalOpen) {
+        closeUpdateModal(true);
+        return;
+    }
     if (ev.key === 'Escape' && plModal && !plModal.classList.contains('hidden')) {
         closePlaylistModal();
     }
@@ -6047,6 +6271,7 @@ async function bootstrap() {
         refreshStatsSummary(state.statsRange, true);
         fetchUpdateStatus(true);
         setTimeout(() => fetchUpdateStatus(true), 6500);
+        startUpdateBackgroundPoll();
         if (!state.settings.onboardingComplete && (state.library.playlists?.length || 0) === 0 && (state.library.likedTracks?.length || 0) === 0) {
             openOnboarding();
         }

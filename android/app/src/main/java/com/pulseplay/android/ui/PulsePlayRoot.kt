@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,8 +14,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -33,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -45,6 +50,7 @@ import com.pulseplay.android.ui.components.MiniPlayerBar
 import com.pulseplay.android.ui.components.NowPlayingOverlay
 import com.pulseplay.android.ui.components.SponsorSkipUndoBanner
 import com.pulseplay.android.ui.components.UpdateAvailableBanner
+import com.pulseplay.android.ui.components.UpdateAvailableDialog
 import com.pulseplay.android.ui.screens.AlbumDetailScreen
 import com.pulseplay.android.ui.screens.ArtistDetailScreen
 import com.pulseplay.android.ui.screens.HomeScreen
@@ -113,7 +119,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                         }
                     }
             ) {
-                AnimatedVisibility(visible = updateState.shouldShowBanner) {
+                AnimatedVisibility(visible = updateState.shouldShowBanner && !updateState.shouldShowDialog) {
                     UpdateAvailableBanner(
                         updateState = updateState,
                         onAction = {
@@ -275,6 +281,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onDownloadInstallUpdate = viewModel::downloadAndInstallUpdate,
                                 onInstallReadyUpdate = viewModel::installDownloadedUpdate,
                                 onOpenInstallPermission = viewModel::openInstallPermissionSettings,
+                                onOpenUpdateDialog = viewModel::openUpdateDialog,
                                 onClearAudioCache = viewModel::clearAudioCache
                             )
                         }
@@ -350,11 +357,39 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     NavigationBarItem(
                         selected = ui.activeTab == MainTab.THEMES && ui.detailStack.isEmpty(),
                         onClick = { viewModel.selectTab(MainTab.THEMES) },
-                        icon = { Icon(Icons.Rounded.Palette, contentDescription = "Themes") },
+                        icon = {
+                            Box {
+                                Icon(Icons.Rounded.Palette, contentDescription = "Themes")
+                                if (updateState.hasActiveUpdate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = 3.dp, y = (-2).dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(themeSpec.accent)
+                                    )
+                                }
+                            }
+                        },
                         label = { Text("Themes") },
                         colors = itemColors
                     )
                 }
+            }
+
+            if (updateState.shouldShowDialog) {
+                UpdateAvailableDialog(
+                    updateState = updateState,
+                    onAction = {
+                        when (updateState.status) {
+                            UpdateCheckStatus.READY_TO_INSTALL -> viewModel.installDownloadedUpdate()
+                            UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> viewModel.openInstallPermissionSettings()
+                            else -> viewModel.downloadAndInstallUpdate()
+                        }
+                    },
+                    onDismiss = viewModel::dismissUpdateDialog
+                )
             }
 
             AnimatedVisibility(

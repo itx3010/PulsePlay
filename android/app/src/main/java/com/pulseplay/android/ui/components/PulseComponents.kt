@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
@@ -34,8 +37,11 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -62,6 +68,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.pulseplay.android.data.audio.SkipSegment
 import com.pulseplay.android.data.audio.SkippedSegmentNotice
@@ -71,6 +79,7 @@ import com.pulseplay.android.data.model.MixCard
 import com.pulseplay.android.data.model.ShowcaseCard
 import com.pulseplay.android.data.model.StationCard
 import com.pulseplay.android.data.model.Track
+import com.pulseplay.android.data.updater.AppUpdater
 import com.pulseplay.android.data.updater.UpdateCheckStatus
 import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.ui.theme.LocalPulseTheme
@@ -831,6 +840,220 @@ fun UpdateAvailableBanner(
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun UpdateAvailableDialog(
+    updateState: UpdateUiState,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val theme = LocalPulseTheme.current
+    val version = updateState.latestVersion ?: return
+    val highlights = remember(updateState.releaseNotes) {
+        AppUpdater.parseReleaseNotesHighlights(updateState.releaseNotes)
+    }
+    val isDownloading = updateState.status == UpdateCheckStatus.DOWNLOADING
+    val isReady = updateState.status == UpdateCheckStatus.READY_TO_INSTALL
+    val needsPermission = updateState.status == UpdateCheckStatus.NEEDS_INSTALL_PERMISSION
+    val pct = (updateState.downloadProgress * 100f).toInt().coerceIn(0, 100)
+    val sizeMb = if (updateState.assetSizeBytes > 0L) {
+        String.format(java.util.Locale.US, "%.1f MB", updateState.assetSizeBytes / (1024f * 1024f))
+    } else {
+        null
+    }
+    val primaryLabel = when (updateState.status) {
+        UpdateCheckStatus.DOWNLOADING -> "Downloading ($pct%)..."
+        UpdateCheckStatus.READY_TO_INSTALL -> "Install APK"
+        UpdateCheckStatus.NEEDS_INSTALL_PERMISSION -> "Allow Install"
+        else -> "Update Now"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = theme.bgPanel,
+            border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.7f)),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            color = theme.accentTint,
+                            shape = CircleShape,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = null,
+                                    tint = theme.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "PULSE PLAY UPDATE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = theme.accent
+                            )
+                            Text(
+                                text = if (isReady) "v$version ready to install" else "What's New in v$version",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = theme.textPrimary
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close update dialog",
+                            tint = theme.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        color = theme.accentTint,
+                        border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = "v${updateState.currentVersion} → v$version",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = theme.accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (sizeMb != null) {
+                        Surface(
+                            color = theme.bgElevated,
+                            border = BorderStroke(1.dp, theme.stroke),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = sizeMb,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = theme.textSecondary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = theme.stroke)
+                Spacer(Modifier.height(12.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    highlights.forEach { bullet ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 6.dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(theme.accent)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = bullet,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = theme.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                if (isDownloading) {
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Downloading verified APK...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = theme.textSecondary
+                        )
+                        Text(
+                            text = "$pct%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = theme.accent
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { updateState.downloadProgress },
+                        color = theme.accent,
+                        trackColor = theme.bgElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                }
+
+                if (needsPermission || !updateState.errorMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = updateState.errorMessage ?: "Enable Install unknown apps for PulsePlay.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (needsPermission) theme.accent else theme.danger
+                    )
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Later", color = theme.textSecondary)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onAction,
+                        enabled = !isDownloading,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = theme.accent,
+                            contentColor = theme.accentFg
+                        )
+                    ) {
+                        Text(primaryLabel)
+                    }
+                }
             }
         }
     }

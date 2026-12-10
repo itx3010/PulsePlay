@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 use url::Url;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/itx3010/PulsePlay/releases/latest";
 const TARGET_ASSET_NAME: &str = "PulsePlay.exe";
@@ -342,6 +343,7 @@ pub struct UpdateManager {
     status: RwLock<UpdateStatus>,
     candidate: RwLock<Option<PendingCandidate>>,
     staged: RwLock<Option<StagedUpdateMeta>>,
+    last_notified_version: RwLock<Option<String>>,
 }
 
 impl UpdateManager {
@@ -393,11 +395,29 @@ impl UpdateManager {
             status: RwLock::new(initial_status),
             candidate: RwLock::new(None),
             staged: RwLock::new(loaded_staged),
+            last_notified_version: RwLock::new(None),
         })
     }
 
     pub async fn status(&self) -> UpdateStatus {
         self.status.read().await.clone()
+    }
+
+    pub async fn take_unnotified_update(&self) -> Option<(String, String)> {
+        let st = self.status.read().await.clone();
+        if st.state != "available" && st.state != "ready" {
+            return None;
+        }
+        let ver = st.latest_version.as_deref()?.trim();
+        if ver.is_empty() {
+            return None;
+        }
+        let mut last = self.last_notified_version.write().await;
+        if last.as_deref() == Some(ver) {
+            return None;
+        }
+        *last = Some(ver.to_string());
+        Some(format_update_notification(ver, &st.release_notes, st.staged_ready))
     }
 
     pub async fn check_for_updates(&self, manual: bool) -> UpdateStatus {
@@ -1008,6 +1028,41 @@ fn wait_pid_windows(pid: u32, timeout_ms: u32) {
     }
 }
 
+pub fn format_update_notification(version: &str, release_notes: &str, staged_ready: bool) -> (String, String) {
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    let title = if staged_ready {
+        format!("PulsePlay v{clean_ver} ready to install")
+    } else {
+        format!("PulsePlay v{clean_ver} available")
+    };
+    let highlight = release_notes
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with('#')
+                && !l.starts_with("```")
+                && !l.to_ascii_lowercase().contains("sha-256")
+        })
+        .map(|l| {
+            l.trim_start_matches(['-', '*', '•', ' '])
+                .replace("**", "")
+                .replace('`', "")
+        })
+        .filter(|s| !s.is_empty());
+    let body = match highlight {
+        Some(line) => {
+            let trimmed: String = line.chars().take(180).collect();
+            format!("{trimmed} Click to open PulsePlay and update.")
+        }
+        None if staged_ready => {
+            "Verified update is ready. Click to open PulsePlay and restart.".to_string()
+        }
+        None => "Click to view what's new and update PulsePlay in one click.".to_string(),
+    };
+    (title, body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,5 +1244,21 @@ mod tests {
         assert!(!cleanup_old_binary_at(&current));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_update_notification_extracts_highlight_and_ready_state() {
+        let (title, body) = super::format_update_notification(
+            "v1.2.3",
+            "## What's New\n- **10-Band Equalizer** added\n- Bug fixes",
+            false,
+        );
+        assert_eq!(title, "PulsePlay v1.2.3 available");
+        assert!(body.contains("10-Band Equalizer added"));
+        assert!(!body.contains("**"));
+
+        let (ready_title, ready_body) = super::format_update_notification("1.2.3", "", true);
+        assert_eq!(ready_title, "PulsePlay v1.2.3 ready to install");
+        assert!(ready_body.contains("restart"));
     }
 }

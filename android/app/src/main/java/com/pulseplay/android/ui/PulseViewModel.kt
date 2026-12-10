@@ -17,6 +17,7 @@ import com.pulseplay.android.data.updater.AppUpdater
 import com.pulseplay.android.data.updater.InstallLaunchOutcome
 import com.pulseplay.android.data.updater.ParsedApkRelease
 import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.data.updater.UpdateNotifier
 import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.playback.PulseAudioTelemetry
 import kotlinx.coroutines.Dispatchers
@@ -86,12 +87,16 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     private var searchJob: Job? = null
     private var updateJob: Job? = null
+    private var periodicUpdateJob: Job? = null
     private var latestReleaseCandidate: ParsedApkRelease? = null
+    private var pendingOpenUpdateDialog = false
     private var artistRequestToken = 0L
     private var albumRequestToken = 0L
     private var stationRequestToken = 0L
 
     internal companion object {
+        internal const val PERIODIC_UPDATE_CHECK_MS = 4L * 60L * 60L * 1000L
+
         internal fun isHomeFeedEmpty(feed: HomeFeed): Boolean =
             feed.topMixes.isEmpty() &&
                 feed.stations.isEmpty() &&
@@ -114,6 +119,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         app.playbackController.connectIfNeeded()
         loadHomeFeed()
         checkForUpdates(silent = true)
+        startPeriodicUpdateChecks()
+    }
+
+    private fun startPeriodicUpdateChecks() {
+        periodicUpdateJob?.cancel()
+        periodicUpdateJob = viewModelScope.launch {
+            while (true) {
+                delay(PERIODIC_UPDATE_CHECK_MS)
+                checkForUpdates(silent = true)
+            }
+        }
     }
 
     fun emitToast(message: String) {
@@ -522,16 +538,20 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { candidate ->
                     latestReleaseCandidate = candidate
                     if (candidate == null) {
+                        pendingOpenUpdateDialog = false
                         _updateState.update {
                             it.copy(
                                 currentVersion = currentVer,
                                 status = UpdateCheckStatus.UP_TO_DATE,
                                 latestVersion = null,
+                                forceShowDialog = false,
                                 errorMessage = null
                             )
                         }
                         if (!silent) _toasts.tryEmit("PulsePlay v$currentVer is up to date")
                     } else {
+                        val openNow = !silent || pendingOpenUpdateDialog
+                        pendingOpenUpdateDialog = false
                         _updateState.update {
                             it.copy(
                                 currentVersion = currentVer,
@@ -541,9 +561,11 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                                 releaseNotes = candidate.releaseNotes,
                                 assetSizeBytes = candidate.assetSizeBytes,
                                 downloadedBytes = 0L,
+                                forceShowDialog = openNow || it.forceShowDialog,
                                 errorMessage = null
                             )
                         }
+                        UpdateNotifier.notifyIfNewVersion(app, candidate.version, candidate.releaseNotes)
                         if (!silent) _toasts.tryEmit("Update v${candidate.version} available")
                     }
                 }
@@ -570,6 +592,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (_updateState.value.status == UpdateCheckStatus.DOWNLOADING) return
+        UpdateNotifier.cancelNotification(app)
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             _updateState.update {
@@ -638,6 +661,26 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openInstallPermissionSettings() {
         app.appUpdater.openInstallPermissionSettings()
+    }
+
+    fun openUpdateDialog() {
+        if (_updateState.value.hasActiveUpdate) {
+            _updateState.update { it.copy(forceShowDialog = true) }
+        } else {
+            pendingOpenUpdateDialog = true
+            checkForUpdates(silent = false)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        val version = _updateState.value.latestVersion
+        _updateState.update {
+            it.copy(
+                dismissedDialogVersion = version ?: it.dismissedDialogVersion,
+                dismissedBannerVersion = version ?: it.dismissedBannerVersion,
+                forceShowDialog = false
+            )
+        }
     }
 
     fun dismissUpdateBanner() {

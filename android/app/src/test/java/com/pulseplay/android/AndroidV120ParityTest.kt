@@ -12,6 +12,9 @@ import com.pulseplay.android.data.stats.StatsRange
 import com.pulseplay.android.data.store.PulseStore
 import com.pulseplay.android.data.updater.AppUpdater
 import com.pulseplay.android.data.updater.SemVer
+import com.pulseplay.android.data.updater.UpdateCheckStatus
+import com.pulseplay.android.data.updater.UpdateNotifier
+import com.pulseplay.android.data.updater.UpdateUiState
 import com.pulseplay.android.playback.AudioEqualizerEngine
 import com.pulseplay.android.ui.components.audioEffectsSummaryLabel
 import com.pulseplay.android.ui.components.formatCompactBandDb
@@ -355,5 +358,53 @@ class AndroidV120ParityTest {
         assertEquals(AudioEqualizerEngine.FLAT_BANDS, afterReset.eqBands)
         assertEquals(0, afterReset.bassBoostPercent)
         assertEquals(0f, afterReset.audioBoostDb, 0.01f)
+    }
+
+    @Test
+    fun updateNotifications_uiStateHighlightsAndDeduplication_workAccurately() {
+        val idle = UpdateUiState(currentVersion = "1.2.2", status = UpdateCheckStatus.UP_TO_DATE)
+        assertFalse(idle.hasActiveUpdate)
+        assertFalse(idle.shouldShowDialog)
+
+        val available = UpdateUiState(
+            currentVersion = "1.2.2",
+            status = UpdateCheckStatus.AVAILABLE,
+            latestVersion = "1.2.3",
+            releaseNotes = """
+                ## PulsePlay v1.2.3
+                - **Faster streaming** with JS-free YouTube fallback
+                - Added `What's New` update modal & OS notifications
+                9828d6b908b5d51789a974c120704c64325be1cac46526db1ee800569fdedbed  PulsePlay.exe
+            """.trimIndent()
+        )
+        assertTrue(available.hasActiveUpdate)
+        assertTrue(available.shouldShowDialog)
+
+        val dismissed = available.copy(dismissedDialogVersion = "1.2.3")
+        assertTrue(dismissed.hasActiveUpdate)
+        assertFalse(dismissed.shouldShowDialog)
+
+        val reopened = dismissed.copy(forceShowDialog = true)
+        assertTrue(reopened.shouldShowDialog)
+
+        val nextVersion = dismissed.copy(latestVersion = "1.2.4")
+        assertTrue(nextVersion.shouldShowDialog)
+
+        val highlights = AppUpdater.parseReleaseNotesHighlights(available.releaseNotes)
+        assertEquals(2, highlights.size)
+        assertEquals("Faster streaming with JS-free YouTube fallback", highlights[0])
+        assertEquals("Added What's New update modal & OS notifications", highlights[1])
+
+        val emptyHighlights = AppUpdater.parseReleaseNotesHighlights("")
+        assertEquals(1, emptyHighlights.size)
+
+        assertTrue(UpdateNotifier.shouldNotifyVersion(null, "1.2.3"))
+        assertFalse(UpdateNotifier.shouldNotifyVersion("1.2.3", "1.2.3"))
+        assertTrue(UpdateNotifier.shouldNotifyVersion("1.2.2", "1.2.3"))
+        assertFalse(UpdateNotifier.shouldNotifyVersion("1.2.2", "   "))
+        assertEquals(
+            "Faster streaming with JS-free YouTube fallback",
+            UpdateNotifier.formatNotificationBody(available.releaseNotes)
+        )
     }
 }
