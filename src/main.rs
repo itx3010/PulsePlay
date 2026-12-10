@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod backup;
 mod catalog;
 mod downloads;
+mod lan_sync;
 mod library_ops;
 mod lyrics;
 mod models;

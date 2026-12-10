@@ -47,7 +47,10 @@ const state = {
   lyricsData: null,
   lyricsActiveIndex: -1,
   currentWaveformTrackId: null,
-  isScrubbing: false
+  isScrubbing: false,
+  backupImportMode: "merge",
+  lanSyncUrl: "",
+  lanSyncCode: ""
 };
 
 const dom = {
@@ -92,6 +95,7 @@ const dom = {
   sheetBody: document.getElementById("sheet-body"),
   btnSheetClose: document.getElementById("btn-sheet-close"),
   spotifyFileInput: document.getElementById("spotify-file-input"),
+  backupFileInput: document.getElementById("backup-file-input"),
   toast: document.getElementById("toast"),
   metaThemeColor: document.getElementById("meta-theme-color")
 };
@@ -655,6 +659,29 @@ function renderThemes() {
           <span class="tabular">${stats.mappedVideos} mapped tracks · ${stats.liveStreams} live streams</span>
         </div>
         <button type="button" class="pill-btn secondary" id="btn-clear-cache" style="padding:7px 12px;font-size:12px;">Clear</button>
+      </div>
+    </div>
+
+    <div class="section-head"><h2>Backup &amp; Wi-Fi Sync</h2></div>
+    <div class="setting-group">
+      <div class="setting-row">
+        <div>
+          <strong>Library Backup (.json)</strong>
+          <span>Export or restore playlists, liked songs, and EQ</span>
+        </div>
+        <div class="pwa-sync-btn-row">
+          <button type="button" class="pill-btn secondary" id="btn-pwa-export-backup" style="padding:7px 12px;font-size:12px;">Export</button>
+          <button type="button" class="pill-btn" id="btn-pwa-import-merge" style="padding:7px 12px;font-size:12px;">Import</button>
+        </div>
+      </div>
+      <div class="pwa-lan-box">
+        <div class="pwa-lan-title">Sync with Desktop over Wi-Fi</div>
+        <input type="url" class="input-field" id="pwa-lan-url" placeholder="http://192.168.1.10:54321" value="${esc(state.lanSyncUrl)}" />
+        <input type="text" inputmode="numeric" maxlength="6" class="input-field" id="pwa-lan-code" placeholder="6-digit pairing code" value="${esc(state.lanSyncCode)}" />
+        <div class="pwa-sync-btn-row">
+          <button type="button" class="pill-btn" id="btn-pwa-lan-pull" style="padding:8px 14px;font-size:12.5px;flex:1;">Pull from Desktop</button>
+          <button type="button" class="pill-btn secondary" id="btn-pwa-lan-push" style="padding:8px 14px;font-size:12.5px;flex:1;">Push to Desktop</button>
+        </div>
       </div>
     </div>
   `;
@@ -1363,7 +1390,22 @@ dom.npWaveform.addEventListener("pointermove", (e) => {
 dom.npWaveform.addEventListener("pointerup", () => { state.isScrubbing = false; });
 dom.npWaveform.addEventListener("pointercancel", () => { state.isScrubbing = false; });
 
-// File import handler
+dom.backupFileInput?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const summary = store.importBackupBundle(parsed, state.backupImportMode);
+    applyTheme();
+    playback.applyEq(store.settings.eqEnabled, store.settings.eqBands);
+    renderMain();
+    showToast(`Restored ${summary.playlists} playlists, ${summary.likedTracks} liked songs`);
+  } catch (err) {
+    showToast(err?.message || "Invalid backup JSON", true);
+  }
+});
+
 dom.spotifyFileInput.addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
@@ -1603,6 +1645,62 @@ dom.mainScroll.addEventListener("click", (e) => {
     store.clearAudioCache();
     renderThemes();
     showToast("Cleared audio cache");
+    return;
+  }
+  if (e.target.closest("#btn-pwa-export-backup")) {
+    const bundle = store.exportBackupBundle();
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `pulseplay-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("Exported backup JSON");
+    return;
+  }
+  if (e.target.closest("#btn-pwa-import-merge")) {
+    state.backupImportMode = "merge";
+    dom.backupFileInput?.click();
+    return;
+  }
+  if (e.target.closest("#btn-pwa-lan-pull") || e.target.closest("#btn-pwa-lan-push")) {
+    const isPush = Boolean(e.target.closest("#btn-pwa-lan-push"));
+    const baseUrl = String(document.getElementById("pwa-lan-url")?.value || "").trim().replace(/\/+$/, "");
+    const code = String(document.getElementById("pwa-lan-code")?.value || "").replace(/\D/g, "").slice(0, 6);
+    state.lanSyncUrl = baseUrl;
+    state.lanSyncCode = code;
+    if (!/^https?:\/\/[^/\s]+/i.test(baseUrl) || code.length !== 6) {
+      showToast("Enter desktop URL and 6-digit code", true);
+      return;
+    }
+    (async () => {
+      try {
+        if (isPush) {
+          const r = await fetch(`${baseUrl}/sync/import`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Sync-Code": code },
+            body: JSON.stringify({ mode: "merge", backup: store.exportBackupBundle() })
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || "Push failed");
+          showToast(`Pushed to desktop (${data.summary?.playlists || 0} playlists)`);
+        } else {
+          const r = await fetch(`${baseUrl}/sync/export`, {
+            headers: { "X-Sync-Code": code }
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || "Pull failed");
+          const summary = store.importBackupBundle(data, "merge");
+          applyTheme();
+          playback.applyEq(store.settings.eqEnabled, store.settings.eqBands);
+          renderMain();
+          showToast(`Pulled ${summary.playlists} playlists, ${summary.likedTracks} liked songs`);
+        }
+      } catch (err) {
+        showToast(err?.message || "LAN sync failed", true);
+      }
+    })();
   }
 });
 

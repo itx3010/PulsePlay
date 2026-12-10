@@ -1422,3 +1422,23 @@ html, body {
   font-weight: 600;
   color: var(--text-muted);
 }
+
+.pwa-sync-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pwa-lan-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--stroke);
+}
+
+.pwa-lan-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}

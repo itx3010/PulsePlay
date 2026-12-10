@@ -434,3 +434,33 @@ test("PulseStore persists sanitized 10-band EQ settings and PlaybackController h
   assert.equal(mockAudio.volume, 1);
   controller.clearSleepTimer();
 });
+
+test("PulseStore exportBackupBundle and importBackupBundle handle merge, replace, and schema validation", () => {
+  const s1 = new PulseStore(makeMemoryStorage());
+  s1.toggleLike({ id: "dz_10", title: "Track A", artist: "Artist A", durationMs: 200000 });
+  s1.createPlaylist("Roadtrip", [{ id: "dz_10", title: "Track A", artist: "Artist A" }]);
+  s1.updateSettings({ themeId: "cyber-rain", eqEnabled: true, eqPreset: "vocal", eqBands: EQ_PRESETS.vocal });
+
+  const exported = s1.exportBackupBundle();
+  assert.equal(exported.schemaVersion, 1);
+  assert.equal(exported.library.likedTracks.length, 1);
+  assert.equal(exported.library.playlists.length, 1);
+  assert.equal(exported.settings.theme, "cyber-rain");
+
+  const s2 = new PulseStore(makeMemoryStorage());
+  s2.toggleLike({ id: "dz_20", title: "Track B", artist: "Artist B", durationMs: 180000 });
+  const merged = s2.importBackupBundle(exported, "merge");
+  assert.equal(merged.likedTracks, 2);
+  assert.equal(merged.playlists, 1);
+  assert.equal(s2.settings.themeId, "cyber-rain");
+  assert.equal(s2.settings.eqPreset, "vocal");
+
+  const mergedAgain = s2.importBackupBundle(exported, "merge");
+  assert.equal(mergedAgain.likedTracks, 2);
+
+  const replaced = s2.importBackupBundle(exported, "replace");
+  assert.equal(replaced.likedTracks, 1);
+  assert.equal(s2.library.likedTracks[0].id, "dz_10");
+
+  assert.throws(() => s2.importBackupBundle({ schemaVersion: 2, library: {} }, "merge"));
+});
