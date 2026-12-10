@@ -1427,13 +1427,21 @@ function prewarmVisibleTracks(tracks) {
     }, 250);
 }
 
-function buildStreamUrl(track) {
+function buildStreamUrl(track, forceRefresh = false) {
     const params = new URLSearchParams();
     if (track.title) params.set('title', track.title);
     if (track.artist) params.set('artist', track.artist);
     if (track.youtubeId) params.set('youtubeId', track.youtubeId);
+    if (forceRefresh) {
+        params.set('refresh', '1');
+        params.set('_r', String(Date.now()));
+    }
     const trackId = track.id || `${track.artist || 'track'}-${track.title || 'audio'}`;
     return `/api/stream/${encodeURIComponent(trackId)}?${params.toString()}`;
+}
+
+function isPlayablePreviewUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
 async function preResolveNext() {
@@ -1473,8 +1481,9 @@ async function playQueueIndex(index) {
         state.lyricsActiveIndex = -1;
     }
 
-    try {
-        audioEl.src = buildStreamUrl(track);
+    const attemptPlay = async (url) => {
+        audioEl.src = url;
+        audioEl.load();
         audioEl.volume = state.isMuted ? 0 : state.settings.volume;
         if (shouldFadeIn) {
             pulseEngine.resetGain(0.04);
@@ -1482,6 +1491,48 @@ async function playQueueIndex(index) {
             pulseEngine.resetGain(1);
         }
         await audioEl.play();
+    };
+
+    try {
+        let activeBadge = isTrackOffline(track.id) ? 'Offline' : 'Stream';
+        try {
+            await attemptPlay(buildStreamUrl(track, false));
+        } catch (firstErr) {
+            if (mySeq !== state.playSeq) return;
+            if (firstErr?.name === 'AbortError' || firstErr?.name === 'NotAllowedError') {
+                throw firstErr;
+            }
+            updateNowPlayingBar(track, 'Retrying');
+            try {
+                await attemptPlay(buildStreamUrl(track, true));
+            } catch (retryErr) {
+                if (mySeq !== state.playSeq) return;
+                if (retryErr?.name === 'AbortError' || retryErr?.name === 'NotAllowedError') {
+                    throw retryErr;
+                }
+                if (isPlayablePreviewUrl(track.previewUrl)) {
+                    activeBadge = 'Preview';
+                    await attemptPlay(track.previewUrl.trim());
+                } else {
+                    let detail = '';
+                    try {
+                        await api('/api/resolve', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                id: track.id || '',
+                                title: track.title || '',
+                                artist: track.artist || '',
+                                youtubeId: track.youtubeId || '',
+                                forceRefresh: true,
+                            }),
+                        });
+                    } catch (resolveErr) {
+                        detail = resolveErr?.message || '';
+                    }
+                    throw new Error(detail || `Could not stream "${track.title}". Try again in a moment.`);
+                }
+            }
+        }
         if (mySeq !== state.playSeq) return;
         if (shouldFadeIn) {
             const inSec = Math.min(3.5, Math.max(0.6, state.settings.crossfadeSec * 0.65));
@@ -1489,7 +1540,7 @@ async function playQueueIndex(index) {
         }
         state.isResolving = false;
         updatePlayButtonUi();
-        updateNowPlayingBar(track, isTrackOffline(track.id) ? 'Offline' : 'Stream');
+        updateNowPlayingBar(track, activeBadge);
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
         if (mySeq !== state.playSeq) return;
@@ -1498,7 +1549,11 @@ async function playQueueIndex(index) {
         updatePlayButtonUi();
         if (err?.name === 'AbortError') return;
         updateNowPlayingBar(track, 'Error');
-        toast(err.message, true);
+        const msg =
+            err?.name === 'NotSupportedError'
+                ? `Could not stream "${track.title}". Try again in a moment.`
+                : err?.message || `Could not stream "${track.title}".`;
+        toast(msg, true);
     }
 }
 
@@ -1750,14 +1805,23 @@ function playPrev() {
 
 function togglePlayPause() {
     if (state.isResolving) return;
-    if (!audioEl.src) {
+    if (!audioEl.src || audioEl.error || audioEl.networkState === 3) {
         if (state.queue.length > 0) playQueueIndex(Math.max(0, state.queueIndex));
         else if (state.library.likedTracks.length > 0) playTrackList(state.library.likedTracks, 0);
         else if (state.discover.tracks.length > 0) playTrackList(state.discover.tracks, 0);
         return;
     }
-    if (audioEl.paused) audioEl.play().catch((e) => toast(e.message, true));
-    else audioEl.pause();
+    if (audioEl.paused) {
+        audioEl.play().catch((e) => {
+            if (e?.name === 'NotSupportedError' && state.queue.length > 0) {
+                playQueueIndex(Math.max(0, state.queueIndex));
+                return;
+            }
+            toast(e?.message || 'Playback failed.', true);
+        });
+    } else {
+        audioEl.pause();
+    }
 }
 
 function highlightPlayingRows() {

@@ -140,6 +140,39 @@ fn default_stream_headers() -> HashMap<String, String> {
     h
 }
 
+pub fn is_playable_direct_stream_url(raw_url: &str) -> bool {
+    let lower = raw_url.trim().to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return false;
+    }
+    if lower.contains(".m3u8")
+        || lower.contains("manifest.googlevideo.com")
+        || lower.contains("/api/manifest/")
+    {
+        return false;
+    }
+    true
+}
+
+pub fn normalize_stream_content_type(upstream_ct: Option<&str>, fallback_mime: &str) -> Option<String> {
+    let fallback = if fallback_mime.trim().starts_with("audio/") {
+        fallback_mime.trim()
+    } else {
+        "audio/mp4"
+    };
+    let Some(raw) = upstream_ct else {
+        return Some(fallback.to_string());
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime.is_empty() || mime == "application/octet-stream" {
+        return Some(fallback.to_string());
+    }
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
+        return Some(raw.trim().to_string());
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct YtDlpStatus {
@@ -202,6 +235,7 @@ struct ExtractedItem {
     ext: String,
     duration_ms: u64,
     url: String,
+    user_agent: String,
     source_title: String,
 }
 
@@ -539,14 +573,15 @@ impl AudioResolver {
             "--extractor-args",
             "youtube:skip=hls,dash,translated_subs",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+            "bestaudio[ext=m4a][protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/bestaudio[ext=webm][protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/bestaudio[protocol^=http][protocol!=m3u8][protocol!=m3u8_native]/best[ext=mp4][protocol^=http]",
             "--print",
-            "%(id)s\t%(ext)s\t%(duration)s\t%(url)s\t%(title)s",
+            "%(id)s\t%(ext)s\t%(duration)s\t%(url)s\t%(http_headers.User-Agent)s\t%(title)s",
         ])
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .kill_on_drop(true);
-        if targets.len() > 1 {
+        let multi_or_search = targets.len() > 1 || targets.iter().any(|t| t.starts_with("ytsearch"));
+        if multi_or_search {
             cmd.arg("--ignore-errors");
         }
         cmd.arg("--");
@@ -562,7 +597,7 @@ impl AudioResolver {
             .map_err(|e| format!("Failed launching yt-dlp: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        if !output.status.success() && !(targets.len() > 1 && !stdout.trim().is_empty()) {
+        if !output.status.success() && !(multi_or_search && !stdout.trim().is_empty()) {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
                 format!("yt-dlp exited with {}", output.status)
@@ -578,7 +613,7 @@ impl AudioResolver {
                 continue;
             }
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 4 || !parts[3].starts_with("http") {
+            if parts.len() < 4 || !is_playable_direct_stream_url(parts[3]) {
                 continue;
             }
             let dur_ms = parts[2]
@@ -587,16 +622,24 @@ impl AudioResolver {
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|v| (v * 1000.0).round() as u64)
                 .unwrap_or(0);
+            let ua_raw = parts.get(4).copied().unwrap_or("").trim();
+            let user_agent = if ua_raw.is_empty() || ua_raw.eq_ignore_ascii_case("na") {
+                BROWSER_UA.to_string()
+            } else {
+                ua_raw.to_string()
+            };
+            let source_title = if parts.len() > 5 {
+                parts[5..].join("\t")
+            } else {
+                String::new()
+            };
             parsed.push(ExtractedItem {
                 youtube_id: parts[0].to_string(),
                 ext: parts[1].to_string(),
                 duration_ms: dur_ms,
                 url: parts[3].to_string(),
-                source_title: if parts.len() > 4 {
-                    parts[4..].join("\t")
-                } else {
-                    String::new()
-                },
+                user_agent,
+                source_title,
             });
         }
         Ok(parsed)
@@ -610,11 +653,15 @@ impl AudioResolver {
         artist: &str,
         fallback_yt_id: &str,
     ) -> StreamEntry {
+        let mut headers = default_stream_headers();
+        if !extracted.user_agent.trim().is_empty() {
+            headers.insert("User-Agent".to_string(), extracted.user_agent.clone());
+        }
         let entry = StreamEntry {
             id: key.to_string(),
             kind: "remote".to_string(),
             url: extracted.url.clone(),
-            http_headers: default_stream_headers(),
+            http_headers: headers,
             file_path: String::new(),
             mime_type: mime_from_ext(&extracted.ext).to_string(),
             duration_ms: extracted.duration_ms,
@@ -732,7 +779,7 @@ impl AudioResolver {
         }
 
         if extracted.is_none() {
-            let search_target = format!("ytsearch1:{} - {} audio", input.artist, input.title);
+            let search_target = format!("ytsearch3:{} - {} audio", input.artist, input.title);
             let list = self.extract_with_yt_dlp(&[search_target]).await?;
             extracted = list.into_iter().next();
             if let Some(ref ex) = extracted {
@@ -924,6 +971,21 @@ impl AudioResolver {
         ok_count
     }
 
+    pub fn invalidate_yt_map(&self, artist: &str, title: &str) {
+        let lookup_key = make_yt_lookup_key(artist, title);
+        if lookup_key.is_empty() {
+            return;
+        }
+        let removed = if let Ok(mut guard) = self.yt_map.write() {
+            guard.remove(&lookup_key).is_some()
+        } else {
+            false
+        };
+        if removed {
+            self.persist_yt_map();
+        }
+    }
+
     pub fn invalidate_stream(&self, id: &str, expected_url: Option<&str>) {
         if id.is_empty() {
             return;
@@ -1030,5 +1092,48 @@ fn find_first_video_renderer(val: &Value) -> Option<(String, String)> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_playable_direct_stream_url, normalize_stream_content_type};
+
+    #[test]
+    fn test_playable_direct_stream_url_rejects_hls_manifests() {
+        assert!(is_playable_direct_stream_url(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4"
+        ));
+        assert!(!is_playable_direct_stream_url(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/123/index.m3u8"
+        ));
+        assert!(!is_playable_direct_stream_url(
+            "https://example.com/audio/master.m3u8?token=abc"
+        ));
+        assert!(!is_playable_direct_stream_url("not-a-url"));
+    }
+
+    #[test]
+    fn test_normalize_stream_content_type_filters_non_audio_and_octet_stream() {
+        assert_eq!(
+            normalize_stream_content_type(Some("audio/mp4"), "audio/webm"),
+            Some("audio/mp4".to_string())
+        );
+        assert_eq!(
+            normalize_stream_content_type(Some("application/octet-stream"), "audio/mp4"),
+            Some("audio/mp4".to_string())
+        );
+        assert_eq!(
+            normalize_stream_content_type(None, "audio/webm"),
+            Some("audio/webm".to_string())
+        );
+        assert_eq!(
+            normalize_stream_content_type(Some("text/html; charset=utf-8"), "audio/mp4"),
+            None
+        );
+        assert_eq!(
+            normalize_stream_content_type(Some("application/vnd.apple.mpegurl"), "audio/mp4"),
+            None
+        );
     }
 }
