@@ -16,6 +16,10 @@ use crate::spotify::{
     import_bulk_track_urls, import_public_spotify_url, import_spotify_export_file, iso_now,
     SpotifyClient,
 };
+use crate::stats::{
+    build_listening_event, clear_stats_in_store, compute_stats_summary, now_epoch_ms,
+    record_event_in_store, ListeningStatsStore, StatsRange, STATS_FILE_NAME,
+};
 use crate::store::JsonStore;
 use crate::updater::{UpdateManager, APP_VERSION};
 
@@ -219,6 +223,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/radio", get(handle_radio))
         .route("/api/autoplay", post(handle_autoplay))
         .route("/api/history/record", post(handle_history_record))
+        .route("/api/stats", get(handle_stats_get))
+        .route("/api/stats/record", post(handle_stats_record))
+        .route("/api/stats/clear", post(handle_stats_clear))
         .route("/api/artist", get(handle_artist))
         .route("/api/album", get(handle_album))
         .route("/api/liked/toggle", post(handle_liked_toggle))
@@ -1226,6 +1233,66 @@ async fn handle_history_record(
         }
     }
     json_ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StatsRecordBody {
+    track: Option<Track>,
+    #[serde(default)]
+    listened_sec: u32,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    played_at_ms: Option<u64>,
+}
+
+async fn handle_stats_get(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let range = match StatsRange::parse(params.get("range").map(String::as_str)) {
+        Ok(r) => r,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    let tz_offset = params
+        .get("tzOffset")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    let stored: ListeningStatsStore = state.store.read(STATS_FILE_NAME);
+    let summary = compute_stats_summary(&stored.events, range, now_epoch_ms(), tz_offset);
+    json_ok(json!({ "ok": true, "stats": summary }))
+}
+
+async fn handle_stats_record(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<StatsRecordBody>,
+) -> Response {
+    let Some(track) = body.track else {
+        return json_err(StatusCode::BAD_REQUEST, "track is required.");
+    };
+    let event = match build_listening_event(
+        &track,
+        body.listened_sec,
+        body.session_id.as_deref(),
+        body.played_at_ms,
+    ) {
+        Ok(ev) => ev,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    let _guard = state.store_lock.lock().await;
+    match record_event_in_store(&state.store, event) {
+        Ok(total_events) => json_ok(json!({ "ok": true, "totalEvents": total_events })),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_stats_clear(State(state): State<Arc<AppState>>) -> Response {
+    let _guard = state.store_lock.lock().await;
+    match clear_stats_in_store(&state.store) {
+        Ok(()) => json_ok(json!({ "ok": true })),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn handle_artist(

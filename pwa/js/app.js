@@ -20,6 +20,7 @@ import {
 import { StandaloneAudioResolver, PlaybackController } from "./audio.js";
 import { LyricsClient, findActiveLyricIndex } from "./lyrics.js";
 import { SponsorBlockClient } from "./sponsorblock.js";
+import { formatListeningDuration, formatPeakHour, renderWrappedShareCard } from "./stats.js";
 
 const store = new PulseStore();
 const catalog = new DeezerCatalogClient();
@@ -31,8 +32,9 @@ const backdrop = new LiveBackdropRenderer(document.getElementById("live-canvas")
 
 const state = {
   tab: "home",
-  routeStack: [], // [{ type: 'artist'|'album'|'station'|'playlist'|'liked'|'recent', ... }]
+  routeStack: [],
   homeRegion: "all",
+  statsRange: "week",
   homeFeed: null,
   homeLoading: true,
   homeError: null,
@@ -609,6 +611,25 @@ function renderLibrary() {
       </div>
     </button>
 
+    <button type="button" class="lib-card-row" data-open-stats="1">
+      <div class="lib-thumb stats-grad">
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="5" y1="15.5" x2="5" y2="10.5"/><line x1="10" y1="15.5" x2="10" y2="5.5"/><line x1="15" y1="15.5" x2="15" y2="8.5"/></svg>
+      </div>
+      <div class="track-text">
+        <div class="track-title">Pulse Wrapped</div>
+        <div class="track-artist">${(() => {
+          const summary = store.getListeningStats("week");
+          if (summary.totalPlays > 0) {
+            return `${summary.totalPlays} play${summary.totalPlays === 1 ? "" : "s"} · ${formatListeningDuration(summary.totalSeconds)} this week`;
+          }
+          const allSummary = store.getListeningStats("all");
+          return allSummary.totalPlays > 0
+            ? `${allSummary.totalPlays} total play${allSummary.totalPlays === 1 ? "" : "s"}`
+            : "Local listening stats & share card";
+        })()}</div>
+      </div>
+    </button>
+
     <div class="section-head"><h2>Playlists</h2><span>${playlists.length}</span></div>
     ${playlists.length ? playlists.map((pl) => `
       <button type="button" class="lib-card-row" data-open-playlist="${esc(pl.id)}">
@@ -842,6 +863,153 @@ async function renderRoute(route) {
         </div>
         ${renderTrackListHtml(tracks, "recent_tracks")}
       ` : `<div class="empty-state"><strong>No listening history</strong><p>Tracks you play will appear here.</p></div>`}
+    `;
+    return;
+  }
+
+  if (route.type === "stats") {
+    const range = state.statsRange || "week";
+    const summary = store.getListeningStats(range);
+    const hasOtherEvents = summary.totalEvents > 0 && range !== "all";
+    const daily = summary.dailyActivity || [];
+    const maxSec = Math.max(1, ...daily.map((d) => Number(d.seconds) || 0));
+    const playableTopTracks = (summary.topTracks || []).map((t) => ({
+      id: t.trackId,
+      title: t.title,
+      artist: t.artist,
+      artistId: t.artistId || "",
+      album: t.album || "",
+      image: t.image || ""
+    }));
+    registerTracks("stats_top_tracks", playableTopTracks);
+
+    dom.mainScroll.innerHTML = `
+      ${headerBar("Library")}
+      <div class="pwa-wrapped-head">
+        <div>
+          <div class="detail-eyebrow">LOCAL LISTENING STATS</div>
+          <h1 class="page-title" style="margin:2px 0 4px;">Pulse Wrapped</h1>
+          <div class="detail-sub">100% private · Stored only on this device</div>
+        </div>
+        <button type="button" class="pill-btn" id="btn-pwa-export-wrapped" ${summary.totalPlays === 0 ? "disabled" : ""}>Share Card</button>
+      </div>
+
+      <div class="chip-row pwa-wrapped-ranges" role="tablist" aria-label="Timeframe">
+        ${[
+          { id: "week", label: "This Week" },
+          { id: "month", label: "This Month" },
+          { id: "all", label: "All Time" }
+        ].map((item) => `
+          <button type="button" class="chip ${range === item.id ? "active" : ""}" role="tab" aria-selected="${range === item.id ? "true" : "false"}" data-stats-range="${item.id}">${item.label}</button>
+        `).join("")}
+      </div>
+
+      ${summary.totalPlays === 0 ? `
+        <div class="empty-state">
+          <strong>${hasOtherEvents ? "No plays in this timeframe" : "Your Pulse Wrapped starts next"}</strong>
+          <p>${hasOtherEvents
+            ? "Switch to All Time to view earlier listening activity, or play a song now."
+            : "Listen to any song for at least 10 seconds to build your plays, streaks, and top artists locally."}</p>
+          ${hasOtherEvents
+            ? `<button type="button" class="pill-btn" data-stats-range="all">View All Time</button>`
+            : `<button type="button" class="pill-btn" id="btn-wrapped-browse-home">Browse Home</button>`}
+        </div>
+      ` : `
+        <div class="pwa-wrapped-kpis">
+          <div class="pwa-kpi-card accent">
+            <span class="pwa-kpi-label">Listening Time</span>
+            <span class="pwa-kpi-value tabular">${esc(formatListeningDuration(summary.totalSeconds))}</span>
+            <span class="pwa-kpi-foot tabular">Avg ${esc(formatListeningDuration(Math.round(summary.totalSeconds / summary.totalPlays)))}/play</span>
+          </div>
+          <div class="pwa-kpi-card">
+            <span class="pwa-kpi-label">Tracks Played</span>
+            <span class="pwa-kpi-value tabular">${summary.totalPlays}</span>
+            <span class="pwa-kpi-foot tabular">${summary.uniqueTracks} unique</span>
+          </div>
+          <div class="pwa-kpi-card">
+            <span class="pwa-kpi-label">Streak</span>
+            <span class="pwa-kpi-value tabular">${summary.currentStreakDays}d</span>
+            <span class="pwa-kpi-foot tabular">Best ${summary.longestStreakDays}d</span>
+          </div>
+          <div class="pwa-kpi-card">
+            <span class="pwa-kpi-label">Artists</span>
+            <span class="pwa-kpi-value tabular">${summary.uniqueArtists}</span>
+            <span class="pwa-kpi-foot tabular">Peak ${esc(formatPeakHour(summary.peakHour))}</span>
+          </div>
+        </div>
+
+        <div class="pwa-wrapped-card">
+          <div class="pwa-wrapped-card-head">
+            <h2>Listening Rhythm</h2>
+            <span class="tabular">Last ${daily.length}d</span>
+          </div>
+          <div class="pwa-wrapped-bars">
+            ${daily.map((d, idx) => {
+              const sec = Number(d.seconds) || 0;
+              const pct = sec > 0 ? Math.max(8, Math.round((sec / maxSec) * 100)) : 0;
+              const peak = sec > 0 && sec === maxSec;
+              const showLbl = daily.length <= 7 || idx % 3 === 0 || idx === daily.length - 1;
+              return `
+                <div class="pwa-bar-col ${peak ? "peak" : ""} ${sec === 0 ? "empty" : ""}" title="${esc(d.dayKey)}: ${esc(formatListeningDuration(sec))}">
+                  <div class="pwa-bar-track"><div class="pwa-bar-fill" style="height:${pct}%"></div></div>
+                  <span class="pwa-bar-lbl">${showLbl ? esc(d.label) : ""}</span>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+
+        <div class="pwa-wrapped-card">
+          <div class="pwa-wrapped-card-head">
+            <h2>Top Artists</h2>
+            <span class="tabular">${summary.topArtists.length} ranked</span>
+          </div>
+          <div class="pwa-rank-list">
+            ${summary.topArtists.map((a, idx) => `
+              <button type="button" class="pwa-rank-row" data-open-artist="${esc(a.artistId || a.artist)}" data-artist-name="${esc(a.artist)}">
+                <span class="pwa-rank-num tabular">${idx + 1}</span>
+                <span class="pwa-rank-art round">${a.image ? `<img src="${esc(a.image)}" alt="" loading="lazy" />` : esc((a.artist || "?").slice(0, 2).toUpperCase())}</span>
+                <span class="pwa-rank-info">
+                  <span class="pwa-rank-name">${esc(a.artist)}</span>
+                  <span class="pwa-share-track"><span class="pwa-share-fill" style="width:${Math.max(4, a.sharePct || 0)}%"></span></span>
+                </span>
+                <span class="pwa-rank-metric tabular">
+                  <strong>${esc(formatListeningDuration(a.seconds))}</strong>
+                  <span>${a.plays} play${a.plays === 1 ? "" : "s"}</span>
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div class="pwa-wrapped-card">
+          <div class="pwa-wrapped-card-head">
+            <h2>Top Tracks</h2>
+            <span>Tap to play</span>
+          </div>
+          <div class="pwa-rank-list">
+            ${summary.topTracks.map((t, idx) => `
+              <button type="button" class="pwa-rank-row" data-play-track="${esc(t.trackId)}" data-list-key="stats_top_tracks">
+                <span class="pwa-rank-num tabular">${idx + 1}</span>
+                <span class="pwa-rank-art">${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy" />` : esc((t.title || "?").slice(0, 2).toUpperCase())}</span>
+                <span class="pwa-rank-info">
+                  <span class="pwa-rank-name">${esc(t.title)}</span>
+                  <span class="pwa-rank-sub">${esc(t.artist)}</span>
+                </span>
+                <span class="pwa-rank-metric tabular">
+                  <strong>${t.plays} play${t.plays === 1 ? "" : "s"}</strong>
+                  <span>${esc(formatListeningDuration(t.seconds))}</span>
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div class="pwa-wrapped-footer">
+          <span>${summary.totalEvents} local play event${summary.totalEvents === 1 ? "" : "s"}</span>
+          <button type="button" class="pill-btn danger-outline" id="btn-pwa-clear-stats">Reset Stats</button>
+        </div>
+      `}
     `;
     return;
   }
@@ -1381,6 +1549,12 @@ function refreshLibraryViewsIfActive(changeType = "all") {
       renderRoute(activeRoute);
       dom.mainScroll.scrollTop = prevScroll;
     }
+    if (activeRoute.type === "stats") {
+      if (changeType !== "stats" && changeType !== "all") return;
+      const prevScroll = dom.mainScroll.scrollTop;
+      renderRoute(activeRoute);
+      dom.mainScroll.scrollTop = prevScroll;
+    }
     return;
   }
   if (state.tab === "library") {
@@ -1863,6 +2037,32 @@ dom.mainScroll.addEventListener("click", (e) => {
 
   if (e.target.closest("[data-open-liked]")) { pushRoute({ type: "liked" }); return; }
   if (e.target.closest("[data-open-recent]")) { pushRoute({ type: "recent" }); return; }
+  if (e.target.closest("[data-open-stats]")) {
+    playback._flushListeningSession(5);
+    pushRoute({ type: "stats" });
+    return;
+  }
+  const statsRangeBtn = e.target.closest("[data-stats-range]");
+  if (statsRangeBtn) {
+    state.statsRange = statsRangeBtn.dataset.statsRange || "week";
+    renderMain();
+    return;
+  }
+  if (e.target.closest("#btn-wrapped-browse-home")) {
+    switchTab("home");
+    return;
+  }
+  if (e.target.closest("#btn-pwa-export-wrapped")) {
+    exportPwaWrappedShareCard();
+    return;
+  }
+  if (e.target.closest("#btn-pwa-clear-stats")) {
+    if (!window.confirm("Clear all local listening stats and streaks? This cannot be undone.")) return;
+    playback._statsSession = null;
+    store.clearListeningStats();
+    showToast("Cleared local listening stats");
+    return;
+  }
 
   const plBtn = e.target.closest("[data-open-playlist]");
   if (plBtn) { pushRoute({ type: "playlist", id: plBtn.dataset.openPlaylist }); return; }
@@ -2108,7 +2308,61 @@ if ("serviceWorker" in navigator) {
   });
 }
 
-// Boot
+async function exportPwaWrappedShareCard() {
+  const summary = store.getListeningStats(state.statsRange || "week");
+  if (!summary || summary.totalPlays === 0) {
+    showToast("Play a song first to generate your Wrapped card", true);
+    return;
+  }
+  const canvas = document.createElement("canvas");
+  const cs = getComputedStyle(document.documentElement);
+  const tok = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+  const ok = renderWrappedShareCard(canvas, summary, {
+    bgOuter: tok("--bg-outer", "#090a0f"),
+    bgCard: tok("--bg-card", "#141722"),
+    bgElevated: tok("--bg-elevated", "#1c2130"),
+    stroke: tok("--stroke-strong", "#32394f"),
+    textPrimary: tok("--text-primary", "#f6f7fb"),
+    textSecondary: tok("--text-secondary", "#a2a8bc"),
+    textMuted: tok("--text-muted", "#6f768c"),
+    accent: tok("--accent", "#ff3d68"),
+    secondary: tok("--secondary", "#22f0c4"),
+    accentFg: tok("--accent-fg", "#ffffff")
+  });
+  if (!ok) {
+    showToast("Canvas export unavailable", true);
+    return;
+  }
+  const filename = `pulseplay-wrapped-${summary.timeframe}.png`;
+  try {
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (blob && typeof File !== "undefined" && navigator.share) {
+      const file = new File([blob], filename, { type: "image/png" });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: "PulsePlay Wrapped" });
+        showToast("Shared Pulse Wrapped card");
+        return;
+      }
+    }
+    const url = blob ? URL.createObjectURL(blob) : canvas.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (blob) setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast("Saved Pulse Wrapped PNG card");
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    showToast("Could not export share card", true);
+  }
+}
+
+window.addEventListener("pagehide", () => {
+  playback._flushListeningSession(5);
+});
+
 applyTheme();
 maybeShowInstallBanner();
 renderMain();

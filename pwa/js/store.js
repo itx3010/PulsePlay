@@ -1,6 +1,14 @@
+import {
+  PWA_STATS_SCHEMA_VERSION,
+  MAX_PWA_STATS_EVENTS,
+  upsertListeningEvent,
+  computeListeningStats
+} from "./stats.js";
+
 const STORAGE_KEYS = {
   library: "pulseplay_pwa_library_v1",
   history: "pulseplay_pwa_history_v1",
+  stats: "pulseplay_pwa_stats_v1",
   settings: "pulseplay_pwa_settings_v1",
   audioCache: "pulseplay_pwa_audio_cache_v1",
   installBannerDismissed: "pulseplay_pwa_install_dismissed_v1"
@@ -64,6 +72,11 @@ export class PulseStore {
     this.listeners = new Set();
     this.library = this._load(STORAGE_KEYS.library, { likedTracks: [], playlists: [], savedAlbums: [] });
     this.history = this._load(STORAGE_KEYS.history, { recentTracks: [] });
+    const rawStats = this._load(STORAGE_KEYS.stats, { schemaVersion: PWA_STATS_SCHEMA_VERSION, events: [] });
+    this.stats = {
+      schemaVersion: PWA_STATS_SCHEMA_VERSION,
+      events: Array.isArray(rawStats.events) ? rawStats.events : []
+    };
     this.settings = { ...DEFAULT_SETTINGS, ...this._load(STORAGE_KEYS.settings, {}) };
     this.audioCache = this._load(STORAGE_KEYS.audioCache, { ytMap: {}, streams: {} });
   }
@@ -143,6 +156,33 @@ export class PulseStore {
     }
     this._save(STORAGE_KEYS.history, this.history);
     this._notify("history");
+  }
+
+  recordListeningSession(input) {
+    const nextEvents = upsertListeningEvent(this.stats.events, input, MAX_PWA_STATS_EVENTS);
+    if (nextEvents.length === this.stats.events.length && nextEvents.every((v, i) => v === this.stats.events[i])) {
+      return false;
+    }
+    this.stats = {
+      schemaVersion: PWA_STATS_SCHEMA_VERSION,
+      events: nextEvents
+    };
+    this._save(STORAGE_KEYS.stats, this.stats);
+    this._notify("stats");
+    return true;
+  }
+
+  getListeningStats(range = "week", nowMs = Date.now(), tzOffsetMin = new Date().getTimezoneOffset()) {
+    return computeListeningStats(this.stats.events, range, nowMs, tzOffsetMin);
+  }
+
+  clearListeningStats() {
+    this.stats = {
+      schemaVersion: PWA_STATS_SCHEMA_VERSION,
+      events: []
+    };
+    this._save(STORAGE_KEYS.stats, this.stats);
+    this._notify("stats");
   }
 
   createPlaylist(name, tracks = [], origin = "custom", image = "") {

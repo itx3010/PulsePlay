@@ -12,6 +12,12 @@ import {
   SponsorBlockClient
 } from "../js/sponsorblock.js";
 import {
+  upsertListeningEvent,
+  computeListeningStats,
+  formatListeningDuration,
+  formatPeakHour
+} from "../js/stats.js";
+import {
   PULSE_THEMES,
   LIVE_THEMES,
   STATIC_THEMES,
@@ -762,4 +768,104 @@ test("SponsorBlock client normalizes segments, auto-skips with undo, and loudnes
   mockAudio.dispatch("timeupdate");
   assert.equal(mockAudio.currentTime, 44);
   controller.pause();
+});
+
+test("Local listening stats compute timeframes, streaks, top rankings, and session deduplication", () => {
+  const nowMs = 1_735_689_600_000 + 14 * 3_600_000;
+  const day = 86_400_000;
+  let events = [];
+  events = upsertListeningEvent(events, {
+    sessionId: "s1",
+    track: { id: "dz_1", title: "Tamally Maak", artist: "Amr Diab", artistId: "100" },
+    playedAtMs: nowMs,
+    listenedSec: 15
+  });
+  events = upsertListeningEvent(events, {
+    sessionId: "s1",
+    track: { id: "dz_1", title: "Tamally Maak", artist: "Amr Diab", artistId: "100" },
+    playedAtMs: nowMs,
+    listenedSec: 210
+  });
+  events = upsertListeningEvent(events, {
+    sessionId: "s2",
+    track: { id: "dz_2", title: "Nour El Ain", artist: "Amr Diab", artistId: "100" },
+    playedAtMs: nowMs - day,
+    listenedSec: 190
+  });
+  events = upsertListeningEvent(events, {
+    sessionId: "s3",
+    track: { id: "dz_3", title: "Midnight Pulse", artist: "Synth Artist", artistId: "200" },
+    playedAtMs: nowMs - 14 * day,
+    listenedSec: 140
+  });
+  events = upsertListeningEvent(events, {
+    sessionId: "s4",
+    track: { id: "dz_4", title: "Archive Song", artist: "Classic Band", artistId: "300" },
+    playedAtMs: nowMs - 45 * day,
+    listenedSec: 300
+  });
+
+  assert.equal(events.length, 4);
+  const week = computeListeningStats(events, "week", nowMs, 0);
+  assert.equal(week.totalPlays, 2);
+  assert.equal(week.totalSeconds, 400);
+  assert.equal(week.currentStreakDays, 2);
+  assert.equal(week.longestStreakDays, 2);
+  assert.equal(week.peakHour, 14);
+  assert.equal(week.dailyActivity.length, 7);
+  assert.equal(week.topArtists[0].artist, "Amr Diab");
+  assert.equal(week.topArtists[0].sharePct, 100);
+
+  const month = computeListeningStats(events, "month", nowMs, 0);
+  assert.equal(month.totalPlays, 3);
+  assert.equal(month.uniqueArtists, 2);
+
+  const all = computeListeningStats(events, "all", nowMs, 0);
+  assert.equal(all.totalPlays, 4);
+  assert.equal(all.totalSeconds, 840);
+  assert.equal(formatListeningDuration(3665), "1h 1m");
+  assert.equal(formatPeakHour(14), "2 PM");
+  assert.equal(formatPeakHour(0), "12 AM");
+});
+
+test("PulseStore and PlaybackController track real listening seconds without inflating on seeks", async () => {
+  const storage = makeMemoryStorage();
+  const store = new PulseStore(storage);
+  const mockAudio = makeMockAudio();
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    return Promise.resolve();
+  };
+  mockAudio.pause = () => {
+    mockAudio.paused = true;
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack() {
+      return { mode: "audio", videoId: "statsVid001", url: "https://example.com/wrapped.m4a", bitrateKbps: 128, durationSec: 200 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const track = { id: "dz_wrap_1", title: "Pulse Anthem", artist: "Neon Drift", artistId: "77", durationMs: 200000 };
+
+  await controller.playTrack(track, [track]);
+  mockAudio.duration = 200;
+  for (let sec = 0; sec <= 12; sec += 1) {
+    mockAudio.currentTime = sec;
+    mockAudio.dispatch("timeupdate");
+  }
+  controller.seek(120);
+  mockAudio.currentTime = 121;
+  mockAudio.dispatch("timeupdate");
+  controller.pause();
+
+  const summary = store.getListeningStats("all", Date.now(), 0);
+  assert.equal(summary.totalPlays, 1);
+  assert.ok(summary.totalSeconds >= 10 && summary.totalSeconds <= 15);
+  assert.equal(summary.topTracks[0].title, "Pulse Anthem");
+
+  const reloaded = new PulseStore(storage);
+  assert.equal(reloaded.getListeningStats("all", Date.now(), 0).totalPlays, 1);
+  reloaded.clearListeningStats();
+  assert.equal(reloaded.getListeningStats("all", Date.now(), 0).totalPlays, 0);
 });
