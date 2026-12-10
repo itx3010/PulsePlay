@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
@@ -64,10 +66,22 @@ class PlaybackController(
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private val connectMutex = Mutex()
     private var controller: MediaController? = null
     private var resolveJob: Job? = null
     private var connectJob: Job? = null
     private var accentJob: Job? = null
+    private var currentSourceIsPreview: Boolean = false
+
+    internal companion object {
+        internal fun selectPreviewFallbackUrl(
+            track: Track?,
+            currentSourceIsPreview: Boolean
+        ): String? {
+            if (track == null || currentSourceIsPreview) return null
+            return track.previewUrl.takeIf { it.isNotBlank() }
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -90,6 +104,16 @@ class PlaybackController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val track = _state.value.currentTrack
+            val wasPreview = currentSourceIsPreview
+            if (track != null && !wasPreview) {
+                scope.launch { audioResolver.invalidateCachedStream(track) }
+            }
+            val fallbackUrl = selectPreviewFallbackUrl(track, wasPreview)
+            if (track != null && fallbackUrl != null) {
+                playPreviewFallback(track, fallbackUrl)
+                return
+            }
             _state.update {
                 it.copy(
                     isPlaying = false,
@@ -108,22 +132,20 @@ class PlaybackController(
     fun connectIfNeeded() {
         if (controller != null || connectJob?.isActive == true) return
         connectJob = scope.launch {
-            runCatching {
-                val token = SessionToken(context, ComponentName(context, PulsePlaybackService::class.java))
-                val mc = MediaController.Builder(context, token).buildAsync().await()
-                mc.addListener(playerListener)
-                controller = mc
-            }
+            runCatching { ensureController() }
         }
     }
 
     private suspend fun ensureController(): MediaController {
         controller?.let { return it }
-        val token = SessionToken(context, ComponentName(context, PulsePlaybackService::class.java))
-        val mc = MediaController.Builder(context, token).buildAsync().await()
-        mc.addListener(playerListener)
-        controller = mc
-        return mc
+        return connectMutex.withLock {
+            controller?.let { return@withLock it }
+            val token = SessionToken(context, ComponentName(context, PulsePlaybackService::class.java))
+            val mc = MediaController.Builder(context, token).buildAsync().await()
+            mc.addListener(playerListener)
+            controller = mc
+            mc
+        }
     }
 
     fun playTrackList(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
@@ -264,6 +286,7 @@ class PlaybackController(
         val track = queue.getOrNull(index) ?: return
 
         resolveJob?.cancel()
+        currentSourceIsPreview = false
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -291,6 +314,7 @@ class PlaybackController(
             }
 
             val resolved = audioResolver.resolveTrack(track)
+            var isPreviewFallback = false
             val (streamUrl, bitrate, resolvedDurMs) = resolved.fold(
                 onSuccess = { stream ->
                     Triple(
@@ -301,6 +325,7 @@ class PlaybackController(
                 },
                 onFailure = { err ->
                     if (track.previewUrl.isNotBlank()) {
+                        isPreviewFallback = true
                         Triple(track.previewUrl, 128, 30_000L)
                     } else {
                         _state.update {
@@ -315,43 +340,82 @@ class PlaybackController(
                 }
             )
 
-            val metadata = MediaMetadata.Builder()
-                .setTitle(track.title)
-                .setArtist(track.artist)
-                .setAlbumTitle(track.album)
-                .apply {
-                    if (track.image.isNotBlank()) {
-                        setArtworkUri(Uri.parse(track.image))
-                    }
-                }
-                .build()
-
-            val mediaItem = MediaItem.Builder()
-                .setMediaId(track.id)
-                .setUri(streamUrl)
-                .setMediaMetadata(metadata)
-                .build()
-
-            mc.setMediaItem(mediaItem)
-            mc.prepare()
-            mc.play()
-
-            _state.update {
-                it.copy(
-                    isResolving = false,
-                    bitrateKbps = bitrate,
-                    durationMs = resolvedDurMs
-                )
-            }
+            prepareAndPlayMediaItem(mc, track, streamUrl, bitrate, resolvedDurMs, isPreviewFallback)
 
             launch(Dispatchers.IO) { store.recordPlayedTrack(track) }
 
-            // Prefetch next 2 tracks in queue for zero-wait transitions
             val upcoming = buildList {
                 if (index + 1 < queue.size) add(queue[index + 1])
                 if (index + 2 < queue.size) add(queue[index + 2])
             }
             audioResolver.prefetchTracks(upcoming, maxCount = 2)
+        }
+    }
+
+    private fun playPreviewFallback(track: Track, previewUrl: String) {
+        resolveJob?.cancel()
+        currentSourceIsPreview = true
+        _state.update {
+            it.copy(
+                isResolving = false,
+                isBuffering = true,
+                positionMs = 0L,
+                durationMs = 30_000L,
+                errorMessage = null
+            )
+        }
+        resolveJob = scope.launch {
+            val mc = runCatching { ensureController() }.getOrElse { err ->
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isResolving = false,
+                        errorMessage = "Playback failed: ${err.localizedMessage ?: "Audio stream unavailable"}"
+                    )
+                }
+                return@launch
+            }
+            prepareAndPlayMediaItem(mc, track, previewUrl, 128, 30_000L, isPreview = true)
+        }
+    }
+
+    private fun prepareAndPlayMediaItem(
+        mc: MediaController,
+        track: Track,
+        streamUrl: String,
+        bitrate: Int,
+        durationMs: Long,
+        isPreview: Boolean
+    ) {
+        currentSourceIsPreview = isPreview
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+            .setAlbumTitle(track.album)
+            .apply {
+                if (track.image.isNotBlank()) {
+                    setArtworkUri(Uri.parse(track.image))
+                }
+            }
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(streamUrl)
+            .setMediaMetadata(metadata)
+            .build()
+
+        mc.setMediaItem(mediaItem)
+        mc.prepare()
+        mc.play()
+
+        _state.update {
+            it.copy(
+                isResolving = false,
+                bitrateKbps = bitrate,
+                durationMs = durationMs
+            )
         }
     }
 

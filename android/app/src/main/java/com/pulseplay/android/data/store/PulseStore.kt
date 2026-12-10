@@ -55,74 +55,102 @@ class PulseStore(private val baseDir: File) {
         }.getOrDefault(defaultValue)
     }
 
-    private suspend fun <T> atomicWrite(file: File, serializer: KSerializer<T>, value: T) {
-        withContext(Dispatchers.IO) {
+    private fun <T> writeFileAtomically(file: File, serializer: KSerializer<T>, value: T) {
+        baseDir.mkdirs()
+        val tmp = File(baseDir, "${file.name}.tmp")
+        tmp.writeText(json.encodeToString(serializer, value), Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            file.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private suspend fun <R> mutateLibrary(block: (LibraryData) -> Pair<LibraryData, R>): R {
+        return withContext(Dispatchers.IO) {
             writeMutex.withLock {
-                baseDir.mkdirs()
-                val tmp = File(baseDir, "${file.name}.tmp")
-                tmp.writeText(json.encodeToString(serializer, value), Charsets.UTF_8)
-                if (!tmp.renameTo(file)) {
-                    file.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
-                    tmp.delete()
+                val current = _library.value
+                val (updated, result) = block(current)
+                if (updated != current) {
+                    _library.value = updated
+                    writeFileAtomically(libraryFile, LibraryData.serializer(), updated)
                 }
+                result
             }
         }
     }
 
-    suspend fun toggleLikeTrack(track: Track): Boolean {
-        val current = _library.value
+    private suspend fun mutateHistory(block: (HistoryData) -> HistoryData) {
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                val current = _history.value
+                val updated = block(current)
+                _history.value = updated
+                writeFileAtomically(historyFile, HistoryData.serializer(), updated)
+            }
+        }
+    }
+
+    private suspend fun <R> mutateSettings(block: (AppSettings) -> Pair<AppSettings, R>): R {
+        return withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                val current = _settings.value
+                val (updated, result) = block(current)
+                if (updated != current) {
+                    _settings.value = updated
+                    writeFileAtomically(settingsFile, AppSettings.serializer(), updated)
+                }
+                result
+            }
+        }
+    }
+
+    suspend fun toggleLikeTrack(track: Track): Boolean = mutateLibrary { current ->
         val exists = current.likedTracks.any { it.id == track.id }
         val updated = if (exists) {
             current.copy(likedTracks = current.likedTracks.filterNot { it.id == track.id })
         } else {
             current.copy(likedTracks = listOf(track) + current.likedTracks)
         }
-        _library.value = updated
-        atomicWrite(libraryFile, LibraryData.serializer(), updated)
-        return !exists
+        updated to !exists
     }
 
     suspend fun addLikedTracks(tracks: List<Track>): Int {
         if (tracks.isEmpty()) return 0
-        val current = _library.value
-        val existingIds = current.likedTracks.mapTo(HashSet()) { it.id }
-        val fresh = tracks.filter { existingIds.add(it.id) }
-        if (fresh.isEmpty()) return 0
-        val updated = current.copy(likedTracks = fresh + current.likedTracks)
-        _library.value = updated
-        atomicWrite(libraryFile, LibraryData.serializer(), updated)
-        return fresh.size
+        return mutateLibrary { current ->
+            val existingIds = current.likedTracks.mapTo(HashSet()) { it.id }
+            val fresh = tracks.filter { existingIds.add(it.id) }
+            if (fresh.isEmpty()) {
+                current to 0
+            } else {
+                current.copy(likedTracks = fresh + current.likedTracks) to fresh.size
+            }
+        }
     }
 
     suspend fun upsertPlaylists(playlists: List<Playlist>) {
         if (playlists.isEmpty()) return
-        val current = _library.value
-        val byId = LinkedHashMap<String, Playlist>()
-        playlists.forEach { byId[it.id] = it }
-        current.playlists.forEach { if (!byId.containsKey(it.id)) byId[it.id] = it }
-        val updated = current.copy(playlists = byId.values.toList())
-        _library.value = updated
-        atomicWrite(libraryFile, LibraryData.serializer(), updated)
+        mutateLibrary { current ->
+            val byId = LinkedHashMap<String, Playlist>()
+            playlists.forEach { byId[it.id] = it }
+            current.playlists.forEach { if (!byId.containsKey(it.id)) byId[it.id] = it }
+            current.copy(playlists = byId.values.toList()) to Unit
+        }
     }
 
     suspend fun deletePlaylist(playlistId: String) {
-        val current = _library.value
-        val updated = current.copy(playlists = current.playlists.filterNot { it.id == playlistId })
-        _library.value = updated
-        atomicWrite(libraryFile, LibraryData.serializer(), updated)
+        mutateLibrary { current ->
+            current.copy(playlists = current.playlists.filterNot { it.id == playlistId }) to Unit
+        }
     }
 
-    suspend fun toggleSaveAlbum(album: SavedAlbum): Boolean {
-        val current = _library.value
+    suspend fun toggleSaveAlbum(album: SavedAlbum): Boolean = mutateLibrary { current ->
         val exists = current.savedAlbums.any { it.id == album.id }
         val updated = if (exists) {
             current.copy(savedAlbums = current.savedAlbums.filterNot { it.id == album.id })
         } else {
             current.copy(savedAlbums = listOf(album) + current.savedAlbums)
         }
-        _library.value = updated
-        atomicWrite(libraryFile, LibraryData.serializer(), updated)
-        return !exists
+        updated to !exists
     }
 
     suspend fun recordPlayedTrack(track: Track) {
@@ -136,45 +164,46 @@ class PulseStore(private val baseDir: File) {
             youtubeId = track.youtubeId,
             playedAtMs = System.currentTimeMillis()
         )
-        val current = _history.value.recentTracks
-        val deduped = (listOf(entry) + current.filterNot { it.id == track.id }).take(80)
-        val updated = HistoryData(recentTracks = deduped)
-        _history.value = updated
-        atomicWrite(historyFile, HistoryData.serializer(), updated)
+        mutateHistory { current ->
+            val deduped = (listOf(entry) + current.recentTracks.filterNot { it.id == track.id }).take(80)
+            HistoryData(recentTracks = deduped)
+        }
     }
 
     suspend fun setTheme(themeId: String) {
-        val updated = _settings.value.copy(themeId = themeId)
-        _settings.value = updated
-        atomicWrite(settingsFile, AppSettings.serializer(), updated)
+        mutateSettings { current ->
+            current.copy(themeId = themeId) to Unit
+        }
     }
 
     suspend fun setLiveMotionEnabled(enabled: Boolean) {
-        val updated = _settings.value.copy(liveMotionEnabled = enabled)
-        _settings.value = updated
-        atomicWrite(settingsFile, AppSettings.serializer(), updated)
+        mutateSettings { current ->
+            current.copy(liveMotionEnabled = enabled) to Unit
+        }
     }
 
     suspend fun toggleFavoriteArtist(artistName: String): Boolean {
         val clean = artistName.trim()
         if (clean.isEmpty()) return false
-        val current = _settings.value
-        val exists = current.favoriteArtists.any { it.equals(clean, ignoreCase = true) }
-        val updatedList = if (exists) {
-            current.favoriteArtists.filterNot { it.equals(clean, ignoreCase = true) }
-        } else {
-            (listOf(clean) + current.favoriteArtists).take(24)
+        return mutateSettings { current ->
+            val exists = current.favoriteArtists.any { it.equals(clean, ignoreCase = true) }
+            val updatedList = if (exists) {
+                current.favoriteArtists.filterNot { it.equals(clean, ignoreCase = true) }
+            } else {
+                (listOf(clean) + current.favoriteArtists).take(24)
+            }
+            current.copy(favoriteArtists = updatedList) to !exists
         }
-        val updated = current.copy(favoriteArtists = updatedList)
-        _settings.value = updated
-        atomicWrite(settingsFile, AppSettings.serializer(), updated)
-        return !exists
     }
 
     fun readAudioCache(): AudioCacheSnapshot =
         readOrDefault(audioCacheFile, AudioCacheSnapshot.serializer(), AudioCacheSnapshot())
 
     suspend fun writeAudioCache(snapshot: AudioCacheSnapshot) {
-        atomicWrite(audioCacheFile, AudioCacheSnapshot.serializer(), snapshot)
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                writeFileAtomically(audioCacheFile, AudioCacheSnapshot.serializer(), snapshot)
+            }
+        }
     }
 }

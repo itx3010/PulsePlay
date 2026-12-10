@@ -14,6 +14,7 @@ import com.pulseplay.android.data.model.StationDetails
 import com.pulseplay.android.data.model.TopSearchResult
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.playback.PulseAudioTelemetry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class MainTab { HOME, SEARCH, LIBRARY, THEMES }
 
@@ -71,6 +73,28 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
     private var searchJob: Job? = null
+    private var artistRequestToken = 0L
+    private var albumRequestToken = 0L
+    private var stationRequestToken = 0L
+
+    internal companion object {
+        internal fun isHomeFeedEmpty(feed: HomeFeed): Boolean =
+            feed.topMixes.isEmpty() &&
+                feed.stations.isEmpty() &&
+                feed.favoriteArtists.isEmpty() &&
+                feed.arabTrending.isEmpty() &&
+                feed.recommendedToday.isEmpty() &&
+                feed.madeForYou.isEmpty() &&
+                feed.globalTracks.isEmpty() &&
+                feed.globalAlbums.isEmpty()
+
+        internal fun shouldApplyDetailResult(
+            requestToken: Long,
+            latestToken: Long,
+            activeRoute: DetailRoute?,
+            expectedRoute: DetailRoute
+        ): Boolean = requestToken == latestToken && activeRoute == expectedRoute
+    }
 
     init {
         app.playbackController.connectIfNeeded()
@@ -106,7 +130,16 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     library = library.value
                 )
             }.onSuccess { feed ->
-                _ui.update { it.copy(homeFeed = feed, isHomeLoading = false, homeError = null) }
+                if (isHomeFeedEmpty(feed)) {
+                    _ui.update {
+                        it.copy(
+                            isHomeLoading = false,
+                            homeError = "Unable to load home feed. Check your connection and try again."
+                        )
+                    }
+                } else {
+                    _ui.update { it.copy(homeFeed = feed, isHomeLoading = false, homeError = null) }
+                }
             }.onFailure { err ->
                 _ui.update { it.copy(isHomeLoading = false, homeError = err.localizedMessage ?: "Network error") }
             }
@@ -160,10 +193,18 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadArtist(artistId: String?, artistName: String) {
+        val expectedRoute = DetailRoute.Artist(artistId, artistName)
+        val token = ++artistRequestToken
         viewModelScope.launch {
             _ui.update { it.copy(isArtistLoading = true) }
             val profile = runCatching { app.catalog.getArtistProfile(artistId, artistName) }.getOrNull()
-            _ui.update { it.copy(artistProfile = profile, isArtistLoading = false) }
+            _ui.update { state ->
+                if (shouldApplyDetailResult(token, artistRequestToken, state.detailStack.lastOrNull(), expectedRoute)) {
+                    state.copy(artistProfile = profile, isArtistLoading = false)
+                } else {
+                    state
+                }
+            }
         }
     }
 
@@ -174,10 +215,18 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadAlbum(albumId: String) {
+        val expectedRoute = DetailRoute.Album(albumId)
+        val token = ++albumRequestToken
         viewModelScope.launch {
             _ui.update { it.copy(isAlbumLoading = true) }
             val details = runCatching { app.catalog.getAlbumDetails(albumId) }.getOrNull()
-            _ui.update { it.copy(albumDetails = details, isAlbumLoading = false) }
+            _ui.update { state ->
+                if (shouldApplyDetailResult(token, albumRequestToken, state.detailStack.lastOrNull(), expectedRoute)) {
+                    state.copy(albumDetails = details, isAlbumLoading = false)
+                } else {
+                    state
+                }
+            }
         }
     }
 
@@ -188,10 +237,18 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadStation(artistId: String, kind: String) {
+        val expectedRoute = DetailRoute.Station(artistId, kind)
+        val token = ++stationRequestToken
         viewModelScope.launch {
             _ui.update { it.copy(isStationLoading = true) }
             val details = runCatching { app.catalog.getArtistRadio(artistId, kind) }.getOrNull()
-            _ui.update { it.copy(stationDetails = details, isStationLoading = false) }
+            _ui.update { state ->
+                if (shouldApplyDetailResult(token, stationRequestToken, state.detailStack.lastOrNull(), expectedRoute)) {
+                    state.copy(stationDetails = details, isStationLoading = false)
+                } else {
+                    state
+                }
+            }
         }
     }
 
@@ -306,7 +363,11 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun importExportFile(fileName: String, content: String) {
         viewModelScope.launch {
             _ui.update { it.copy(isImporting = true, importStatus = "Parsing $fileName...") }
-            runCatching { app.spotifyImporter.importExportFile(fileName, content) }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    app.spotifyImporter.importExportFile(fileName, content)
+                }
+            }
                 .onSuccess { playlists ->
                     app.store.upsertPlaylists(playlists)
                     val totalTracks = playlists.sumOf { it.tracks.size }

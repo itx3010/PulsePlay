@@ -21,6 +21,7 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ParsedSpotifyRef(
     val kind: String, // "playlist" | "album" | "track"
@@ -249,14 +250,14 @@ class SpotifyImporter(
             throw IllegalArgumentException("No Spotify track links or URIs found in pasted text.")
         }
         val sem = Semaphore(6)
-        var failed = 0
+        val failed = AtomicInteger(0)
         val results = ids.map { tid ->
             async(Dispatchers.IO) {
                 sem.withPermit {
                     runCatching {
                         importPublicSpotifyUrl("https://open.spotify.com/track/$tid").tracks.firstOrNull()
                     }.getOrElse {
-                        failed++
+                        failed.incrementAndGet()
                         null
                     }
                 }
@@ -266,7 +267,7 @@ class SpotifyImporter(
         BulkTrackImportResult(
             tracks = results,
             requestedCount = ids.size,
-            failedCount = failed
+            failedCount = failed.get()
         )
     }
 

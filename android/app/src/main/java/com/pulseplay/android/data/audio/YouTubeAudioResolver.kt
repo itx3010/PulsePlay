@@ -70,6 +70,13 @@ class YouTubeAudioResolver(
             return "${normalizeKey(primaryArtist)}::${normalizeKey(title)}"
         }
 
+        fun lookupKeyForTrack(track: Track): String =
+            if (track.youtubeId.isNotBlank()) {
+                "yt::${track.youtubeId}"
+            } else {
+                makeLookupKey(track.artist, track.title)
+            }
+
         fun extractVideoId(urlOrId: String): String? {
             val trimmed = urlOrId.trim()
             if (PURE_VIDEO_ID_REGEX.matches(trimmed)) return trimmed
@@ -141,12 +148,17 @@ class YouTubeAudioResolver(
         persistCache()
     }
 
-    suspend fun resolveTrack(track: Track): Result<ResolvedAudioStream> {
-        val lookupKey = if (track.youtubeId.isNotBlank()) {
-            "yt::${track.youtubeId}"
-        } else {
-            makeLookupKey(track.artist, track.title)
+    suspend fun invalidateCachedStream(track: Track): Boolean {
+        val lookupKey = lookupKeyForTrack(track)
+        val removed = streamCache.remove(lookupKey) != null
+        if (removed) {
+            persistCache()
         }
+        return removed
+    }
+
+    suspend fun resolveTrack(track: Track): Result<ResolvedAudioStream> {
+        val lookupKey = lookupKeyForTrack(track)
 
         val now = System.currentTimeMillis()
         streamCache[lookupKey]?.let { cached ->
