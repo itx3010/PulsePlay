@@ -72,6 +72,11 @@ const state = {
     redirectUri: 'http://127.0.0.1:43821/callback',
     ytDlp: { available: false, version: '' },
     localTrackCount: 0,
+    offlineIds: new Set(),
+    offlineTracks: [],
+    offlineBytes: 0,
+    offlineBusyIds: new Set(),
+    offlineActiveJobs: 0,
 
     searchQuery: '',
     searchSource: '',
@@ -117,6 +122,7 @@ const libScrollEl = document.querySelector('.lib-scroll');
 const sidebarPlaylists = document.getElementById('sidebar-playlists');
 const sidebarSuggestions = document.getElementById('sidebar-suggestions');
 const likedSubEl = document.getElementById('liked-sub');
+const downloadsSubEl = document.getElementById('downloads-sub');
 const queueCountEl = document.getElementById('queue-count');
 const searchInput = document.getElementById('search-input');
 const waveCanvas = document.getElementById('wave-canvas');
@@ -383,6 +389,156 @@ async function fetchNowPlayingArtist(track) {
     }
 }
 
+function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function svgDownload(size = 15, pinned = false) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 20 20');
+    s.setAttribute('width', String(size));
+    s.setAttribute('height', String(size));
+    s.setAttribute('fill', 'none');
+    s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', '1.9');
+    s.setAttribute('stroke-linecap', 'round');
+    s.setAttribute('stroke-linejoin', 'round');
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', pinned ? 'M4.5 10.5L8.2 14.2L15.5 6.5' : 'M10 3.5V12.5M6.5 9.5L10 13L13.5 9.5M4 15.5H16');
+    s.appendChild(p);
+    return s;
+}
+
+function isTrackOffline(trackId) {
+    return Boolean(trackId && state.offlineIds.has(trackId));
+}
+
+function updateNowPlayingDownloadBtn() {
+    const btn = document.getElementById('btn-np-download');
+    if (!btn) return;
+    const t = currentTrack();
+    const pinned = Boolean(t && isTrackOffline(t.id));
+    const busy = Boolean(t && state.offlineBusyIds.has(t.id));
+    btn.classList.toggle('pinned', pinned);
+    btn.classList.toggle('busy', busy);
+    btn.title = pinned ? 'Remove Offline Copy' : 'Download for Offline Playback';
+    btn.textContent = '';
+    btn.appendChild(svgDownload(15, pinned));
+}
+
+function refreshOfflineButtons(trackId) {
+    const pinned = isTrackOffline(trackId);
+    const busy = state.offlineBusyIds.has(trackId);
+    if (trackId) {
+        document.querySelectorAll(`.dl-btn[data-track-id="${CSS.escape(trackId)}"]`).forEach((btn) => {
+            btn.classList.toggle('pinned', pinned);
+            btn.classList.toggle('busy', busy);
+            btn.title = pinned ? 'Remove Offline Copy' : 'Download for Offline Playback';
+            btn.textContent = '';
+            btn.appendChild(svgDownload(14, pinned));
+        });
+    }
+    updateNowPlayingDownloadBtn();
+    renderSidebar();
+}
+
+let offlinePollTimer = null;
+async function refreshDownloadsState() {
+    try {
+        const res = await api('/api/downloads');
+        state.offlineIds = new Set(res.offlineIds || []);
+        state.offlineTracks = res.tracks || [];
+        state.offlineBytes = res.totalBytes || 0;
+        state.offlineActiveJobs = res.activeJobs || 0;
+        updateNowPlayingDownloadBtn();
+        renderSidebar();
+        if (state.view === 'downloads') renderView();
+        else {
+            document.querySelectorAll('.dl-btn[data-track-id]').forEach((btn) => {
+                const tid = btn.getAttribute('data-track-id');
+                const pinned = isTrackOffline(tid);
+                btn.classList.toggle('pinned', pinned);
+                btn.title = pinned ? 'Remove Offline Copy' : 'Download for Offline Playback';
+                btn.textContent = '';
+                btn.appendChild(svgDownload(14, pinned));
+            });
+        }
+        if (state.offlineActiveJobs > 0 && !offlinePollTimer) {
+            offlinePollTimer = setInterval(refreshDownloadsState, 2200);
+        } else if (state.offlineActiveJobs === 0 && offlinePollTimer) {
+            clearInterval(offlinePollTimer);
+            offlinePollTimer = null;
+        }
+    } catch {}
+}
+
+async function toggleOfflineTrack(track) {
+    if (!track || !track.id) return;
+    if (state.offlineBusyIds.has(track.id)) return;
+    state.offlineBusyIds.add(track.id);
+    refreshOfflineButtons(track.id);
+    try {
+        if (isTrackOffline(track.id)) {
+            const res = await api('/api/downloads/remove', {
+                method: 'POST',
+                body: JSON.stringify({ trackId: track.id }),
+            });
+            state.offlineIds = new Set(res.offlineIds || []);
+            state.offlineBytes = res.totalBytes || 0;
+            state.offlineTracks = state.offlineTracks.filter((r) => r.id !== track.id);
+            toast(`Removed "${track.title}" from Downloads`);
+            if (state.view === 'downloads') renderView();
+        } else {
+            toast(`Downloading "${track.title}" for offline playback...`);
+            const res = await api('/api/downloads/pin', {
+                method: 'POST',
+                body: JSON.stringify({ track }),
+            });
+            state.offlineIds = new Set(res.offlineIds || []);
+            state.offlineBytes = res.totalBytes || 0;
+            if (res.entry) {
+                state.offlineTracks = [res.entry, ...state.offlineTracks.filter((r) => r.id !== res.entry.id)];
+            }
+            toast(`Saved "${track.title}" offline`);
+            if (state.view === 'downloads') renderView();
+        }
+    } catch (e) {
+        toast(e.message || 'Offline download failed', true);
+    } finally {
+        state.offlineBusyIds.delete(track.id);
+        refreshOfflineButtons(track.id);
+    }
+}
+
+async function downloadPlaylistOffline(tracks, label = 'playlist') {
+    if (!tracks || tracks.length === 0) return;
+    try {
+        const res = await api('/api/downloads/pin-playlist', {
+            method: 'POST',
+            body: JSON.stringify({ tracks }),
+        });
+        state.offlineIds = new Set(res.offlineIds || []);
+        state.offlineBytes = res.totalBytes || 0;
+        state.offlineActiveJobs = res.activeJobs || 0;
+        if (res.queued === 0) {
+            toast(`All ${res.alreadyDownloaded} songs in ${label} are already saved offline`);
+        } else {
+            toast(`Downloading ${res.queued} songs from ${label} in background...`);
+            if (!offlinePollTimer) {
+                offlinePollTimer = setInterval(refreshDownloadsState, 2200);
+            }
+        }
+        renderSidebar();
+    } catch (e) {
+        toast(e.message || 'Could not queue offline download', true);
+    }
+}
+
 function updateNowPlayingBar(track, sourceLabel = '') {
     const coverBox = document.getElementById('np-cover');
     const titleEl = document.getElementById('np-title');
@@ -415,6 +571,7 @@ function updateNowPlayingBar(track, sourceLabel = '') {
     }
 
     updateNowPlayingLikeBtn();
+    updateNowPlayingDownloadBtn();
     updatePulseOverlayUi(track);
     adaptAccentToAlbumArt(track.image);
     fetchNowPlayingArtist(track);
@@ -872,7 +1029,7 @@ async function playQueueIndex(index) {
         if (mySeq !== state.playSeq) return;
         state.isResolving = false;
         updatePlayButtonUi();
-        updateNowPlayingBar(track, 'Stream');
+        updateNowPlayingBar(track, isTrackOffline(track.id) ? 'Offline' : 'Stream');
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
         if (mySeq !== state.playSeq) return;
@@ -1167,6 +1324,13 @@ function renderSidebar() {
     const likedCount = state.library.likedTracks?.length || 0;
     likedSubEl.textContent = `Playlist • ${likedCount} ${likedCount === 1 ? 'song' : 'songs'}`;
     document.getElementById('btn-nav-liked').classList.toggle('active', state.view === 'liked');
+    if (downloadsSubEl) {
+        const dlCount = state.offlineIds.size;
+        const sizeTxt = state.offlineBytes > 0 ? ` • ${formatBytes(state.offlineBytes)}` : '';
+        const jobTxt = state.offlineActiveJobs > 0 ? ` (${state.offlineActiveJobs} saving...)` : '';
+        downloadsSubEl.textContent = `Offline • ${dlCount} ${dlCount === 1 ? 'song' : 'songs'}${sizeTxt}${jobTxt}`;
+    }
+    document.getElementById('btn-nav-downloads')?.classList.toggle('active', state.view === 'downloads');
     document.getElementById('btn-home-round').classList.toggle('active', state.view === 'home');
 
     sidebarPlaylists.textContent = '';
@@ -1542,6 +1706,23 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
             '+'
         );
 
+        const pinnedOffline = isTrackOffline(t.id);
+        const busyOffline = state.offlineBusyIds.has(t.id);
+        const dlBtn = el(
+            'button',
+            {
+                className: `icon-btn sm dl-btn${pinnedOffline ? ' pinned' : ''}${busyOffline ? ' busy' : ''}`,
+                type: 'button',
+                'data-track-id': t.id,
+                title: pinnedOffline ? 'Remove Offline Copy' : 'Download for Offline Playback',
+                onclick: (ev) => {
+                    ev.stopPropagation();
+                    toggleOfflineTrack(t);
+                },
+            },
+            svgDownload(14, pinnedOffline)
+        );
+
         const removeBtn = removePlaylistId
             ? el(
                   'button',
@@ -1615,7 +1796,7 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
                 )
             ),
             !compact ? el('td', { className: 'tr-album', title: t.album || '', text: t.album || '—' }) : null,
-            el('td', { className: 'tr-actions' }, heartBtn, addPlBtn, removeBtn),
+            el('td', { className: 'tr-actions' }, heartBtn, dlBtn, addPlBtn, removeBtn),
             el('td', { className: 'num', text: t.durationMs ? formatMs(t.durationMs) : '—' })
         );
         tbody.appendChild(row);
@@ -2238,6 +2419,13 @@ function renderPlaylistView(playlist) {
                     playTrackList(tracks, Math.floor(Math.random() * tracks.length));
                 },
             }),
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Download Offline',
+                disabled: tracks.length === 0 ? 'true' : null,
+                onclick: () => downloadPlaylistOffline(tracks, playlist.name),
+            }),
             !isLiked
                 ? el('button', {
                       className: 'btn danger',
@@ -2796,6 +2984,102 @@ function renderThemesView() {
     viewRoot.appendChild(grid);
 }
 
+function renderDownloadsView() {
+    const records = state.offlineTracks || [];
+    const tracks = records.map((r) => r.track);
+    const art = el('div', { className: 'hero-art downloads-grad' }, svgDownload(64, false));
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'hero-banner' },
+            art,
+            el(
+                'div',
+                { className: 'hero-meta' },
+                el('div', { className: 'hero-kicker', text: 'Offline Library' }),
+                el('h1', { className: 'hero-title', text: 'Downloads' }),
+                el('div', {
+                    className: 'hero-sub',
+                    text: `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} • ${formatBytes(state.offlineBytes)} on disk • Instant zero-latency playback`,
+                })
+            )
+        )
+    );
+
+    viewRoot.appendChild(
+        el(
+            'div',
+            { className: 'action-bar' },
+            el(
+                'button',
+                {
+                    className: 'big-play-btn',
+                    type: 'button',
+                    title: 'Play all offline tracks',
+                    disabled: tracks.length === 0 ? 'true' : null,
+                    onclick: () => playTrackList(tracks, 0),
+                },
+                svgPlay(24)
+            ),
+            el('button', {
+                className: 'btn ghost',
+                type: 'button',
+                text: 'Shuffle',
+                disabled: tracks.length === 0 ? 'true' : null,
+                onclick: () => {
+                    state.shuffle = true;
+                    document.getElementById('btn-shuffle').classList.add('active');
+                    playTrackList(tracks, Math.floor(Math.random() * tracks.length));
+                },
+            }),
+            el('span', { className: 'offline-size-pill', text: formatBytes(state.offlineBytes) }),
+            tracks.length > 0
+                ? el('button', {
+                      className: 'btn danger',
+                      type: 'button',
+                      text: 'Clear Downloads',
+                      onclick: async () => {
+                          if (!window.confirm(`Delete all ${tracks.length} downloaded songs (${formatBytes(state.offlineBytes)}) from disk?`)) return;
+                          try {
+                              await api('/api/downloads/clear', { method: 'POST' });
+                              state.offlineIds = new Set();
+                              state.offlineTracks = [];
+                              state.offlineBytes = 0;
+                              renderSidebar();
+                              renderView();
+                              updateNowPlayingDownloadBtn();
+                              toast('Cleared all offline downloads');
+                          } catch (e) {
+                              toast(e.message || 'Could not clear downloads', true);
+                          }
+                      },
+                  })
+                : null
+        )
+    );
+
+    if (tracks.length === 0) {
+        viewRoot.appendChild(
+            el(
+                'div',
+                { className: 'empty-card' },
+                el('h3', { text: 'No offline songs yet' }),
+                el('p', { text: 'Click the download icon on any track or "Download Offline" on a playlist to play instantly without internet.' }),
+                el('button', {
+                    className: 'btn primary',
+                    type: 'button',
+                    text: 'Browse Home',
+                    onclick: () => navigate('home'),
+                })
+            )
+        );
+        return;
+    }
+
+    viewRoot.appendChild(createTrackTable(tracks));
+}
+
 function renderView() {
     viewRoot.textContent = '';
     viewRoot.classList.remove('view-enter');
@@ -2810,6 +3094,8 @@ function renderView() {
             owner: state.library.profile?.displayName || 'You',
             tracks: state.library.likedTracks || [],
         });
+    } else if (state.view === 'downloads') {
+        renderDownloadsView();
     } else if (state.view === 'playlist') {
         renderPlaylistView((state.library.playlists || []).find((p) => p.id === state.activePlaylistId));
     } else if (state.view === 'artist') renderArtistView();
@@ -2905,6 +3191,10 @@ async function runSearch(rawQuery) {
 document.getElementById('btn-brand-home').addEventListener('click', () => navigate('home'));
 document.getElementById('btn-home-round').addEventListener('click', () => navigate('home'));
 document.getElementById('btn-nav-liked').addEventListener('click', () => navigate('liked'));
+document.getElementById('btn-nav-downloads')?.addEventListener('click', () => {
+    navigate('downloads');
+    refreshDownloadsState();
+});
 document.getElementById('btn-topbar-import').addEventListener('click', () => navigate('import'));
 document.getElementById('btn-lib-create').addEventListener('click', openCreatePlaylistModal);
 document.getElementById('btn-topbar-themes').addEventListener('click', () => navigate('themes'));
@@ -2947,6 +3237,10 @@ document.getElementById('btn-np-like').addEventListener('click', () => {
 document.getElementById('btn-np-add-pl')?.addEventListener('click', () => {
     const t = currentTrack();
     if (t) openAddToPlaylistModal(t);
+});
+document.getElementById('btn-np-download')?.addEventListener('click', () => {
+    const t = currentTrack();
+    if (t) toggleOfflineTrack(t);
 });
 
 let searchDebounce = null;
@@ -3264,6 +3558,8 @@ async function bootstrap() {
         state.redirectUri = data.redirectUri || state.redirectUri;
         state.ytDlp = data.ytDlp || state.ytDlp;
         state.localTrackCount = data.localTrackCount || 0;
+        state.offlineIds = new Set(data.offlineIds || []);
+        state.offlineBytes = data.offlineBytes || 0;
 
         applyThemeToDocument(state.settings.theme, state.settings.customCss);
         audioEl.volume = state.settings.volume;

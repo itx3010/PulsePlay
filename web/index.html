@@ -92,6 +92,17 @@
                         <span class="lib-row-sub" id="liked-sub">Playlist • 0 songs</span>
                     </span>
                 </button>
+                <button class="lib-row" id="btn-nav-downloads" data-view="downloads" type="button">
+                    <span class="lib-thumb downloads-grad" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M10 3.5V12.5M6.5 9.5L10 13L13.5 9.5M4 15.5H16" />
+                        </svg>
+                    </span>
+                    <span class="lib-row-text">
+                        <span class="lib-row-name">Downloads</span>
+                        <span class="lib-row-sub" id="downloads-sub">Offline • 0 songs</span>
+                    </span>
+                </button>
                 <div id="sidebar-playlists"></div>
                 <div class="lib-suggestions hidden" id="sidebar-suggestions" aria-label="Recommended for you"></div>
             </div>
@@ -152,6 +163,11 @@
                 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                     <line x1="10" y1="4.5" x2="10" y2="15.5" />
                     <line x1="4.5" y1="10" x2="15.5" y2="10" />
+                </svg>
+            </button>
+            <button class="icon-btn sm dl-btn" id="btn-np-download" type="button" title="Download for Offline Playback">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 3.5V12.5M6.5 9.5L10 13L13.5 9.5M4 15.5H16" />
                 </svg>
             </button>
             <span class="src-tag hidden" id="np-source"></span>

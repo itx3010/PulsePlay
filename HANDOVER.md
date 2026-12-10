@@ -102,6 +102,15 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Offline Downloads & Pinning (`feat/offline-downloads-pinning`):
+  added `src/downloads.rs` (`DownloadManager` storing pinned tracks under `data/downloads/` with
+  SHA-256 generated filenames, 80 MB single-file cap, atomic writes, background batch pinning,
+  and `data/downloads.json` index); wired offline-first lookup in `/api/stream/{id}` and
+  `/api/resolve` plus `/api/downloads`, `/api/downloads/pin`, `/api/downloads/pin-playlist`,
+  `/api/downloads/remove`, and `/api/downloads/clear` in `src/server.rs`; added Desktop sidebar
+  Downloads view, per-track and Now Playing pin toggles, playlist Download Offline CTA, and
+  `"Offline"` source tag in `web/`.
+
 - **2026-12-10** — Synced Lyrics via LRCLIB (`feat/synced-lyrics-lrclib`):
   added `src/lyrics.rs` (`LyricsClient`, `parse_lrc`, bounded `data/lyrics-cache.json`, candidate
   scoring, 8s timeout) and `GET /api/lyrics` in `src/server.rs`; wired Desktop right-panel Lyrics
