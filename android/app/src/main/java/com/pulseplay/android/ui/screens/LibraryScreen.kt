@@ -44,7 +44,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,8 +86,9 @@ fun LibraryScreen(
 ) {
     val theme = LocalPulseTheme.current
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
 
-    var activeTab by remember { mutableStateOf("playlists") } // playlists | liked | albums | recent | import
+    var activeTab by remember { mutableStateOf("playlists") }
     var spotifyUrlInput by remember { mutableStateOf("") }
     var bulkLinksInput by remember { mutableStateOf("") }
 
@@ -91,19 +96,23 @@ fun LibraryScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val fileName = runCatching {
-                context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    val nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (c.moveToFirst() && nameIdx >= 0) c.getString(nameIdx) else null
+            coroutineScope.launch(Dispatchers.IO) {
+                val fileName = runCatching {
+                    context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        val nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (c.moveToFirst() && nameIdx >= 0) c.getString(nameIdx) else null
+                    }
+                }.getOrNull() ?: uri.lastPathSegment ?: "spotify_export.csv"
+
+                val text = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                }.getOrNull().orEmpty()
+
+                if (text.isNotBlank()) {
+                    withContext(Dispatchers.Main) {
+                        onImportExportFile(fileName, text)
+                    }
                 }
-            }.getOrNull() ?: uri.lastPathSegment ?: "spotify_export.csv"
-
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            }.getOrNull().orEmpty()
-
-            if (text.isNotBlank()) {
-                onImportExportFile(fileName, text)
             }
         }
     }
