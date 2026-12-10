@@ -439,6 +439,8 @@ export class PlaybackController {
     this._eqFilters = [];
     this._eqEnabled = Boolean(store?.settings?.eqEnabled);
     this._eqBands = sanitizeEqBands(store?.settings?.eqBands);
+    this._autoplayProvider = null;
+    this._autoplayInFlight = false;
 
     this._bindAudioEvents();
     this._bindMediaSession();
@@ -1096,6 +1098,29 @@ export class PlaybackController {
     }
   }
 
+  setAutoplayProvider(fn) {
+    this._autoplayProvider = typeof fn === "function" ? fn : null;
+  }
+
+  async _tryAutoplayNext(seedTrack) {
+    if (!seedTrack || !this._autoplayProvider || this._autoplayInFlight) return false;
+    this._autoplayInFlight = true;
+    try {
+      const nextTracks = await this._autoplayProvider(seedTrack, this.state.queue);
+      if (!Array.isArray(nextTracks) || nextTracks.length === 0) return false;
+      const tagged = nextTracks.map((t) => ({ ...t, autoQueued: true }));
+      const firstNewIdx = this.state.queue.length;
+      this.state.queue = [...this.state.queue, ...tagged];
+      this._emit("state");
+      await this.playQueueAt(firstNewIdx);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this._autoplayInFlight = false;
+    }
+  }
+
   next() {
     const q = this.state.queue;
     if (q.length === 0) return;
@@ -1110,6 +1135,11 @@ export class PlaybackController {
       this.playQueueAt(nextIdx);
     } else if (this.state.repeatMode === "all") {
       this.playQueueAt(0);
+    } else if (this.store?.settings?.autoplayEnabled !== false && this._autoplayProvider) {
+      const seed = this.state.currentTrack || q[q.length - 1];
+      this._tryAutoplayNext(seed).then((continued) => {
+        if (!continued) this.pause();
+      });
     } else {
       this.pause();
     }

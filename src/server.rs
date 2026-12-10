@@ -213,6 +213,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/home-feed", get(handle_home_feed))
         .route("/api/cover-proxy", get(handle_cover_proxy))
         .route("/api/radio", get(handle_radio))
+        .route("/api/autoplay", post(handle_autoplay))
         .route("/api/history/record", post(handle_history_record))
         .route("/api/artist", get(handle_artist))
         .route("/api/album", get(handle_album))
@@ -331,6 +332,7 @@ struct SettingsPatch {
     crossfade_sec: Option<u8>,
     discord_rpc_enabled: Option<bool>,
     discord_client_id: Option<String>,
+    autoplay_enabled: Option<bool>,
 }
 
 fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), String> {
@@ -413,6 +415,9 @@ fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), 
     }
     if let Some(v) = body.discord_client_id {
         next.discord_client_id = v.trim().to_string();
+    }
+    if let Some(v) = body.autoplay_enabled {
+        next.autoplay_enabled = v;
     }
     Ok(())
 }
@@ -1111,6 +1116,60 @@ async fn handle_radio(
 
     match state.catalog.get_artist_radio(id, name, kind).await {
         Ok(station) => json_ok(json!({ "ok": true, "station": station })),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AutoplayBody {
+    #[serde(default)]
+    track_id: String,
+    #[serde(default)]
+    artist_id: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    exclude_ids: Vec<String>,
+    #[serde(default)]
+    exclude_keys: Vec<String>,
+    limit: Option<usize>,
+}
+
+async fn handle_autoplay(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AutoplayBody>,
+) -> Response {
+    if body.track_id.trim().is_empty()
+        && body.artist_id.trim().is_empty()
+        && body.artist.trim().is_empty()
+        && body.title.trim().is_empty()
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Provide a seed track or artist for autoplay.",
+        );
+    }
+    let limit = body.limit.unwrap_or(12).clamp(1, 25);
+    match state
+        .catalog
+        .get_autoplay_tracks(
+            &body.track_id,
+            &body.artist_id,
+            &body.artist,
+            &body.title,
+            &body.exclude_ids,
+            &body.exclude_keys,
+            limit,
+        )
+        .await
+    {
+        Ok(tracks) => json_ok(json!({
+            "ok": true,
+            "tracks": tracks,
+        })),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -2051,6 +2110,14 @@ mod tests {
         assert_eq!(settings.eq_preset, "flat");
         assert_eq!(settings.eq_bands.len(), 10);
         assert_eq!(settings.crossfade_sec, 0);
+        assert!(settings.autoplay_enabled);
+
+        let autoplay_off = SettingsPatch {
+            autoplay_enabled: Some(false),
+            ..Default::default()
+        };
+        apply_settings_patch(&mut settings, autoplay_off).expect("autoplay patch");
+        assert!(!settings.autoplay_enabled);
 
         let valid_patch = SettingsPatch {
             eq_enabled: Some(true),

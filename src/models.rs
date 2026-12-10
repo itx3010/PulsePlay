@@ -142,6 +142,8 @@ pub struct Settings {
     pub discord_rpc_enabled: bool,
     #[serde(default)]
     pub discord_client_id: String,
+    #[serde(default = "default_true")]
+    pub autoplay_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -201,6 +203,7 @@ impl Default for Settings {
             crossfade_sec: 0,
             discord_rpc_enabled: true,
             discord_client_id: String::new(),
+            autoplay_enabled: true,
         }
     }
 }

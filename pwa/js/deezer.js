@@ -23,6 +23,34 @@ export function isValidDeezerId(id) {
   return s.length > 0 && s.length <= 20 && /^[0-9]+$/.test(s);
 }
 
+export function extractDeezerNumericId(raw) {
+  const s = String(raw || "").trim().replace(/^dz_/, "");
+  return isValidDeezerId(s) ? s : "";
+}
+
+export function trackRadioKey(track) {
+  if (!track) return "";
+  const artist = primaryArtistName(track.artist).toLowerCase();
+  const title = String(track.title || "").split("(")[0].split("[")[0].trim().toLowerCase();
+  return `${artist}::${title}`.replace(/\s+/g, " ").trim();
+}
+
+export function dedupeRadioTracks(tracks, excludeIds = [], excludeKeys = [], limit = 12) {
+  const seenIds = new Set(Array.from(excludeIds || []).map((x) => String(x || "").trim()).filter(Boolean));
+  const seenKeys = new Set(Array.from(excludeKeys || []).map((x) => String(x || "").trim().toLowerCase()).filter(Boolean));
+  const out = [];
+  for (const t of tracks || []) {
+    if (!t || !t.id || !t.title) continue;
+    const key = trackRadioKey(t);
+    if (seenIds.has(t.id) || (key && seenKeys.has(key))) continue;
+    seenIds.add(t.id);
+    if (key) seenKeys.add(key);
+    out.push(t);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export function primaryArtistName(raw) {
   let primary = String(raw || "");
   for (const sep of [",", "&", "feat.", "ft.", " x "]) {
@@ -295,6 +323,46 @@ export class DeezerCatalogClient {
         avatars: [artist?.image, ...related.slice(0, 2).map((r) => r.image)].filter(Boolean)
       };
     });
+  }
+
+  async getAutoplayTracks(seedTrack, { excludeIds = [], excludeKeys = [], limit = 12 } = {}) {
+    if (!seedTrack) return [];
+    const capped = Math.max(1, Math.min(25, Number(limit) || 12));
+    const dzTrackId = extractDeezerNumericId(seedTrack.deezerId || seedTrack.id);
+    let artistId = isValidDeezerId(seedTrack.artistId) ? String(seedTrack.artistId).trim() : "";
+
+    if (!artistId && seedTrack.artist) {
+      const name = primaryArtistName(seedTrack.artist);
+      if (name) {
+        const matched = await this.searchArtistByName(name).catch(() => null);
+        if (matched && isValidDeezerId(matched.id)) artistId = matched.id;
+      }
+    }
+
+    const reqs = [];
+    if (dzTrackId) {
+      reqs.push(this.fetcher(`/track/${dzTrackId}/related?limit=20`).catch(() => ({ data: [] })));
+    }
+    if (artistId) {
+      reqs.push(this.fetcher(`/artist/${artistId}/radio?limit=25`).catch(() => ({ data: [] })));
+      reqs.push(this.fetcher(`/artist/${artistId}/top?limit=15`).catch(() => ({ data: [] })));
+    }
+    const responses = await Promise.all(reqs);
+    const candidates = [];
+    for (const res of responses) {
+      for (const raw of res?.data || []) {
+        const norm = normalizeDeezerTrack(raw);
+        if (norm) candidates.push(norm);
+      }
+    }
+
+    const allExclIds = [...excludeIds];
+    if (seedTrack.id) allExclIds.push(seedTrack.id);
+    const allExclKeys = [...excludeKeys];
+    const seedKey = trackRadioKey(seedTrack);
+    if (seedKey) allExclKeys.push(seedKey);
+
+    return dedupeRadioTracks(candidates, allExclIds, allExclKeys, capped);
   }
 
   async buildHomeFeed({ favoriteArtists = [], history = { recentTracks: [] }, library = { likedTracks: [], playlists: [] } }) {

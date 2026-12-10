@@ -9,7 +9,8 @@ import {
 import {
   DeezerCatalogClient,
   isHomeFeedEmpty,
-  resolveArtistNavigationTarget
+  resolveArtistNavigationTarget,
+  trackRadioKey
 } from "./deezer.js";
 import {
   importExportifyCsv,
@@ -115,7 +116,40 @@ const SVG_SPINNER = `<span class="spinner" aria-hidden="true"></span>`;
 const SVG_HEART = `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z"/></svg>`;
 const SVG_PLUS = `<svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="10" y1="4.5" x2="10" y2="15.5"/><line x1="4.5" y1="10" x2="15.5" y2="10"/></svg>`;
 const SVG_PLAYLIST_ADD = `<svg viewBox="0 0 22 22" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="3" y1="6" x2="14" y2="6"/><line x1="3" y1="11" x2="14" y2="11"/><line x1="3" y1="16" x2="10" y2="16"/><line x1="16.5" y1="12" x2="16.5" y2="18.5"/><line x1="13.2" y1="15.2" x2="19.8" y2="15.2"/></svg>`;
+const SVG_RADIO = `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10" cy="10" r="2" fill="currentColor" stroke="none"/><path d="M6.8 6.8a4.6 4.6 0 0 0 0 6.4M13.2 6.8a4.6 4.6 0 0 1 0 6.4"/><path d="M4.2 4.2a8.2 8.2 0 0 0 0 11.6M15.8 4.2a8.2 8.2 0 0 1 0 11.6"/></svg>`;
 const SVG_BACK = `<svg viewBox="0 0 22 22" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="14 5 8 11 14 17"/></svg>`;
+
+playback.setAutoplayProvider(async (seedTrack, queue) => {
+  const excludeIds = [];
+  const excludeKeys = [];
+  for (const t of [...(queue || []), ...(store.history?.recentTracks || []).slice(0, 30)]) {
+    if (t?.id) excludeIds.push(t.id);
+    const k = trackRadioKey(t);
+    if (k) excludeKeys.push(k);
+  }
+  const tracks = await catalog.getAutoplayTracks(seedTrack, { excludeIds, excludeKeys, limit: 12 });
+  if (tracks.length > 0) {
+    showToast(`Endless Radio queued ${tracks.length} similar songs`);
+  }
+  return tracks;
+});
+
+async function startPwaTrackRadio(track) {
+  if (!track) return;
+  showToast(`Starting radio from "${track.title}"...`);
+  try {
+    const related = await catalog.getAutoplayTracks(track, {
+      excludeIds: track.id ? [track.id] : [],
+      excludeKeys: [trackRadioKey(track)],
+      limit: 15
+    });
+    const tagged = related.map((t) => ({ ...t, autoQueued: true }));
+    await playback.playTrack(track, [track, ...tagged]);
+    showToast(`Started "${track.title}" Radio (${tagged.length + 1} tracks)`);
+  } catch (err) {
+    showToast(err?.message || "Could not start track radio", true);
+  }
+}
 
 function esc(str) {
   return String(str ?? "")
@@ -213,6 +247,7 @@ function renderTrackListHtml(tracks, listKey, opts = {}) {
           </div>
           <div class="track-right">
             <span class="track-dur">${fmtDurationMs(t.durationMs)}</span>
+            <button type="button" class="icon-btn sm" data-start-radio="${esc(t.id)}" aria-label="Start radio" title="Start Radio">${SVG_RADIO}</button>
             <button type="button" class="icon-btn sm ${liked ? "liked" : ""}" data-like-track="${esc(t.id)}" aria-label="Like track">${SVG_HEART}</button>
             ${removePlId
               ? `<button type="button" class="icon-btn sm" data-remove-pl-track="${esc(t.id)}" data-remove-pl-id="${esc(removePlId)}" aria-label="Remove from playlist" title="Remove from playlist">×</button>`
@@ -648,6 +683,13 @@ function renderThemes() {
 
     <div class="section-head"><h2>Playback &amp; Performance</h2></div>
     <div class="setting-group">
+      <div class="setting-row">
+        <div>
+          <strong>Endless Radio / Autoplay</strong>
+          <span>Auto-queue similar tracks when the queue ends</span>
+        </div>
+        <button type="button" class="toggle ${store.settings.autoplayEnabled !== false ? "on" : ""}" id="toggle-autoplay" aria-label="Toggle Endless Radio autoplay"></button>
+      </div>
       <div class="setting-row">
         <div>
           <strong>Live Backdrop Motion</strong>
@@ -1173,15 +1215,25 @@ function openSleepTimerSheet() {
 function openQueueSheet() {
   const q = playback.state.queue;
   const curIdx = playback.state.currentIndex;
+  const autoplayOn = store.settings.autoplayEnabled !== false;
   registerTracks("queue_sheet", q);
   openSheet(
     `Up Next (${q.length})`,
-    q.length
-      ? q.map((t, idx) => `
+    `<div class="setting-group" style="margin-top:0;margin-bottom:8px;">
+      <div class="setting-row">
+        <div>
+          <strong>Endless Radio</strong>
+          <span>Auto-queue related songs when queue ends</span>
+        </div>
+        <button type="button" class="toggle ${autoplayOn ? "on" : ""}" id="sheet-toggle-autoplay" aria-label="Toggle Endless Radio"></button>
+      </div>
+    </div>` +
+      (q.length
+        ? q.map((t, idx) => `
           <div class="track-row ${idx === curIdx ? "playing" : ""}" data-queue-idx="${idx}">
             <img class="track-art" src="${esc(t.image || "./icons/icon-192.png")}" alt="" />
             <div class="track-text">
-              <div class="track-title">${esc(t.title)}</div>
+              <div class="track-title">${esc(t.title)}${t.autoQueued ? `<span class="pwa-radio-chip">Radio</span>` : ""}</div>
               <div class="track-artist">${esc(t.artist)}</div>
             </div>
             <div class="track-right">
@@ -1190,7 +1242,7 @@ function openQueueSheet() {
             </div>
           </div>
         `).join("")
-      : `<div class="empty-state"><strong>Queue is empty</strong><p>Tap any song to start playing.</p></div>`
+        : `<div class="empty-state"><strong>Queue is empty</strong><p>Tap any song to start playing.</p></div>`)
   );
 }
 
@@ -1589,6 +1641,14 @@ dom.spotifyFileInput.addEventListener("change", async (e) => {
 });
 
 dom.sheetBody.addEventListener("click", (e) => {
+  if (e.target.closest("#sheet-toggle-autoplay")) {
+    const next = store.settings.autoplayEnabled === false;
+    store.updateSettings({ autoplayEnabled: next });
+    openQueueSheet();
+    showToast(next ? "Endless Radio enabled" : "Endless Radio paused");
+    return;
+  }
+
   const sheetAddPl = e.target.closest("[data-sheet-add-pl]");
   if (sheetAddPl) {
     e.stopPropagation();
@@ -1673,6 +1733,14 @@ dom.mainScroll.addEventListener("click", (e) => {
     e.stopPropagation();
     const track = trackRegistry.get(addPlBtn.dataset.addPl);
     if (track) openAddToPlaylistSheet(track);
+    return;
+  }
+
+  const startRadioBtn = e.target.closest("[data-start-radio]");
+  if (startRadioBtn) {
+    e.stopPropagation();
+    const track = trackRegistry.get(startRadioBtn.dataset.startRadio);
+    if (track) startPwaTrackRadio(track);
     return;
   }
 
@@ -1809,6 +1877,13 @@ dom.mainScroll.addEventListener("click", (e) => {
     playback.applyEq(enabled, bands);
     renderThemes();
     showToast(`EQ: ${eqPresetBtn.textContent}`);
+    return;
+  }
+  if (e.target.closest("#toggle-autoplay")) {
+    const next = store.settings.autoplayEnabled === false;
+    store.updateSettings({ autoplayEnabled: next });
+    renderThemes();
+    showToast(next ? "Endless Radio enabled" : "Endless Radio paused");
     return;
   }
   if (e.target.closest("#toggle-motion")) {

@@ -42,7 +42,8 @@ export const DEFAULT_SETTINGS = {
   customProxyUrl: "",
   eqEnabled: false,
   eqPreset: "flat",
-  eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  autoplayEnabled: true
 };
 
 function safeParse(raw, fallback) {

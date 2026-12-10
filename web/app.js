@@ -67,7 +67,9 @@ const state = {
         crossfadeSec: 0,
         discordRpcEnabled: true,
         discordClientId: '',
+        autoplayEnabled: true,
     },
+    autoplayLoading: false,
     miniPlayerMode: false,
     audioPopoverOpen: false,
     sleepTimerMode: 'off',
@@ -1002,6 +1004,30 @@ function formatBytes(bytes) {
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function svgRadio(size = 15) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 20 20');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.7');
+    svg.setAttribute('stroke-linecap', 'round');
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', '10');
+    c.setAttribute('cy', '10');
+    c.setAttribute('r', '2');
+    c.setAttribute('fill', 'currentColor');
+    c.setAttribute('stroke', 'none');
+    const p1 = document.createElementNS(ns, 'path');
+    p1.setAttribute('d', 'M6.8 6.8a4.6 4.6 0 0 0 0 6.4M13.2 6.8a4.6 4.6 0 0 1 0 6.4');
+    const p2 = document.createElementNS(ns, 'path');
+    p2.setAttribute('d', 'M4.2 4.2a8.2 8.2 0 0 0 0 11.6M15.8 4.2a8.2 8.2 0 0 1 0 11.6');
+    svg.append(c, p1, p2);
+    return svg;
+}
+
 function svgDownload(size = 15, pinned = false) {
     const ns = 'http://www.w3.org/2000/svg';
     const s = document.createElementNS(ns, 'svg');
@@ -1236,7 +1262,21 @@ function renderRightNowPlaying() {
                 onclick: () => openArtistPage({ id: track.artistId, name: track.artist }),
             })
         ),
-        heartBtn
+        el(
+            'div',
+            { style: 'display:flex;align-items:center;gap:4px;' },
+            el(
+                'button',
+                {
+                    className: 'icon-btn sm',
+                    type: 'button',
+                    title: 'Start Radio from this song',
+                    onclick: () => startTrackRadio(track),
+                },
+                svgRadio(16)
+            ),
+            heartBtn
+        )
     );
 
     rpNowPlayingBody.append(cover, headRow);
@@ -1282,9 +1322,152 @@ function renderRightNowPlaying() {
     }
 }
 
+function normalizeTrackDedupeKey(track) {
+    if (!track) return '';
+    const artist = String(track.artist || '').split(/[,&]|feat\.|ft\.|\sx\s/i)[0].trim().toLowerCase();
+    const title = String(track.title || '').split('(')[0].split('[')[0].trim().toLowerCase();
+    return `${artist}::${title}`.replace(/\s+/g, ' ').trim();
+}
+
+function collectAutoplayExclusions() {
+    const idSet = new Set();
+    const keySet = new Set();
+    for (const t of state.queue || []) {
+        if (t?.id) idSet.add(t.id);
+        const k = normalizeTrackDedupeKey(t);
+        if (k) keySet.add(k);
+    }
+    return {
+        excludeIds: Array.from(idSet).slice(0, 220),
+        excludeKeys: Array.from(keySet).slice(0, 220),
+    };
+}
+
+async function setAutoplayEnabled(next) {
+    const value = Boolean(next);
+    state.settings.autoplayEnabled = value;
+    renderQueue();
+    if (state.view === 'themes') renderView();
+    try {
+        const res = await api('/api/settings', {
+            method: 'POST',
+            body: JSON.stringify({ autoplayEnabled: value }),
+        });
+        state.settings = { ...state.settings, ...(res.settings || {}) };
+        toast(value ? 'Endless Radio enabled.' : 'Endless Radio paused.');
+    } catch (e) {
+        toast(e.message || 'Could not save Autoplay setting.', true);
+    }
+}
+
+async function extendQueueWithAutoplay(seedTrack, playAppended = false) {
+    if (!seedTrack || state.autoplayLoading) return false;
+    state.autoplayLoading = true;
+    renderQueue();
+    try {
+        const { excludeIds, excludeKeys } = collectAutoplayExclusions();
+        const res = await api('/api/autoplay', {
+            method: 'POST',
+            body: JSON.stringify({
+                trackId: seedTrack.id || '',
+                artistId: seedTrack.artistId || '',
+                artist: seedTrack.artist || '',
+                title: seedTrack.title || '',
+                excludeIds,
+                excludeKeys,
+                limit: 12,
+            }),
+        });
+        const incoming = (res.tracks || []).map((t) => ({ ...t, autoQueued: true }));
+        if (incoming.length === 0) {
+            return false;
+        }
+        const firstNewIdx = state.queue.length;
+        state.queue.push(...incoming);
+        renderQueue();
+        if (playAppended) {
+            playQueueIndex(firstNewIdx);
+            toast(`Endless Radio queued ${incoming.length} similar songs`);
+        }
+        return true;
+    } catch {
+        return false;
+    } finally {
+        state.autoplayLoading = false;
+        renderQueue();
+    }
+}
+
+async function startTrackRadio(track) {
+    if (!track) return;
+    if (state.autoplayLoading) return;
+    state.autoplayLoading = true;
+    renderQueue();
+    toast(`Starting radio from "${track.title}"...`);
+    try {
+        const res = await api('/api/autoplay', {
+            method: 'POST',
+            body: JSON.stringify({
+                trackId: track.id || '',
+                artistId: track.artistId || '',
+                artist: track.artist || '',
+                title: track.title || '',
+                excludeIds: track.id ? [track.id] : [],
+                excludeKeys: [normalizeTrackDedupeKey(track)],
+                limit: 15,
+            }),
+        });
+        const related = (res.tracks || []).map((t) => ({ ...t, autoQueued: true }));
+        const playingSame = currentTrack()?.id && currentTrack().id === track.id && !audioEl.paused;
+        if (playingSame) {
+            const head = state.queue.slice(0, state.queueIndex + 1);
+            state.queue = [...head, ...related];
+            renderQueue();
+            toast(`Queued ${related.length} radio tracks after "${track.title}"`);
+        } else {
+            playTrackList([track, ...related], 0);
+            toast(`Started "${track.title}" Radio (${related.length + 1} tracks)`);
+        }
+    } catch (e) {
+        toast(e.message || 'Could not start track radio.', true);
+    } finally {
+        state.autoplayLoading = false;
+        renderQueue();
+    }
+}
+
 function renderQueue() {
     queueCountEl.textContent = String(state.queue.length);
     rpQueueBody.textContent = '';
+
+    const autoplayOn = state.settings.autoplayEnabled !== false;
+    const autoHeader = el(
+        'div',
+        { className: 'q-autoplay-bar' },
+        el(
+            'div',
+            { className: 'q-autoplay-meta' },
+            el('div', { className: 'q-autoplay-title', text: 'Endless Radio' }),
+            el('div', {
+                className: 'q-autoplay-sub',
+                text: state.autoplayLoading
+                    ? 'Finding similar tracks...'
+                    : autoplayOn
+                      ? 'Auto-queues similar songs at end'
+                      : 'Stops when queue finishes',
+            })
+        ),
+        el('button', {
+            className: `eq-switch${autoplayOn ? ' on' : ''}`,
+            type: 'button',
+            role: 'switch',
+            'aria-checked': String(autoplayOn),
+            'aria-label': 'Toggle Endless Radio autoplay',
+            onclick: () => setAutoplayEnabled(!autoplayOn),
+        })
+    );
+    rpQueueBody.appendChild(autoHeader);
+
     if (state.queue.length === 0) {
         rpQueueBody.appendChild(el('div', { className: 'empty-box' }, el('p', { text: 'Your queue is empty.' })));
         return;
@@ -1303,7 +1486,12 @@ function renderQueue() {
                 el(
                     'div',
                     { className: 'q-text' },
-                    el('div', { className: 'q-title', text: t.title }),
+                    el(
+                        'div',
+                        { className: 'q-title-row' },
+                        el('span', { className: 'q-title', text: t.title }),
+                        t.autoQueued ? el('span', { className: 'q-radio-chip', text: 'Radio' }) : null
+                    ),
                     el('div', { className: 'q-artist', text: t.artist })
                 )
             )
@@ -1948,6 +2136,16 @@ function playNext() {
     }
     if (state.queueIndex + 1 < state.queue.length) {
         playQueueIndex(state.queueIndex + 1);
+        if (
+            state.settings.autoplayEnabled !== false &&
+            state.queueIndex >= state.queue.length - 1
+        ) {
+            extendQueueWithAutoplay(currentTrack(), false);
+        }
+        return;
+    }
+    if (state.settings.autoplayEnabled !== false) {
+        extendQueueWithAutoplay(currentTrack(), true);
     }
 }
 
@@ -2375,6 +2573,20 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
             svgHeart(15, liked)
         );
 
+        const radioBtn = el(
+            'button',
+            {
+                className: 'icon-btn sm',
+                type: 'button',
+                title: 'Start Radio from this song',
+                onclick: (ev) => {
+                    ev.stopPropagation();
+                    startTrackRadio(t);
+                },
+            },
+            svgRadio(14)
+        );
+
         const addPlBtn = el(
             'button',
             {
@@ -2479,7 +2691,7 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
                 )
             ),
             !compact ? el('td', { className: 'tr-album', title: t.album || '', text: t.album || '—' }) : null,
-            el('td', { className: 'tr-actions' }, heartBtn, dlBtn, addPlBtn, removeBtn),
+            el('td', { className: 'tr-actions' }, heartBtn, radioBtn, dlBtn, addPlBtn, removeBtn),
             el('td', { className: 'num', text: t.durationMs ? formatMs(t.durationMs) : '—' })
         );
         tbody.appendChild(row);
@@ -3923,6 +4135,27 @@ function renderThemesView() {
                 el('span', { className: 'audio-pop-val', id: 'view-sleep-val', text: 'Off' })
             ),
             sleepViewChips
+        ),
+        el(
+            'div',
+            { className: 'audio-pop-section' },
+            el(
+                'div',
+                { className: 'audio-pop-row' },
+                el('span', { className: 'audio-pop-label', text: 'Endless Radio / Smart Autoplay' }),
+                el('button', {
+                    className: `eq-switch${state.settings.autoplayEnabled !== false ? ' on' : ''}`,
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': String(state.settings.autoplayEnabled !== false),
+                    'aria-label': 'Enable Endless Radio autoplay',
+                    onclick: () => setAutoplayEnabled(state.settings.autoplayEnabled === false),
+                })
+            ),
+            el('p', {
+                className: 'discord-hint',
+                text: 'Automatically queues deduped related tracks when your queue ends and repeat is off.',
+            })
         )
     );
 

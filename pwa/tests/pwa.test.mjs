@@ -15,6 +15,8 @@ import {
 } from "../js/themes.js";
 import {
   isValidDeezerId,
+  extractDeezerNumericId,
+  dedupeRadioTracks,
   isHomeFeedEmpty,
   resolveArtistNavigationTarget,
   extractUserTopArtists,
@@ -608,4 +610,76 @@ test("reconcileAudioDuration fixes Safari 2x HE-AAC/fMP4 inflated duration and a
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(controller.state.currentTrack.id, "dz_2");
   controller.pause();
+});
+
+test("Endless Radio dedupes related tracks and continues playback when queue ends with repeat off", async () => {
+  assert.equal(extractDeezerNumericId("dz_55501"), "55501");
+  assert.equal(extractDeezerNumericId("sp_abc"), "");
+
+  const deduped = dedupeRadioTracks(
+    [
+      { id: "dz_1", title: "Tamally Maak", artist: "Amr Diab" },
+      { id: "dz_2", title: "Tamally Maak (Live)", artist: "Amr Diab" },
+      { id: "dz_3", title: "Nour El Ein", artist: "Amr Diab feat. Guest" },
+      { id: "dz_4", title: "Nour El Ein", artist: "Amr Diab" },
+      { id: "dz_5", title: "Sabry Aalil", artist: "Sherine" }
+    ],
+    ["dz_1"],
+    ["amr diab::tamally maak"],
+    5
+  );
+  assert.deepEqual(deduped.map((t) => t.id), ["dz_3", "dz_5"]);
+
+  const fakeClient = new DeezerCatalogClient(async (urlPath) => {
+    if (urlPath.startsWith("/track/100/related")) {
+      return {
+        data: [
+          { id: 100, title: "Seed Song", duration: 200, artist: { id: 7, name: "Seed Artist" }, album: { id: 1, title: "A" } },
+          { id: 101, title: "Related One", duration: 190, artist: { id: 8, name: "Artist B" }, album: { id: 2, title: "B" } }
+        ]
+      };
+    }
+    if (urlPath.startsWith("/artist/7/radio")) {
+      return {
+        data: [
+          { id: 101, title: "Related One", duration: 190, artist: { id: 8, name: "Artist B" }, album: { id: 2, title: "B" } },
+          { id: 102, title: "Radio Gem", duration: 210, artist: { id: 9, name: "Artist C" }, album: { id: 3, title: "C" } }
+        ]
+      };
+    }
+    return { data: [] };
+  });
+  const seed = { id: "dz_100", title: "Seed Song", artist: "Seed Artist", artistId: "7" };
+  const autoTracks = await fakeClient.getAutoplayTracks(seed, { limit: 10 });
+  assert.deepEqual(autoTracks.map((t) => t.id), ["dz_101", "dz_102"]);
+
+  const store = new PulseStore(makeMemoryStorage());
+  const mockAudio = makeMockAudio();
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    return Promise.resolve();
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack(t) {
+      return { mode: "audio", videoId: "vid11111111", url: `https://example.com/${t.id}.m4a`, bitrateKbps: 128, durationSec: 180 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  controller.setAutoplayProvider(async () => [
+    { id: "dz_101", title: "Related One", artist: "Artist B", durationMs: 190000 }
+  ]);
+
+  await controller.playTrack(seed, [seed]);
+  controller.next();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(controller.state.queue.length, 2);
+  assert.equal(controller.state.currentTrack.id, "dz_101");
+  assert.equal(controller.state.queue[1].autoQueued, true);
+
+  store.updateSettings({ autoplayEnabled: false });
+  controller.next();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(controller.state.queue.length, 2);
+  assert.equal(controller.state.isPlaying, false);
 });
