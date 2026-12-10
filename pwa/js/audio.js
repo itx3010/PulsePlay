@@ -106,13 +106,51 @@ export function scoreCandidate({
   if (candidateDurationSec > 0) {
     if (candidateDurationSec < 45 || candidateDurationSec > 900) score -= 45;
     if (targetDurationMs > 20_000) {
-      const diff = Math.abs(candidateDurationSec - Math.round(targetDurationMs / 1000));
+      const targetSec = Math.round(targetDurationMs / 1000);
+      const diff = Math.abs(candidateDurationSec - targetSec);
       if (diff <= 6) score += 24;
       else if (diff <= 15) score += 12;
-      else if (diff > 45) score -= 28;
+      else if (candidateDurationSec >= targetSec * 1.6 || diff > 60) score -= 65;
+      else if (diff > 45) score -= 35;
     }
   }
   return score;
+}
+
+export function reconcileAudioDuration({
+  rawDuration = NaN,
+  resolvedDurationSec = 0,
+  trackDurationMs = 0,
+  mode = "audio",
+  fallbackDuration = 0
+} = {}) {
+  const raw = Number(rawDuration);
+  const finiteRaw = Number.isFinite(raw) && raw > 0.5 ? raw : 0;
+  if (mode === "preview") {
+    if (finiteRaw > 0 && finiteRaw <= 45) {
+      return { durationSec: finiteRaw, isInflated: false };
+    }
+    return { durationSec: 30, isInflated: finiteRaw > 45 };
+  }
+  const resolvedSec = Number(resolvedDurationSec) > 0.5 ? Number(resolvedDurationSec) : 0;
+  const metaSec = Number(trackDurationMs) > 0 ? Number(trackDurationMs) / 1000 : 0;
+  const expectedSec = resolvedSec > 0 ? resolvedSec : metaSec;
+  if (finiteRaw > 0) {
+    if (expectedSec > 10) {
+      if (finiteRaw > expectedSec * 1.35) {
+        return { durationSec: expectedSec, isInflated: true };
+      }
+      if (finiteRaw < expectedSec * 0.45) {
+        return { durationSec: expectedSec, isInflated: false };
+      }
+    }
+    return { durationSec: finiteRaw, isInflated: false };
+  }
+  if (expectedSec > 0) {
+    return { durationSec: expectedSec, isInflated: false };
+  }
+  const fb = Number(fallbackDuration);
+  return { durationSec: Number.isFinite(fb) && fb > 0 ? fb : 0, isInflated: false };
 }
 
 export class StandaloneAudioResolver {
@@ -237,13 +275,20 @@ export class StandaloneAudioResolver {
         const adaptive = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
         const formats = Array.isArray(data?.formatStreams) ? data.formatStreams : [];
 
-        // Prefer itag 140 (m4a AAC-LC 128kbps — native iOS Safari <audio>)
+        const aacLcAudio = adaptive
+          .filter((f) => {
+            const t = String(f.type || "").toLowerCase();
+            return t.includes("audio/mp4") && t.includes("mp4a.40.2") && f.url;
+          })
+          .sort((a, b) => (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0));
+        const anyMp4Audio = adaptive
+          .filter((f) => String(f.type || "").toLowerCase().includes("audio/mp4") && f.url)
+          .sort((a, b) => (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0));
         const m4a =
           adaptive.find((f) => String(f.itag) === "140" && f.url) ||
-          adaptive
-            .filter((f) => String(f.type || "").includes("audio/mp4") && f.url)
-            .sort((a, b) => (parseInt(b.bitrate, 10) || 0) - (parseInt(a.bitrate, 10) || 0))[0] ||
-          formats.find((f) => String(f.itag) === "18" && f.url);
+          aacLcAudio[0] ||
+          formats.find((f) => String(f.itag) === "18" && f.url) ||
+          anyMp4Audio[0];
 
         if (m4a?.url) {
           this.preferredInvidious = base;
@@ -442,18 +487,18 @@ export class PlaybackController {
     }
   }
 
+  _computeDurationInfo(rawDuration = NaN) {
+    return reconcileAudioDuration({
+      rawDuration,
+      resolvedDurationSec: this._resolvedDurationSec,
+      trackDurationMs: this.state.currentTrack?.durationMs,
+      mode: this.activeMode,
+      fallbackDuration: this.state.durationSec
+    });
+  }
+
   _computeEffectiveDuration(rawDuration = NaN) {
-    if (Number.isFinite(rawDuration) && rawDuration > 0.5) {
-      return rawDuration;
-    }
-    if (this._resolvedDurationSec > 0) {
-      return this._resolvedDurationSec;
-    }
-    const metaSec = (Number(this.state.currentTrack?.durationMs) || 0) / 1000;
-    if (Number.isFinite(metaSec) && metaSec > 0) {
-      return metaSec;
-    }
-    return this.state.durationSec > 0 ? this.state.durationSec : 0;
+    return this._computeDurationInfo(rawDuration).durationSec;
   }
 
   _syncAudioProgress(forceMediaSession = false) {
@@ -463,11 +508,20 @@ export class PlaybackController {
     const rawPos = Number.isFinite(this.audio.currentTime) && this.audio.currentTime >= 0
       ? this.audio.currentTime
       : this.state.positionSec;
-    let dur = this._computeEffectiveDuration(this.audio.duration);
-    if (dur > 0 && rawPos > dur) {
+    const { durationSec, isInflated } = this._computeDurationInfo(this.audio.duration);
+    let dur = durationSec;
+    if (isInflated && dur > 10 && rawPos >= dur - 0.35 && this.audio.paused === false && this.audio.ended !== true) {
+      this._stopBeatLoop();
+      this._stopAudioTimePoll();
+      try { this.audio.pause(); } catch {}
+      this._handleTrackEnded();
+      return;
+    }
+    if (!isInflated && dur > 0 && rawPos > dur) {
       dur = rawPos;
     }
-    const patch = { positionSec: rawPos, durationSec: dur };
+    const clampedPos = isInflated && dur > 0 ? Math.min(rawPos, dur) : rawPos;
+    const patch = { positionSec: clampedPos, durationSec: dur };
     const isActivelyPlaying =
       this.audio.paused === false &&
       this.audio.ended !== true &&

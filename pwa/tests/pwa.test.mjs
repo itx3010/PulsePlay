@@ -32,6 +32,7 @@ import {
   extractVideoId,
   parseStreamExpiryMs,
   scoreCandidate,
+  reconcileAudioDuration,
   createTimeoutSignal,
   PlaybackController
 } from "../js/audio.js";
@@ -534,4 +535,77 @@ test("Safari PWA caches play button DOM state, syncs lyrics from positionSec, an
   assert.ok(appSrc.includes("data-pl-add-songs"));
   assert.ok(htmlSrc.includes('id="btn-mini-add-pl"'));
   assert.ok(htmlSrc.includes('id="btn-np-add-pl"'));
+});
+
+test("reconcileAudioDuration fixes Safari 2x HE-AAC/fMP4 inflated duration and advances at real end", async () => {
+  const inflated = reconcileAudioDuration({
+    rawDuration: 360,
+    resolvedDurationSec: 180,
+    trackDurationMs: 180000,
+    mode: "audio"
+  });
+  assert.equal(inflated.durationSec, 180);
+  assert.equal(inflated.isInflated, true);
+
+  const normal = reconcileAudioDuration({
+    rawDuration: 184,
+    resolvedDurationSec: 182,
+    trackDurationMs: 180000,
+    mode: "audio"
+  });
+  assert.equal(normal.durationSec, 184);
+  assert.equal(normal.isInflated, false);
+
+  const preview = reconcileAudioDuration({
+    rawDuration: 60,
+    resolvedDurationSec: 30,
+    trackDurationMs: 180000,
+    mode: "preview"
+  });
+  assert.equal(preview.durationSec, 30);
+  assert.equal(preview.isInflated, true);
+
+  const store = new PulseStore(makeMemoryStorage());
+  const mockAudio = makeMockAudio();
+  mockAudio.paused = true;
+  mockAudio.readyState = 4;
+  mockAudio.duration = 360;
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    mockAudio.playCalls.push(mockAudio.src);
+    return Promise.resolve();
+  };
+  mockAudio.pause = () => {
+    mockAudio.paused = true;
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack(t) {
+      return {
+        mode: "audio",
+        videoId: t.id === "dz_1" ? "vid11111111" : "vid22222222",
+        url: `https://example.com/${t.id}.m4a`,
+        bitrateKbps: 128,
+        durationSec: 180
+      };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const t1 = { id: "dz_1", title: "Three Min Song", artist: "Artist", durationMs: 180000 };
+  const t2 = { id: "dz_2", title: "Next Song", artist: "Artist", durationMs: 200000 };
+
+  await controller.playTrack(t1, [t1, t2]);
+  assert.equal(controller.state.durationSec, 180);
+
+  mockAudio.currentTime = 95;
+  mockAudio.duration = 360;
+  mockAudio.dispatch("timeupdate");
+  assert.equal(controller.state.durationSec, 180);
+  assert.equal(controller.state.positionSec, 95);
+
+  mockAudio.currentTime = 179.8;
+  mockAudio.dispatch("timeupdate");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(controller.state.currentTrack.id, "dz_2");
+  controller.pause();
 });

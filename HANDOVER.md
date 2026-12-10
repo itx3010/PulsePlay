@@ -105,6 +105,21 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Desktop Stream Recovery & Safari PWA 2x Duration Fix
+  (`fix/desktop-stream-and-safari-duration`): hardened `src/audio.rs` (`extract_with_yt_dlp` now
+  enforces direct non-HLS HTTP(S) formats, rejects `.m3u8`/`manifest.googlevideo.com` URLs,
+  forwards `yt-dlp`'s matched `User-Agent`, uses `ytsearch3:` with `--ignore-errors`, and exposes
+  `invalidate_yt_map` + `normalize_stream_content_type`), hardened `/api/stream/{id}` and
+  `/api/resolve` in `src/server.rs` (`?refresh=1` / `forceRefresh`, retry on `400|403|404|410` or
+  non-audio `Content-Type`, normalizing `application/octet-stream`), and upgraded `web/app.js`
+  (`playQueueIndex` auto-retries with cache-busting `?refresh=1`, falls back to `previewUrl`,
+  surfaces real backend errors instead of raw `"The element has no supported sources."`, and
+  `togglePlayPause` recovers errored `<audio>` elements); fixed iOS Safari's 2x HE-AAC/fMP4
+  duration bug in `pwa/js/audio.js` (`reconcileAudioDuration` detects inflated `audio.duration`
+  vs known video/track duration, clamps progress, auto-advances at real track end, prefers AAC-LC
+  `mp4a.40.2` / progressive `itag 18` over HE-AAC `mp4a.40.5`, and strengthens extended-video
+  penalties in `scoreCandidate`), bumped `pwa/sw.js` to `v10`, and added Rust & PWA unit tests.
+
 - **2026-12-10** — Self-Contained Windows `PulsePlay.exe` Bundling (`feat/self-contained-windows-exe`):
   added compile-time prerequisite bundling in `build.rs` (staging optional or required
   `assets/vendor/yt-dlp.exe` and `assets/vendor/MicrosoftEdgeWebview2Setup.exe` — or
