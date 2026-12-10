@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.pulseplay.android.data.model.AppSettings
 import com.pulseplay.android.data.updater.UpdateCheckStatus
 import com.pulseplay.android.data.updater.UpdateUiState
+import com.pulseplay.android.ui.components.EqualizerQuickEntryCard
 import com.pulseplay.android.ui.theme.LocalPulseTheme
 import com.pulseplay.android.ui.theme.PulseThemeSpec
 import com.pulseplay.android.ui.theme.PulseThemes
@@ -61,6 +62,12 @@ fun ThemesSettingsScreen(
     onToggleAutoplay: (Boolean) -> Unit,
     onToggleSponsorblock: (Boolean) -> Unit,
     onToggleLoudnessNorm: (Boolean) -> Unit,
+    onToggleEq: (Boolean) -> Unit,
+    onSelectEqPreset: (String) -> Unit,
+    onSetBassBoost: (Int) -> Unit,
+    onSetAudioBoost: (Float) -> Unit,
+    onResetAudioEffects: () -> Unit,
+    onOpenFullEqualizer: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
     onInstallReadyUpdate: () -> Unit,
@@ -90,6 +97,18 @@ fun ThemesSettingsScreen(
                     color = active.textMuted
                 )
             }
+        }
+
+        item(key = "equalizer_boost_card") {
+            EqualizerQuickEntryCard(
+                settings = settings,
+                onToggleEq = onToggleEq,
+                onSelectPreset = onSelectEqPreset,
+                onSetBassBoost = onSetBassBoost,
+                onSetAudioBoost = onSetAudioBoost,
+                onReset = onResetAudioEffects,
+                onOpenFullEqualizer = onOpenFullEqualizer
+            )
         }
 
         item(key = "playback_audio_card") {

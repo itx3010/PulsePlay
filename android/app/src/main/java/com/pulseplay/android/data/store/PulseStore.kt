@@ -11,6 +11,7 @@ import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.data.stats.ListeningEvent
 import com.pulseplay.android.data.stats.ListeningStatsData
 import com.pulseplay.android.data.stats.ListeningStatsEngine
+import com.pulseplay.android.playback.AudioEqualizerEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -206,6 +207,65 @@ class PulseStore(private val baseDir: File) {
     suspend fun setLoudnessNormEnabled(enabled: Boolean) {
         mutateSettings { current ->
             current.copy(loudnessNormEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun setEqEnabled(enabled: Boolean) {
+        mutateSettings { current ->
+            current.copy(eqEnabled = enabled) to Unit
+        }
+    }
+
+    suspend fun setEqPreset(presetId: String) {
+        val clean = AudioEqualizerEngine.sanitizeEqPreset(presetId)
+        val presetCurve = AudioEqualizerEngine.presetBands(clean)
+        mutateSettings { current ->
+            val updatedBands = presetCurve ?: AudioEqualizerEngine.sanitizeEqBands(current.eqBands)
+            val enable = if (clean == "flat") current.eqEnabled else true
+            current.copy(
+                eqEnabled = enable,
+                eqPreset = clean,
+                eqBands = updatedBands
+            ) to Unit
+        }
+    }
+
+    suspend fun setEqBand(index: Int, gainDb: Float) {
+        if (index !in AudioEqualizerEngine.EQ_FREQUENCIES_HZ.indices) return
+        mutateSettings { current ->
+            val mutable = AudioEqualizerEngine.sanitizeEqBands(current.eqBands).toMutableList()
+            mutable[index] = gainDb
+            current.copy(
+                eqEnabled = true,
+                eqPreset = "custom",
+                eqBands = AudioEqualizerEngine.sanitizeEqBands(mutable)
+            ) to Unit
+        }
+    }
+
+    suspend fun setBassBoostPercent(percent: Int) {
+        val safe = AudioEqualizerEngine.sanitizeBassBoostPercent(percent)
+        mutateSettings { current ->
+            current.copy(bassBoostPercent = safe) to Unit
+        }
+    }
+
+    suspend fun setAudioBoostDb(db: Float) {
+        val safe = AudioEqualizerEngine.sanitizeAudioBoostDb(db)
+        mutateSettings { current ->
+            current.copy(audioBoostDb = safe) to Unit
+        }
+    }
+
+    suspend fun resetAudioEffects() {
+        mutateSettings { current ->
+            current.copy(
+                eqEnabled = false,
+                eqPreset = "flat",
+                eqBands = AudioEqualizerEngine.FLAT_BANDS,
+                bassBoostPercent = 0,
+                audioBoostDb = 0f
+            ) to Unit
         }
     }
 

@@ -3,6 +3,8 @@ package com.pulseplay.android.playback
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.audiofx.BassBoost
+import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -21,6 +23,7 @@ import androidx.media3.session.MediaSessionService
 import com.pulseplay.android.MainActivity
 import com.pulseplay.android.PulsePlayApp
 import com.pulseplay.android.data.audio.OkHttpNewPipeDownloader
+import com.pulseplay.android.data.model.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,22 +35,44 @@ import kotlinx.coroutines.launch
 @OptIn(UnstableApi::class)
 class PulsePlaybackService : MediaSessionService() {
 
+    private data class AudioFxConfig(
+        val eqEnabled: Boolean,
+        val eqBands: List<Float>,
+        val bassBoostPercent: Int,
+        val audioBoostDb: Float,
+        val loudnessNormEnabled: Boolean
+    ) {
+        companion object {
+            fun from(settings: AppSettings): AudioFxConfig = AudioFxConfig(
+                eqEnabled = settings.eqEnabled,
+                eqBands = AudioEqualizerEngine.sanitizeEqBands(settings.eqBands),
+                bassBoostPercent = AudioEqualizerEngine.sanitizeBassBoostPercent(settings.bassBoostPercent),
+                audioBoostDb = AudioEqualizerEngine.sanitizeAudioBoostDb(settings.audioBoostDb),
+                loudnessNormEnabled = settings.loudnessNormEnabled
+            )
+        }
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var equalizer: Equalizer? = null
+    private var bassBoost: BassBoost? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var attachedAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var currentAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
-    private var loudnessNormEnabled: Boolean = false
-
-    companion object {
-        private const val LOUDNESS_TARGET_GAIN_MB = 450
-    }
+    private var currentAudioFx: AudioFxConfig = AudioFxConfig(
+        eqEnabled = false,
+        eqBands = AudioEqualizerEngine.FLAT_BANDS,
+        bassBoostPercent = 0,
+        audioBoostDb = 0f,
+        loudnessNormEnabled = false
+    )
 
     override fun onCreate() {
         super.onCreate()
         val app = application as PulsePlayApp
-        loudnessNormEnabled = app.store.settings.value.loudnessNormEnabled
+        currentAudioFx = AudioFxConfig.from(app.store.settings.value)
 
         val dataSourceFactory = OkHttpDataSource.Factory(app.httpClient)
             .setUserAgent(OkHttpNewPipeDownloader.USER_AGENT)
@@ -79,22 +104,22 @@ class PulsePlaybackService : MediaSessionService() {
             .build()
 
         currentAudioSessionId = player.audioSessionId
-        applyLoudnessNormalization(currentAudioSessionId, loudnessNormEnabled)
+        applyAudioEffects(currentAudioSessionId, currentAudioFx)
 
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 currentAudioSessionId = audioSessionId
-                applyLoudnessNormalization(audioSessionId, loudnessNormEnabled)
+                applyAudioEffects(audioSessionId, currentAudioFx)
             }
         })
 
         serviceScope.launch {
             app.store.settings
-                .map { it.loudnessNormEnabled }
+                .map { AudioFxConfig.from(it) }
                 .distinctUntilChanged()
-                .collect { enabled ->
-                    loudnessNormEnabled = enabled
-                    applyLoudnessNormalization(currentAudioSessionId, enabled)
+                .collect { config ->
+                    currentAudioFx = config
+                    applyAudioEffects(currentAudioSessionId, config)
                 }
         }
 
@@ -151,33 +176,107 @@ class PulsePlaybackService : MediaSessionService() {
             .build()
     }
 
-    private fun applyLoudnessNormalization(sessionId: Int, enabled: Boolean) {
-        if (!enabled || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
-            releaseLoudnessEnhancer()
+    private fun applyAudioEffects(sessionId: Int, config: AudioFxConfig) {
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+            releaseAudioEffects()
             return
         }
-        if (loudnessEnhancer != null && attachedAudioSessionId == sessionId) {
-            runCatching {
-                loudnessEnhancer?.setTargetGain(LOUDNESS_TARGET_GAIN_MB)
-                loudnessEnhancer?.enabled = true
-            }
-            return
-        }
-        releaseLoudnessEnhancer()
-        runCatching {
-            val enhancer = LoudnessEnhancer(sessionId)
-            enhancer.setTargetGain(LOUDNESS_TARGET_GAIN_MB)
-            enhancer.enabled = true
-            loudnessEnhancer = enhancer
+        if (attachedAudioSessionId != sessionId) {
+            releaseAudioEffects()
             attachedAudioSessionId = sessionId
+        }
+        applyEqualizer(sessionId, config.eqEnabled, config.eqBands)
+        applyBassBoost(sessionId, config.bassBoostPercent)
+        applyLoudnessEnhancer(sessionId, config.audioBoostDb, config.loudnessNormEnabled)
+    }
+
+    private fun applyEqualizer(sessionId: Int, enabled: Boolean, bands: List<Float>) {
+        if (!enabled) {
+            runCatching { equalizer?.enabled = false }
+            return
+        }
+        val fx = equalizer ?: runCatching { Equalizer(0, sessionId) }.getOrNull()?.also {
+            equalizer = it
+        } ?: return
+
+        runCatching {
+            val bandCount = fx.numberOfBands.toInt().coerceAtLeast(0)
+            if (bandCount > 0) {
+                val range = fx.bandLevelRange
+                val minLevel = range.getOrNull(0)?.toInt() ?: -1200
+                val maxLevel = range.getOrNull(1)?.toInt() ?: 1200
+                val centerFreqsHz = List(bandCount) { idx ->
+                    (fx.getCenterFreq(idx.toShort()) / 1000).coerceAtLeast(20)
+                }
+                val targets = AudioEqualizerEngine.mapTenBandToHardwareMillibels(
+                    tenBandDb = bands,
+                    hardwareCenterFreqHz = centerFreqsHz,
+                    minLevelMb = minLevel,
+                    maxLevelMb = maxLevel
+                )
+                for (idx in 0 until bandCount) {
+                    fx.setBandLevel(idx.toShort(), targets[idx])
+                }
+            }
+            fx.enabled = true
         }
     }
 
-    private fun releaseLoudnessEnhancer() {
+    private fun applyBassBoost(sessionId: Int, percent: Int) {
+        if (percent <= 0) {
+            runCatching {
+                bassBoost?.setStrength(0)
+                bassBoost?.enabled = false
+            }
+            return
+        }
+        val fx = bassBoost ?: runCatching { BassBoost(0, sessionId) }.getOrNull()?.also {
+            bassBoost = it
+        } ?: return
+
+        runCatching {
+            val strength = AudioEqualizerEngine.bassBoostPercentToStrength(percent)
+            if (fx.strengthSupported) {
+                fx.setStrength(strength)
+            }
+            fx.enabled = true
+        }
+    }
+
+    private fun applyLoudnessEnhancer(sessionId: Int, audioBoostDb: Float, loudnessNormEnabled: Boolean) {
+        val gainMb = AudioEqualizerEngine.computeEffectiveLoudnessGainMb(audioBoostDb, loudnessNormEnabled)
+        if (gainMb <= 0) {
+            runCatching {
+                loudnessEnhancer?.setTargetGain(0)
+                loudnessEnhancer?.enabled = false
+            }
+            return
+        }
+        val fx = loudnessEnhancer ?: runCatching { LoudnessEnhancer(sessionId) }.getOrNull()?.also {
+            loudnessEnhancer = it
+        } ?: return
+
+        runCatching {
+            fx.setTargetGain(gainMb)
+            fx.enabled = true
+        }
+    }
+
+    private fun releaseAudioEffects() {
+        runCatching {
+            equalizer?.enabled = false
+            equalizer?.release()
+        }
+        runCatching {
+            bassBoost?.enabled = false
+            bassBoost?.release()
+        }
         runCatching {
             loudnessEnhancer?.enabled = false
             loudnessEnhancer?.release()
         }
+        equalizer = null
+        bassBoost = null
         loudnessEnhancer = null
         attachedAudioSessionId = C.AUDIO_SESSION_ID_UNSET
     }
@@ -195,7 +294,7 @@ class PulsePlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         serviceScope.cancel()
-        releaseLoudnessEnhancer()
+        releaseAudioEffects()
         mediaSession?.run {
             player.release()
             release()

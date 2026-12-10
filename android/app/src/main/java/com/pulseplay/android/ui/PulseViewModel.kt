@@ -41,6 +41,7 @@ sealed interface DetailRoute {
     data class Station(val artistId: String, val kind: String) : DetailRoute
     data class PlaylistView(val playlist: Playlist) : DetailRoute
     data object Wrapped : DetailRoute
+    data object Equalizer : DetailRoute
 }
 
 data class PulseUiState(
@@ -279,13 +280,19 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(detailStack = it.detailStack + route) }
     }
 
+    fun openEqualizer() {
+        val route = DetailRoute.Equalizer
+        _ui.update { it.copy(detailStack = it.detailStack + route) }
+    }
+
     private fun reloadRoute(route: DetailRoute) {
         when (route) {
             is DetailRoute.Artist -> loadArtist(route.artistId, route.artistName)
             is DetailRoute.Album -> loadAlbum(route.albumId)
             is DetailRoute.Station -> loadStation(route.artistId, route.kind)
             is DetailRoute.PlaylistView,
-            DetailRoute.Wrapped -> Unit
+            DetailRoute.Wrapped,
+            DetailRoute.Equalizer -> Unit
         }
     }
 
@@ -442,6 +449,43 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             app.store.setLoudnessNormEnabled(enabled)
             _toasts.tryEmit(if (enabled) "Volume normalization enabled" else "Volume normalization off")
+        }
+    }
+
+    fun setEqEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            app.store.setEqEnabled(enabled)
+        }
+    }
+
+    fun selectEqPreset(presetId: String) {
+        viewModelScope.launch {
+            app.store.setEqPreset(presetId)
+        }
+    }
+
+    fun setEqBand(index: Int, gainDb: Float) {
+        viewModelScope.launch {
+            app.store.setEqBand(index, gainDb)
+        }
+    }
+
+    fun setBassBoostPercent(percent: Int) {
+        viewModelScope.launch {
+            app.store.setBassBoostPercent(percent)
+        }
+    }
+
+    fun setAudioBoostDb(db: Float) {
+        viewModelScope.launch {
+            app.store.setAudioBoostDb(db)
+        }
+    }
+
+    fun resetAudioEffects() {
+        viewModelScope.launch {
+            app.store.resetAudioEffects()
+            _toasts.tryEmit("Equalizer and audio boost reset")
         }
     }
 
