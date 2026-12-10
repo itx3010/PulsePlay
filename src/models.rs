@@ -138,6 +138,10 @@ pub struct Settings {
     pub eq_bands: Vec<f64>,
     #[serde(default)]
     pub crossfade_sec: u8,
+    #[serde(default = "default_true")]
+    pub discord_rpc_enabled: bool,
+    #[serde(default)]
+    pub discord_client_id: String,
 }
 
 fn default_true() -> bool {
@@ -195,6 +199,8 @@ impl Default for Settings {
             eq_preset: default_eq_preset(),
             eq_bands: default_eq_bands(),
             crossfade_sec: 0,
+            discord_rpc_enabled: true,
+            discord_client_id: String::new(),
         }
     }
 }

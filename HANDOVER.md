@@ -102,6 +102,20 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-10** — Desktop Native Polish: Discord Rich Presence, Custom Frameless Themed Titlebar
+  & Compact Always-on-Top Mini Player (`feat/desktop-native-polish`): added `src/discord_rpc.rs`
+  (zero-crate Windows named-pipe IPC client for `\\.\pipe\discord-ipc-0..9` with binary LE frame
+  codec, Listening `type: 2` activity formatting with cover art & live timestamps, background
+  coalescing worker thread with 15s reconnect backoff, and non-Windows no-op stub), extended
+  `Settings` / `SettingsPatch` with `discord_rpc_enabled` (default `true`) and validated optional
+  `discord_client_id`, and added `POST /api/presence` in `src/server.rs`; upgraded
+  `src/webview_host.rs` to `.with_decorations(false)` with `window-drag`, `window-minimize`,
+  `window-toggle-maximize`, `window-close`, `window-mini-player`, and `window-exit-mini-player`
+  IPC commands plus `Ctrl+Shift+M` Always-on-Top compact `380x168` Mini Player saving/restoring
+  prior window size and maximized state; added themed topbar window controls (only in native
+  WebView2 via `html.native-window`), glassmorphic beat-reactive Mini Player layout
+  (`body.mini-player-mode`), and Discord Rich Presence settings in `web/`.
+
 - **2026-12-10** — Cross-Device Library Backup & Opt-In LAN Wi-Fi QR Sync
   (`feat/backup-and-lan-sync`): added `src/backup.rs` (`BackupBundle` schema v1 export/import with
   strict bounds, merge deduplication, replace mode, and explicit exclusion of `spotifyClientId`,

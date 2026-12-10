@@ -1,6 +1,9 @@
 use crate::audio::{AudioResolver, ResolveInput, StreamEntry};
 use crate::backup::{apply_backup_bundle, build_backup_bundle, BackupBundle, ImportMode};
 use crate::catalog::CatalogClient;
+use crate::discord_rpc::{
+    is_valid_discord_client_id, validate_presence_update, DiscordRpcManager, PresenceUpdate,
+};
 use crate::downloads::DownloadManager;
 use crate::lan_sync::LanSyncManager;
 use crate::lyrics::LyricsClient;
@@ -65,6 +68,7 @@ pub struct AppState {
     pub lyrics: Arc<LyricsClient>,
     pub downloads: Arc<DownloadManager>,
     pub lan_sync: Arc<LanSyncManager>,
+    pub discord_rpc: Arc<DiscordRpcManager>,
     pub audio: Arc<AudioResolver>,
     pub web_dir: PathBuf,
     pub canon_web_dir: Option<PathBuf>,
@@ -123,6 +127,10 @@ impl AppState {
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
 
         let initial_settings: Settings = store.read("settings.json");
+        let discord_rpc = Arc::new(DiscordRpcManager::new(
+            initial_settings.discord_rpc_enabled,
+            initial_settings.discord_client_id.clone(),
+        ));
         if !initial_settings.local_music_dir.trim().is_empty() {
             audio.index_local_folder(&initial_settings.local_music_dir);
         }
@@ -137,6 +145,7 @@ impl AppState {
             lyrics,
             downloads,
             lan_sync,
+            discord_rpc,
             audio,
             web_dir,
             canon_web_dir,
@@ -216,6 +225,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/lan-sync/status", get(handle_lan_sync_status))
         .route("/api/lan-sync/start", post(handle_lan_sync_start))
         .route("/api/lan-sync/stop", post(handle_lan_sync_stop))
+        .route("/api/presence", post(handle_presence))
         .route("/api/resolve", post(handle_resolve))
         .route("/api/prefetch", post(handle_prefetch))
         .route("/api/stream/{id}", get(handle_stream))
@@ -309,6 +319,8 @@ struct SettingsPatch {
     eq_preset: Option<String>,
     eq_bands: Option<Vec<f64>>,
     crossfade_sec: Option<u8>,
+    discord_rpc_enabled: Option<bool>,
+    discord_client_id: Option<String>,
 }
 
 fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), String> {
@@ -325,6 +337,11 @@ fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), 
     if let Some(sec) = body.crossfade_sec {
         if sec > MAX_CROSSFADE_SEC {
             return Err("Crossfade must be between 0 and 12 seconds.".to_string());
+        }
+    }
+    if let Some(ref cid) = body.discord_client_id {
+        if !is_valid_discord_client_id(cid) {
+            return Err("Discord Client ID must be empty or 17 to 22 digits.".to_string());
         }
     }
 
@@ -381,6 +398,12 @@ fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), 
     if let Some(sec) = body.crossfade_sec {
         next.crossfade_sec = sec;
     }
+    if let Some(v) = body.discord_rpc_enabled {
+        next.discord_rpc_enabled = v;
+    }
+    if let Some(v) = body.discord_client_id {
+        next.discord_client_id = v.trim().to_string();
+    }
     Ok(())
 }
 
@@ -390,6 +413,7 @@ async fn handle_settings(
 ) -> Response {
     let dir_changed = body.local_music_dir.is_some();
     let minimize_update = body.minimize_to_tray;
+    let discord_changed = body.discord_rpc_enabled.is_some() || body.discord_client_id.is_some();
     let next = {
         let _guard = state.store_lock.lock().await;
         let mut next: Settings = match state.store.read_strict("settings.json") {
@@ -402,6 +426,11 @@ async fn handle_settings(
         }
         if let Some(v) = minimize_update {
             state.minimize_to_tray.store(v, Ordering::Relaxed);
+        }
+        if discord_changed {
+            state
+                .discord_rpc
+                .configure(next.discord_rpc_enabled, next.discord_client_id.clone());
         }
 
         if let Err(e) = state.store.write("settings.json", &next) {
@@ -512,6 +541,21 @@ async fn handle_lan_sync_start(State(state): State<Arc<AppState>>) -> Response {
 async fn handle_lan_sync_stop(State(state): State<Arc<AppState>>) -> Response {
     state.lan_sync.stop().await;
     json_ok(json!({ "ok": true, "lanSync": crate::lan_sync::LanSyncStatus::default() }))
+}
+
+async fn handle_presence(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PresenceUpdate>,
+) -> Response {
+    if let Err(msg) = validate_presence_update(&body) {
+        return json_err(StatusCode::BAD_REQUEST, msg);
+    }
+    if body.playing && !body.title.trim().is_empty() {
+        state.discord_rpc.update(body);
+    } else {
+        state.discord_rpc.clear();
+    }
+    json_ok(json!({ "ok": true }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1963,5 +2007,21 @@ mod tests {
             ..Default::default()
         };
         assert!(apply_settings_patch(&mut settings, bad_crossfade).is_err());
+
+        assert!(settings.discord_rpc_enabled);
+        let valid_discord = SettingsPatch {
+            discord_rpc_enabled: Some(false),
+            discord_client_id: Some("123456789012345678".to_string()),
+            ..Default::default()
+        };
+        apply_settings_patch(&mut settings, valid_discord).expect("valid discord settings");
+        assert!(!settings.discord_rpc_enabled);
+        assert_eq!(settings.discord_client_id, "123456789012345678");
+
+        let bad_discord = SettingsPatch {
+            discord_client_id: Some("not-a-snowflake".to_string()),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, bad_discord).is_err());
     }
 }
