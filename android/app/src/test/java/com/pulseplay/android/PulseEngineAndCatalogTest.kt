@@ -74,12 +74,16 @@ class PulseEngineAndCatalogTest {
     }
 
     @Test
-    fun themesRegistry_containsSixLiveAndSixStaticUniqueThemes() {
-        assertEquals(6, PulseThemes.liveThemes.size)
+    fun themesRegistry_containsElevenLiveAndSixStaticUniqueThemes() {
+        assertEquals(11, PulseThemes.liveThemes.size)
         assertEquals(6, PulseThemes.staticThemes.size)
-        assertEquals(12, PulseThemes.allThemes.map { it.id }.distinct().size)
+        assertEquals(17, PulseThemes.allThemes.map { it.id }.distinct().size)
         assertTrue(PulseThemes.liveThemes.all { it.isLive })
         assertTrue(PulseThemes.staticThemes.none { it.isLive })
+        listOf("velvet-synthwave", "emerald-matrix", "crimson-eclipse", "glacial-prism", "golden-mirage").forEach { id ->
+            assertEquals(id, PulseThemes.byId(id).id)
+            assertTrue(PulseThemes.byId(id).isLive)
+        }
     }
 
     @Test

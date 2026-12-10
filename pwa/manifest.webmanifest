@@ -1,7 +1,7 @@
 {
   "name": "PulsePlay",
   "short_name": "PulsePlay",
-  "description": "Standalone beat-reactive music player for iPhone Safari — zero ads, zero sideloading, 12 themes.",
+  "description": "Standalone beat-reactive music player for iPhone Safari — zero ads, zero sideloading, 17 themes.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

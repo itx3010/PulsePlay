@@ -163,7 +163,121 @@ enum PulseThemes {
         danger: Color(hex: 0xFF5C8A)
     )
 
-    // --- 6 Static Themes ---
+    static let velvetSynthwave = PulseThemeSpec(
+        id: "velvet-synthwave",
+        name: "Velvet Synthwave",
+        tagline: "Retro sunset grid & horizon glow",
+        isLive: true,
+        bgOuter: Color(hex: 0x090414),
+        bgPanel: Color(hex: 0x120922, alpha: 0.66),
+        bgElevated: Color(hex: 0x20103A, alpha: 0.76),
+        bgHover: Color(hex: 0x301854, alpha: 0.86),
+        bgCard: Color(hex: 0x180C2C, alpha: 0.74),
+        stroke: Color(hex: 0xFF4FD8, alpha: 0.18),
+        strokeStrong: Color(hex: 0xFFB347, alpha: 0.34),
+        textPrimary: Color(hex: 0xFDF4FF),
+        textSecondary: Color(hex: 0xCCB0DC),
+        textMuted: Color(hex: 0x8B6E9E),
+        accent: Color(hex: 0xFF4FD8),
+        accentHover: Color(hex: 0xFF80E4),
+        secondary: Color(hex: 0xFFB347),
+        accentTint: Color(hex: 0xFF4FD8, alpha: 0.20),
+        accentFg: Color.white,
+        danger: Color(hex: 0xFF4D6D)
+    )
+
+    static let emeraldMatrix = PulseThemeSpec(
+        id: "emerald-matrix",
+        name: "Emerald Matrix",
+        tagline: "Digital rain & cyber pulses",
+        isLive: true,
+        bgOuter: Color(hex: 0x020B06),
+        bgPanel: Color(hex: 0x04140C, alpha: 0.66),
+        bgElevated: Color(hex: 0x0A2416, alpha: 0.76),
+        bgHover: Color(hex: 0x103622, alpha: 0.86),
+        bgCard: Color(hex: 0x071A10, alpha: 0.74),
+        stroke: Color(hex: 0x00F59B, alpha: 0.18),
+        strokeStrong: Color(hex: 0x38F2FF, alpha: 0.32),
+        textPrimary: Color(hex: 0xECFFF6),
+        textSecondary: Color(hex: 0x98CCB5),
+        textMuted: Color(hex: 0x5C917B),
+        accent: Color(hex: 0x00F59B),
+        accentHover: Color(hex: 0x52FFC0),
+        secondary: Color(hex: 0x38F2FF),
+        accentTint: Color(hex: 0x00F59B, alpha: 0.18),
+        accentFg: Color(hex: 0x02140C),
+        danger: Color(hex: 0xFF5566)
+    )
+
+    static let crimsonEclipse = PulseThemeSpec(
+        id: "crimson-eclipse",
+        name: "Crimson Eclipse",
+        tagline: "Solar corona & orbiting embers",
+        isLive: true,
+        bgOuter: Color(hex: 0x0D0306),
+        bgPanel: Color(hex: 0x18070D, alpha: 0.68),
+        bgElevated: Color(hex: 0x2C0E18, alpha: 0.78),
+        bgHover: Color(hex: 0x401422, alpha: 0.86),
+        bgCard: Color(hex: 0x200A12, alpha: 0.75),
+        stroke: Color(hex: 0xFF2E4C, alpha: 0.20),
+        strokeStrong: Color(hex: 0xFF944D, alpha: 0.34),
+        textPrimary: Color(hex: 0xFFF3F5),
+        textSecondary: Color(hex: 0xD4A8B1),
+        textMuted: Color(hex: 0x926771),
+        accent: Color(hex: 0xFF2E4C),
+        accentHover: Color(hex: 0xFF5C74),
+        secondary: Color(hex: 0xFF944D),
+        accentTint: Color(hex: 0xFF2E4C, alpha: 0.20),
+        accentFg: Color.white,
+        danger: Color(hex: 0xFF4D6D)
+    )
+
+    static let glacialPrism = PulseThemeSpec(
+        id: "glacial-prism",
+        name: "Glacial Prism",
+        tagline: "Refracting ice shards & frost",
+        isLive: true,
+        bgOuter: Color(hex: 0x030912),
+        bgPanel: Color(hex: 0x081322, alpha: 0.64),
+        bgElevated: Color(hex: 0x10233C, alpha: 0.74),
+        bgHover: Color(hex: 0x193456, alpha: 0.84),
+        bgCard: Color(hex: 0x0B1A2E, alpha: 0.72),
+        stroke: Color(hex: 0x6EE7FF, alpha: 0.18),
+        strokeStrong: Color(hex: 0xC4B5FD, alpha: 0.32),
+        textPrimary: Color(hex: 0xF2FAFF),
+        textSecondary: Color(hex: 0xA2C4DC),
+        textMuted: Color(hex: 0x6788A3),
+        accent: Color(hex: 0x6EE7FF),
+        accentHover: Color(hex: 0xA5F3FF),
+        secondary: Color(hex: 0xC4B5FD),
+        accentTint: Color(hex: 0x6EE7FF, alpha: 0.18),
+        accentFg: Color(hex: 0x04131C),
+        danger: Color(hex: 0xFF5C8A)
+    )
+
+    static let goldenMirage = PulseThemeSpec(
+        id: "golden-mirage",
+        name: "Golden Mirage",
+        tagline: "Desert dunes & shimmering heat",
+        isLive: true,
+        bgOuter: Color(hex: 0x0E0904),
+        bgPanel: Color(hex: 0x1A1108, alpha: 0.68),
+        bgElevated: Color(hex: 0x2E1E0E, alpha: 0.78),
+        bgHover: Color(hex: 0x422C14, alpha: 0.86),
+        bgCard: Color(hex: 0x22160A, alpha: 0.75),
+        stroke: Color(hex: 0xF5B942, alpha: 0.18),
+        strokeStrong: Color(hex: 0xFF7B54, alpha: 0.34),
+        textPrimary: Color(hex: 0xFFF9EE),
+        textSecondary: Color(hex: 0xD4BF9D),
+        textMuted: Color(hex: 0x937F5F),
+        accent: Color(hex: 0xF5B942),
+        accentHover: Color(hex: 0xFFD16B),
+        secondary: Color(hex: 0xFF7B54),
+        accentTint: Color(hex: 0xF5B942, alpha: 0.20),
+        accentFg: Color(hex: 0x180F04),
+        danger: Color(hex: 0xFF5C6C)
+    )
+
     static let pulseCoral = PulseThemeSpec(
         id: "pulse-coral",
         name: "Pulse Coral",
@@ -303,7 +417,8 @@ enum PulseThemes {
     )
 
     static let liveThemes: [PulseThemeSpec] = [
-        cosmicDrift, auroraBorealis, cyberRain, sakuraBreeze, solarEmber, abyssalBiolume
+        cosmicDrift, auroraBorealis, cyberRain, sakuraBreeze, solarEmber, abyssalBiolume,
+        velvetSynthwave, emeraldMatrix, crimsonEclipse, glacialPrism, goldenMirage
     ]
 
     static let staticThemes: [PulseThemeSpec] = [

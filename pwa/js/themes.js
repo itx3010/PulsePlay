@@ -54,7 +54,51 @@ export const PULSE_THEMES = [
     accent: "#24d8ff",
     secondary: "#8066ff"
   },
-  // 6 Static Themes
+  {
+    id: "velvet-synthwave",
+    name: "Velvet Synthwave",
+    subtitle: "Retro sunset grid & horizon glow",
+    isLive: true,
+    bgOuter: "#090414",
+    accent: "#ff4fd8",
+    secondary: "#ffb347"
+  },
+  {
+    id: "emerald-matrix",
+    name: "Emerald Matrix",
+    subtitle: "Digital rain & cyber pulses",
+    isLive: true,
+    bgOuter: "#020b06",
+    accent: "#00f59b",
+    secondary: "#38f2ff"
+  },
+  {
+    id: "crimson-eclipse",
+    name: "Crimson Eclipse",
+    subtitle: "Solar corona & orbiting embers",
+    isLive: true,
+    bgOuter: "#0d0306",
+    accent: "#ff2e4c",
+    secondary: "#ff944d"
+  },
+  {
+    id: "glacial-prism",
+    name: "Glacial Prism",
+    subtitle: "Refracting ice shards & frost",
+    isLive: true,
+    bgOuter: "#030912",
+    accent: "#6ee7ff",
+    secondary: "#c4b5fd"
+  },
+  {
+    id: "golden-mirage",
+    name: "Golden Mirage",
+    subtitle: "Desert dunes & shimmering heat",
+    isLive: true,
+    bgOuter: "#0e0904",
+    accent: "#f5b942",
+    secondary: "#ff7b54"
+  },
   {
     id: "pulse-coral",
     name: "Pulse Coral",
@@ -188,7 +232,11 @@ export class LiveBackdropRenderer {
   }
 
   _seedParticles() {
-    const count = this.themeId === "cosmic-drift" ? 70 : this.themeId === "cyber-rain" ? 48 : 34;
+    const count =
+      this.themeId === "cosmic-drift" ? 70
+      : this.themeId === "cyber-rain" || this.themeId === "emerald-matrix" ? 48
+      : this.themeId === "velvet-synthwave" || this.themeId === "golden-mirage" ? 44
+      : 34;
     this.particles = [];
     for (let i = 0; i < count; i++) {
       this.particles.push({
@@ -323,6 +371,185 @@ export class LiveBackdropRenderer {
         const glow = 8 + p.r * 5 * pulse;
         const color = p.hueShift > 0.45 ? "rgba(36,216,255,0.22)" : "rgba(128,102,255,0.2)";
         this._orb(ctx, p.x * w, p.y * h, glow, color);
+      }
+    } else if (this.themeId === "velvet-synthwave") {
+      const horizonY = h * 0.56;
+      const sunRadius = Math.min(w, h) * 0.2 * pulse;
+      this._orb(ctx, w * 0.5, horizonY - sunRadius * 0.25, sunRadius * 2.4, "rgba(255,79,216,0.22)");
+      this._orb(ctx, w * 0.5, horizonY, sunRadius * 1.9, "rgba(255,179,71,0.16)");
+      for (const p of this.particles) {
+        const sy = p.y * horizonY * 0.92;
+        const alpha = 0.2 + 0.55 * (0.5 + 0.5 * Math.sin(t * 2.2 + p.phase));
+        ctx.fillStyle = `rgba(255,220,248,${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(p.x * w, sy, p.r * 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(w * 0.5, horizonY - sunRadius * 0.25, sunRadius, 0, Math.PI * 2);
+      ctx.clip();
+      const sunGrad = ctx.createLinearGradient(0, horizonY - sunRadius * 1.25, 0, horizonY + sunRadius * 0.75);
+      sunGrad.addColorStop(0, "rgba(255,199,95,0.85)");
+      sunGrad.addColorStop(0.55, "rgba(255,79,216,0.78)");
+      sunGrad.addColorStop(1, "rgba(140,36,255,0.45)");
+      ctx.fillStyle = sunGrad;
+      ctx.fillRect(w * 0.5 - sunRadius, horizonY - sunRadius * 1.25, sunRadius * 2, sunRadius * 2);
+      ctx.fillStyle = "#090414";
+      for (let s = 0; s < 6; s++) {
+        const sliceY = horizonY - sunRadius * 0.05 + s * (sunRadius * 0.13);
+        ctx.fillRect(w * 0.5 - sunRadius, sliceY, sunRadius * 2, 2 + s * 1.5);
+      }
+      ctx.restore();
+      ctx.strokeStyle = `rgba(255,79,216,${(0.24 + this.beatEnergy * 0.2).toFixed(2)})`;
+      ctx.lineWidth = 1.1;
+      for (let i = -8; i <= 8; i++) {
+        const topX = w * 0.5 + i * (w * 0.045);
+        const botX = w * 0.5 + i * (w * 0.22);
+        ctx.beginPath();
+        ctx.moveTo(topX, horizonY);
+        ctx.lineTo(botX, h);
+        ctx.stroke();
+      }
+      for (let j = 0; j < 10; j++) {
+        const frac = ((j / 10) + t * 0.22) % 1;
+        const y = horizonY + frac * frac * (h - horizonY);
+        ctx.strokeStyle = `rgba(255,179,71,${(0.08 + frac * 0.28).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+    } else if (this.themeId === "emerald-matrix") {
+      this._orb(ctx, w * 0.5, h * 0.16, 260 * pulse, "rgba(0,245,155,0.14)");
+      this._orb(ctx, w * 0.8, h * 0.82, 220 * pulse, "rgba(56,242,255,0.1)");
+      const colCount = Math.max(14, Math.floor(w / 28));
+      for (let i = 0; i < this.particles.length; i++) {
+        const p = this.particles[i];
+        p.y += p.vy * (1.5 + this.beatEnergy * 0.9);
+        if (p.y > 1.2) {
+          p.y = -0.18;
+          p.x = (Math.floor(Math.random() * colCount) + 0.5) / colCount;
+        }
+        const x = p.x * w;
+        const headY = p.y * h;
+        const trailLen = 36 + p.r * 22 * pulse;
+        const grad = ctx.createLinearGradient(x, headY - trailLen, x, headY);
+        const rgb = p.hueShift > 0.22 ? "0,245,155" : "56,242,255";
+        grad.addColorStop(0, `rgba(${rgb},0)`);
+        grad.addColorStop(0.75, `rgba(${rgb},0.34)`);
+        grad.addColorStop(1, `rgba(${rgb},0.78)`);
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(x, headY - trailLen);
+        ctx.lineTo(x, headY);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(218,255,238,0.85)";
+        ctx.fillRect(x - 1.6, headY - 2, 3.2, 4);
+      }
+    } else if (this.themeId === "crimson-eclipse") {
+      const cx = w * 0.5;
+      const cy = h * 0.36;
+      const discR = Math.min(w, h) * 0.15;
+      this._orb(ctx, cx, cy, discR * 3.1 * pulse, "rgba(255,46,76,0.28)");
+      this._orb(ctx, cx, cy, discR * 2.1 * pulse, "rgba(255,148,77,0.22)");
+      for (let ring = 0; ring < 3; ring++) {
+        const r = discR * (1.06 + ring * 0.24) * (1 + this.beatEnergy * (0.14 + ring * 0.05));
+        ctx.strokeStyle = ring === 0
+          ? "rgba(255,148,77,0.52)"
+          : `rgba(255,46,76,${(0.32 - ring * 0.09).toFixed(2)})`;
+        ctx.lineWidth = ring === 0 ? 2.4 : 1.3;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, t * (0.4 + ring * 0.25) + ring, t * (0.4 + ring * 0.25) + ring + Math.PI * 1.55);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#0d0306";
+      ctx.beginPath();
+      ctx.arc(cx, cy, discR, 0, Math.PI * 2);
+      ctx.fill();
+      for (const p of this.particles) {
+        const angle = p.phase + t * (0.35 + p.vy * 320);
+        const orbitR = discR * (1.2 + p.x * 2.1) * (1 + this.beatEnergy * 0.1);
+        const px = cx + Math.cos(angle) * orbitR;
+        const py = cy + Math.sin(angle) * orbitR * 0.72;
+        const alpha = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(t * 2.6 + p.phase));
+        ctx.fillStyle = p.hueShift > 0.45
+          ? `rgba(255,46,76,${alpha.toFixed(2)})`
+          : `rgba(255,148,77,${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(px, py, p.r * 1.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (this.themeId === "glacial-prism") {
+      this._orb(ctx, w * 0.24, h * 0.22, 260 * pulse, "rgba(110,231,255,0.18)");
+      this._orb(ctx, w * 0.78, h * 0.74, 260 * pulse, "rgba(196,181,253,0.16)");
+      for (let b = 0; b < 3; b++) {
+        const bx = w * (0.15 + b * 0.35) + Math.sin(t * 0.35 + b) * 32;
+        const grad = ctx.createLinearGradient(bx - 60, 0, bx + 120, h);
+        grad.addColorStop(0, "rgba(110,231,255,0)");
+        grad.addColorStop(0.5, b % 2 === 0 ? "rgba(110,231,255,0.09)" : "rgba(196,181,253,0.09)");
+        grad.addColorStop(1, "rgba(196,181,253,0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(bx - 42, 0);
+        ctx.lineTo(bx + 42, 0);
+        ctx.lineTo(bx + 150, h);
+        ctx.lineTo(bx + 66, h);
+        ctx.closePath();
+        ctx.fill();
+      }
+      for (const p of this.particles) {
+        p.y -= p.vy * 0.45;
+        p.x += Math.sin(t * 0.6 + p.phase) * 0.0003;
+        if (p.y < -0.06) { p.y = 1.06; p.x = Math.random(); }
+        const sz = (5 + p.r * 3.8) * (1 + this.beatEnergy * 0.14);
+        ctx.save();
+        ctx.translate(p.x * w, p.y * h);
+        ctx.rotate(t * 0.35 + p.phase);
+        ctx.fillStyle = p.hueShift > 0.45 ? "rgba(110,231,255,0.22)" : "rgba(196,181,253,0.22)";
+        ctx.strokeStyle = p.hueShift > 0.45 ? "rgba(165,243,255,0.52)" : "rgba(221,214,254,0.48)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, -sz);
+        ctx.lineTo(sz * 0.62, 0);
+        ctx.lineTo(0, sz);
+        ctx.lineTo(-sz * 0.62, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else if (this.themeId === "golden-mirage") {
+      this._orb(ctx, w * 0.5, h * 0.24, 290 * pulse, "rgba(245,185,66,0.2)");
+      this._orb(ctx, w * 0.72, h * 0.42, 230 * pulse, "rgba(255,123,84,0.14)");
+      for (let d = 0; d < 3; d++) {
+        const baseY = h * (0.64 + d * 0.11);
+        ctx.beginPath();
+        ctx.moveTo(0, h);
+        for (let x = 0; x <= w; x += 24) {
+          const wave = Math.sin(x * (0.006 + d * 0.002) + t * (0.45 + d * 0.15) + d * 1.4) * (20 + d * 8) * pulse;
+          ctx.lineTo(x, baseY + wave);
+        }
+        ctx.lineTo(w, h);
+        ctx.closePath();
+        const duneGrad = ctx.createLinearGradient(0, baseY - 30, 0, h);
+        duneGrad.addColorStop(0, d === 0 ? "rgba(245,185,66,0.22)" : d === 1 ? "rgba(255,123,84,0.18)" : "rgba(245,185,66,0.14)");
+        duneGrad.addColorStop(1, "rgba(14,9,4,0.08)");
+        ctx.fillStyle = duneGrad;
+        ctx.fill();
+      }
+      for (const p of this.particles) {
+        p.y -= p.vy * 0.65;
+        p.x += Math.sin(t * 1.2 + p.phase) * 0.0005;
+        if (p.y < -0.04) { p.y = 1.04; p.x = Math.random(); }
+        const alpha = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * 2.4 + p.phase));
+        ctx.fillStyle = p.hueShift > 0.4
+          ? `rgba(255,209,107,${alpha.toFixed(2)})`
+          : `rgba(255,123,84,${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(p.x * w, p.y * h, p.r * 0.95, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
     ctx.restore();

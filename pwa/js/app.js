@@ -605,7 +605,7 @@ function renderThemes() {
   dom.mainScroll.innerHTML = `
     <h1 class="page-title">Themes &amp; Settings</h1>
 
-    <div class="section-head" style="margin-top:8px;"><h2>Live Animated Themes</h2><span>6 GPU themes</span></div>
+    <div class="section-head" style="margin-top:8px;"><h2>Live Animated Themes</h2><span>11 GPU themes</span></div>
     <div class="theme-grid">${LIVE_THEMES.map(renderCard).join("")}</div>
 
     <div class="section-head"><h2>Static Themes</h2><span>6 studio palettes</span></div>

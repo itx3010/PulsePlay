@@ -61,6 +61,16 @@ struct LiveThemeBackdrop: View {
             drawSolarEmber(ctx: &ctx, size: size, t: t, energy: energy)
         case "abyssal-biolume":
             drawAbyssal(ctx: &ctx, size: size, t: t, energy: energy)
+        case "velvet-synthwave":
+            drawVelvetSynthwave(ctx: &ctx, size: size, t: t, energy: energy)
+        case "emerald-matrix":
+            drawEmeraldMatrix(ctx: &ctx, size: size, t: t, energy: energy)
+        case "crimson-eclipse":
+            drawCrimsonEclipse(ctx: &ctx, size: size, t: t, energy: energy)
+        case "glacial-prism":
+            drawGlacialPrism(ctx: &ctx, size: size, t: t, energy: energy)
+        case "golden-mirage":
+            drawGoldenMirage(ctx: &ctx, size: size, t: t, energy: energy)
         default:
             break
         }
@@ -376,6 +386,318 @@ struct LiveThemeBackdrop: View {
             let x = hash01(i * 11 + 2) * size.width
             let glow = 0.4 + 0.6 * (0.5 + 0.5 * sin(t * 2.1 + Double(i)))
             ctx.fill(Path(ellipseIn: CGRect(x: x, y: yFrac * size.height, width: 3.2, height: 3.2)), with: .color(Color(hex: 0x7CE8FF, alpha: glow * 0.65)))
+        }
+    }
+
+    private func drawVelvetSynthwave(ctx: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let w = Double(size.width)
+        let h = Double(size.height)
+        let horizonY = h * 0.56
+        let pulse = 1.0 + energy * 0.22
+        let sunR = min(w, h) * 0.20 * pulse
+        let sunCenter = CGPoint(x: w * 0.5, y: horizonY - sunR * 0.22)
+
+        for i in 0..<60 {
+            let sx = hash01(i * 5 + 1) * w
+            let sy = hash01(i * 5 + 2) * horizonY * 0.92
+            let tw = 0.3 + 0.7 * (0.5 + 0.5 * sin(t * 2.1 + Double(i)))
+            let r = 0.8 + hash01(i * 5 + 3) * 1.3
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
+                with: .color(Color(hex: 0xFFDDF6, alpha: tw * 0.65))
+            )
+        }
+
+        let glowR = sunR * 2.4
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: sunCenter.x - glowR, y: sunCenter.y - glowR, width: glowR * 2, height: glowR * 2)),
+            with: .radialGradient(
+                Gradient(colors: [
+                    Color(hex: 0xFFB347, alpha: 0.24 + energy * 0.14),
+                    Color(hex: 0xFF4FD8, alpha: 0.18 + energy * 0.10),
+                    .clear
+                ]),
+                center: sunCenter,
+                startRadius: 0,
+                endRadius: glowR
+            )
+        )
+
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: sunCenter.x - sunR, y: sunCenter.y - sunR, width: sunR * 2, height: sunR * 2)),
+            with: .linearGradient(
+                Gradient(colors: [Color(hex: 0xFFCE67), Color(hex: 0xFF4FD8), Color(hex: 0x8C24FF)]),
+                startPoint: CGPoint(x: sunCenter.x, y: sunCenter.y - sunR),
+                endPoint: CGPoint(x: sunCenter.x, y: sunCenter.y + sunR)
+            )
+        )
+
+        for slice in 0..<6 {
+            let sy = Double(sunCenter.y) + sunR * (0.04 + Double(slice) * 0.14)
+            let sh = 2.6 + Double(slice) * 2.2
+            ctx.fill(
+                Path(CGRect(x: Double(sunCenter.x) - sunR - 2, y: sy, width: sunR * 2 + 4, height: sh)),
+                with: .color(Color(hex: 0x090414))
+            )
+        }
+
+        let gridAlpha = min(0.55, 0.26 + energy * 0.20)
+        for i in -8...8 {
+            let topX = w * 0.5 + Double(i) * w * 0.05
+            let botX = w * 0.5 + Double(i) * w * 0.22
+            var line = Path()
+            line.move(to: CGPoint(x: topX, y: horizonY))
+            line.addLine(to: CGPoint(x: botX, y: h))
+            ctx.stroke(line, with: .color(Color(hex: 0xFF4FD8, alpha: gridAlpha)), style: StrokeStyle(lineWidth: 1.3))
+        }
+        for j in 0..<10 {
+            let raw = (Double(j) / 10.0) + t * (0.22 + energy * 0.08)
+            let frac = raw.truncatingRemainder(dividingBy: 1.0)
+            let y = horizonY + frac * frac * (h - horizonY)
+            var hLine = Path()
+            hLine.move(to: CGPoint(x: 0, y: y))
+            hLine.addLine(to: CGPoint(x: w, y: y))
+            ctx.stroke(
+                hLine,
+                with: .color(Color(hex: 0xFFB347, alpha: 0.08 + frac * (0.28 + energy * 0.12))),
+                style: StrokeStyle(lineWidth: 1.2)
+            )
+        }
+    }
+
+    private func drawEmeraldMatrix(ctx: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let w = Double(size.width)
+        let h = Double(size.height)
+        ctx.fill(
+            Path(CGRect(x: 0, y: 0, width: w, height: h * 0.35)),
+            with: .linearGradient(
+                Gradient(colors: [Color(hex: 0x00F59B, alpha: 0.12 + energy * 0.08), .clear]),
+                startPoint: .zero,
+                endPoint: CGPoint(x: 0, y: h * 0.35)
+            )
+        )
+
+        let cols = 30
+        let boost = 1.0 + energy * 0.75
+        for i in 0..<cols {
+            let x = (Double(i) + 0.5) / Double(cols) * w
+            let speed = 0.24 + hash01(i * 5 + 1) * 0.42
+            let lenFrac = 0.14 + hash01(i * 5 + 2) * 0.24
+            let span = 1.25 + lenFrac
+            let headFrac = (hash01(i * 5 + 3) + t * speed * boost).truncatingRemainder(dividingBy: span) - 0.12
+            let headY = headFrac * h
+            let tailY = (headFrac - lenFrac) * h
+            let col = i % 5 == 0 ? Color(hex: 0x38F2FF) : Color(hex: 0x00F59B)
+
+            var trail = Path()
+            trail.move(to: CGPoint(x: x, y: tailY))
+            trail.addLine(to: CGPoint(x: x, y: headY))
+            ctx.stroke(
+                trail,
+                with: .linearGradient(
+                    Gradient(colors: [.clear, col.opacity(min(0.95, 0.72 + energy * 0.18))]),
+                    startPoint: CGPoint(x: x, y: tailY),
+                    endPoint: CGPoint(x: x, y: headY)
+                ),
+                style: StrokeStyle(lineWidth: 2.4, lineCap: .round)
+            )
+
+            for s in 1..<6 {
+                let sy = headY - (Double(s) / 6.0) * (headY - tailY)
+                let blink = 0.4 + 0.6 * (0.5 + 0.5 * sin(t * 6.5 + Double(i) + Double(s) * 1.8))
+                ctx.fill(
+                    Path(CGRect(x: x - 2.2, y: sy, width: 4.4, height: 2.5)),
+                    with: .color(col.opacity((1.0 - Double(s) / 6.0) * 0.45 * blink))
+                )
+            }
+
+            ctx.fill(
+                Path(CGRect(x: x - 2.3, y: headY - 2.5, width: 4.6, height: 5.0)),
+                with: .color(Color(hex: 0xE0FFF2, alpha: 0.90))
+            )
+        }
+    }
+
+    private func drawCrimsonEclipse(ctx: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let w = Double(size.width)
+        let h = Double(size.height)
+        let cx = w * 0.5
+        let cy = h * 0.36
+        let discR = min(w, h) * 0.145
+        let pulse = 1.0 + energy * 0.24
+        let coronaR = discR * 3.1 * pulse
+
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: cx - coronaR, y: cy - coronaR, width: coronaR * 2, height: coronaR * 2)),
+            with: .radialGradient(
+                Gradient(colors: [
+                    Color(hex: 0xFF944D, alpha: 0.36 + energy * 0.20),
+                    Color(hex: 0xFF2E4C, alpha: 0.26 + energy * 0.14),
+                    .clear
+                ]),
+                center: CGPoint(x: cx, y: cy),
+                startRadius: 0,
+                endRadius: coronaR
+            )
+        )
+
+        for ring in 0..<3 {
+            let r = discR * (1.08 + Double(ring) * 0.26) * (1.0 + energy * (0.14 + Double(ring) * 0.05))
+            let startDeg = (t * (24.0 + Double(ring) * 16.0) + Double(ring) * 110.0).truncatingRemainder(dividingBy: 360.0)
+            var arc = Path()
+            arc.addArc(
+                center: CGPoint(x: cx, y: cy),
+                radius: r,
+                startAngle: .degrees(startDeg),
+                endAngle: .degrees(startDeg + 250.0),
+                clockwise: false
+            )
+            let col = ring == 0
+                ? Color(hex: 0xFF944D, alpha: 0.56)
+                : Color(hex: 0xFF2E4C, alpha: 0.34 - Double(ring) * 0.08)
+            ctx.stroke(arc, with: .color(col), style: StrokeStyle(lineWidth: ring == 0 ? 2.6 : 1.5, lineCap: .round))
+        }
+
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: cx - discR, y: cy - discR, width: discR * 2, height: discR * 2)),
+            with: .color(Color(hex: 0x0D0306))
+        )
+
+        for i in 0..<44 {
+            let dir = i % 2 == 0 ? 1.0 : -1.0
+            let speed = (0.25 + hash01(i * 4 + 1) * 0.65) * dir * (1.0 + energy * 0.75)
+            let angle = hash01(i * 4 + 2) * Double.pi * 2.0 + t * speed
+            let orbitR = discR * (1.18 + hash01(i * 4 + 3) * 2.15) * (1.0 + energy * 0.10)
+            let px = cx + cos(angle) * orbitR
+            let py = cy + sin(angle) * orbitR * 0.72
+            let rad = 1.6 + hash01(i * 4 + 4) * 2.2
+            let flicker = 0.45 + 0.55 * (0.5 + 0.5 * sin(t * 3.0 + Double(i)))
+            let col = i % 3 == 0 ? Color(hex: 0xFF944D) : Color(hex: 0xFF2E4C)
+            ctx.fill(Path(ellipseIn: CGRect(x: px - rad * 2.8, y: py - rad * 2.8, width: rad * 5.6, height: rad * 5.6)), with: .color(col.opacity(flicker * 0.24)))
+            ctx.fill(Path(ellipseIn: CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)), with: .color(col.opacity(flicker * 0.88)))
+        }
+    }
+
+    private func drawGlacialPrism(ctx: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let w = Double(size.width)
+        let h = Double(size.height)
+
+        ctx.blendMode = .plusLighter
+        for b in 0..<4 {
+            let topX = w * (0.12 + Double(b) * 0.26) + sin(t * 0.34 + Double(b) * 1.4) * 38.0
+            let beamW = 64.0 + Double(b) * 14.0
+            let col = b % 2 == 0 ? Color(hex: 0x6EE7FF) : Color(hex: 0xC4B5FD)
+            var beam = Path()
+            beam.move(to: CGPoint(x: topX - beamW * 0.45, y: 0))
+            beam.addLine(to: CGPoint(x: topX + beamW * 0.45, y: 0))
+            beam.addLine(to: CGPoint(x: topX + beamW * 1.9, y: h))
+            beam.addLine(to: CGPoint(x: topX + beamW * 0.6, y: h))
+            beam.closeSubpath()
+            ctx.fill(
+                beam,
+                with: .linearGradient(
+                    Gradient(colors: [col.opacity(0.08 + energy * 0.05), .clear]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+        }
+        ctx.blendMode = .normal
+
+        let boost = 1.0 + energy * 0.45
+        for i in 0..<28 {
+            let speed = 0.025 + hash01(i * 5 + 1) * 0.045
+            let yFrac = 1.08 - (hash01(i * 5 + 2) + t * speed * boost).truncatingRemainder(dividingBy: 1.16)
+            let cx = (hash01(i * 5 + 3) + sin(t * 0.7 + Double(i)) * 0.025) * w
+            let cy = yFrac * h
+            let sz = (8.0 + hash01(i * 5 + 4) * 14.0) * (1.0 + energy * 0.14)
+            let col = i % 3 == 0 ? Color(hex: 0xC4B5FD) : Color(hex: 0x6EE7FF)
+
+            var copy = ctx
+            copy.translateBy(x: cx, y: cy)
+            copy.rotate(by: .radians(t * (i % 2 == 0 ? 0.55 : -0.45) + Double(i)))
+            var shard = Path()
+            shard.move(to: CGPoint(x: 0, y: -sz))
+            shard.addLine(to: CGPoint(x: sz * 0.58, y: 0))
+            shard.addLine(to: CGPoint(x: 0, y: sz))
+            shard.addLine(to: CGPoint(x: -sz * 0.58, y: 0))
+            shard.closeSubpath()
+            copy.fill(shard, with: .color(col.opacity(0.22)))
+            copy.stroke(shard, with: .color(col.opacity(0.55)), style: StrokeStyle(lineWidth: 1.2))
+        }
+
+        for i in 0..<42 {
+            let yFrac = 1.0 - (hash01(i * 7 + 1) + t * 0.03).truncatingRemainder(dividingBy: 1.0)
+            let x = hash01(i * 7 + 2) * w
+            let glow = 0.35 + 0.65 * (0.5 + 0.5 * sin(t * 2.0 + Double(i)))
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: x, y: yFrac * h, width: 3.0, height: 3.0)),
+                with: .color(Color(hex: 0xA5F3FF, alpha: glow * 0.55))
+            )
+        }
+    }
+
+    private func drawGoldenMirage(ctx: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let w = Double(size.width)
+        let h = Double(size.height)
+        let pulse = 1.0 + energy * 0.22
+        let sunCenter = CGPoint(x: w * 0.52, y: h * 0.24)
+        let sunR = min(w, h) * 0.44 * pulse
+
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: Double(sunCenter.x) - sunR, y: Double(sunCenter.y) - sunR, width: sunR * 2, height: sunR * 2)),
+            with: .radialGradient(
+                Gradient(colors: [
+                    Color(hex: 0xFFD16B, alpha: 0.24 + energy * 0.12),
+                    Color(hex: 0xF5B942, alpha: 0.12),
+                    .clear
+                ]),
+                center: sunCenter,
+                startRadius: 0,
+                endRadius: sunR
+            )
+        )
+
+        let dunes: [(Double, Color, Double)] = [
+            (0.62, Color(hex: 0xF5B942), 0.22),
+            (0.73, Color(hex: 0xFF7B54), 0.18),
+            (0.84, Color(hex: 0xFFD16B), 0.15)
+        ]
+        for (idx, dune) in dunes.enumerated() {
+            let baseY = h * dune.0
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: h))
+            let steps = 20
+            for s in 0...steps {
+                let f = Double(s) / Double(steps)
+                let x = f * w
+                let wave = sin(f * 4.4 + t * (0.4 + Double(idx) * 0.14) + Double(idx) * 1.5) * (22.0 + Double(idx) * 6.0) * pulse
+                path.addLine(to: CGPoint(x: x, y: baseY + wave))
+            }
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.closeSubpath()
+            ctx.fill(
+                path,
+                with: .linearGradient(
+                    Gradient(colors: [dune.1.opacity(dune.2 + energy * 0.08), Color(hex: 0x0E0904, alpha: 0.08)]),
+                    startPoint: CGPoint(x: 0, y: baseY - 30),
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+        }
+
+        let boost = 1.0 + energy * 0.55
+        for i in 0..<52 {
+            let speed = 0.03 + hash01(i * 6 + 1) * 0.06
+            let yFrac = 1.0 - (hash01(i * 6 + 2) + t * speed * boost).truncatingRemainder(dividingBy: 1.0)
+            let x = (hash01(i * 6 + 3) + sin(t * 1.4 + Double(i)) * 0.025) * w
+            let shimmer = 0.35 + 0.65 * (0.5 + 0.5 * sin(t * 2.4 + Double(i)))
+            let col = i % 3 == 0 ? Color(hex: 0xFF7B54) : Color(hex: 0xFFD16B)
+            let r = 1.4 + hash01(i * 6 + 4) * 2.0
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: x - r, y: yFrac * h - r, width: r * 2, height: r * 2)),
+                with: .color(col.opacity(shimmer * 0.68))
+            )
         }
     }
 }

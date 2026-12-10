@@ -176,13 +176,17 @@ final class PulsePlayTests: XCTestCase {
 
     // MARK: - Themes & Deterministic Waveform Tests
 
-    func testThemeRegistryHasSixLiveAndSixStaticUniqueThemes() {
-        XCTAssertEqual(PulseThemes.liveThemes.count, 6)
+    func testThemeRegistryHasElevenLiveAndSixStaticUniqueThemes() {
+        XCTAssertEqual(PulseThemes.liveThemes.count, 11)
         XCTAssertEqual(PulseThemes.staticThemes.count, 6)
-        XCTAssertEqual(PulseThemes.allThemes.count, 12)
+        XCTAssertEqual(PulseThemes.allThemes.count, 17)
         let uniqueIds = Set(PulseThemes.allThemes.map(\.id))
-        XCTAssertEqual(uniqueIds.count, 12)
+        XCTAssertEqual(uniqueIds.count, 17)
         XCTAssertEqual(PulseThemes.byId("unknown-id").id, PulseThemes.cosmicDrift.id)
+        for id in ["velvet-synthwave", "emerald-matrix", "crimson-eclipse", "glacial-prism", "golden-mirage"] {
+            XCTAssertEqual(PulseThemes.byId(id).id, id)
+            XCTAssertTrue(PulseThemes.byId(id).isLive)
+        }
     }
 
     func testDeterministicHeartbeatWaveformGenerator() {

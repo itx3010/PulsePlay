@@ -10,7 +10,7 @@ Standalone ad-free music player across Windows desktop (Rust + Web), Android (Ko
 
 ## 2. How it is put together
 
-Four self-contained clients share the same product concept and 12 themes (6 live animated + 6
+Four self-contained clients share the same product concept and 17 themes (11 live animated + 6
 static) while storing all personal user data locally:
 
 - **Windows desktop (`src/`, `web/`, `build.rs`, `Cargo.toml`)** — single native Rust binary
@@ -101,6 +101,19 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-10** — Safari PWA Playback/Playlist Fixes & 5 New Animated Live Themes
+  (`feat/safari-fixes-and-live-themes`): fixed Safari PWA playback timing (stopped
+  `unlockAudioOnGesture()` from clobbering loaded audio URLs with silent WAV, added finite duration
+  reconciliation, 250ms poll fallback, YouTube IFrame track-start gating and 4.5s stall recovery,
+  and `navigator.mediaSession` playback/position sync), fixed stuck play/pause logo (separated
+  `"beat"` ticks from `"state"` emits and cached button DOM state in `pwa/js/app.js`), added
+  unmistakable add-to-playlist controls across the mini player, Now Playing, track/queue rows, and
+  an always-visible `+ Add Songs` live search sheet inside every playlist; added 5 new animated
+  beat-reactive live themes (`velvet-synthwave`, `emerald-matrix`, `crimson-eclipse`,
+  `glacial-prism`, `golden-mirage` — bringing PulsePlay to 11 live + 6 static = 17 themes) in full
+  parity across Safari PWA (`pwa/`, `sw.js` `v9`), Desktop Web (`web/`), GPUI Rust (`src/ui/`),
+  Android (`android/`), and iOS (`ios/`).
 
 - **2026-12-10** — Desktop Native Polish: Discord Rich Presence, Custom Frameless Themed Titlebar
   & Compact Always-on-Top Mini Player (`feat/desktop-native-polish`): added `src/discord_rpc.rs`

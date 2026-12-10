@@ -184,7 +184,126 @@ object PulseThemes {
         heroTintAlpha = 0.22f
     )
 
-    // --- 6 Static Themes (Exact tokens from PulsePlay desktop styles.css) ---
+    val VelvetSynthwave = PulseThemeSpec(
+        id = "velvet-synthwave",
+        name = "Velvet Synthwave",
+        tagline = "Retro sunset grid & horizon glow",
+        isLive = true,
+        bgOuter = Color(0xFF090414),
+        bgPanel = Color(0xA8120922),
+        bgElevated = Color(0xC220103A),
+        bgHover = Color(0xDB301854),
+        bgCard = Color(0xBD180C2C),
+        stroke = Color(0x2EFF4FD8),
+        strokeStrong = Color(0x57FFB347),
+        textPrimary = Color(0xFFFDF4FF),
+        textSecondary = Color(0xFFCCB0DC),
+        textMuted = Color(0xFF8B6E9E),
+        accent = Color(0xFFFF4FD8),
+        accentHover = Color(0xFFFF80E4),
+        secondary = Color(0xFFFFB347),
+        accentTint = Color(0x33FF4FD8),
+        accentFg = Color(0xFFFFFFFF),
+        danger = Color(0xFFFF4D6D),
+        heroTintAlpha = 0.24f
+    )
+
+    val EmeraldMatrix = PulseThemeSpec(
+        id = "emerald-matrix",
+        name = "Emerald Matrix",
+        tagline = "Digital rain & cyber pulses",
+        isLive = true,
+        bgOuter = Color(0xFF020B06),
+        bgPanel = Color(0xA804140C),
+        bgElevated = Color(0xC20A2416),
+        bgHover = Color(0xDB103622),
+        bgCard = Color(0xBD071A10),
+        stroke = Color(0x2E00F59B),
+        strokeStrong = Color(0x5238F2FF),
+        textPrimary = Color(0xFFECFFF6),
+        textSecondary = Color(0xFF98CCB5),
+        textMuted = Color(0xFF5C917B),
+        accent = Color(0xFF00F59B),
+        accentHover = Color(0xFF52FFC0),
+        secondary = Color(0xFF38F2FF),
+        accentTint = Color(0x2E00F59B),
+        accentFg = Color(0xFF02140C),
+        danger = Color(0xFFFF5566),
+        heroTintAlpha = 0.22f
+    )
+
+    val CrimsonEclipse = PulseThemeSpec(
+        id = "crimson-eclipse",
+        name = "Crimson Eclipse",
+        tagline = "Solar corona & orbiting embers",
+        isLive = true,
+        bgOuter = Color(0xFF0D0306),
+        bgPanel = Color(0xAD18070D),
+        bgElevated = Color(0xC72C0E18),
+        bgHover = Color(0xDB401422),
+        bgCard = Color(0xBF200A12),
+        stroke = Color(0x33FF2E4C),
+        strokeStrong = Color(0x57FF944D),
+        textPrimary = Color(0xFFFFF3F5),
+        textSecondary = Color(0xFFD4A8B1),
+        textMuted = Color(0xFF926771),
+        accent = Color(0xFFFF2E4C),
+        accentHover = Color(0xFFFF5C74),
+        secondary = Color(0xFFFF944D),
+        accentTint = Color(0x33FF2E4C),
+        accentFg = Color(0xFFFFFFFF),
+        danger = Color(0xFFFF4D6D),
+        heroTintAlpha = 0.24f
+    )
+
+    val GlacialPrism = PulseThemeSpec(
+        id = "glacial-prism",
+        name = "Glacial Prism",
+        tagline = "Refracting ice shards & frost",
+        isLive = true,
+        bgOuter = Color(0xFF030912),
+        bgPanel = Color(0xA3081322),
+        bgElevated = Color(0xBD10233C),
+        bgHover = Color(0xD6193456),
+        bgCard = Color(0xB80B1A2E),
+        stroke = Color(0x2E6EE7FF),
+        strokeStrong = Color(0x52C4B5FD),
+        textPrimary = Color(0xFFF2FAFF),
+        textSecondary = Color(0xFFA2C4DC),
+        textMuted = Color(0xFF6788A3),
+        accent = Color(0xFF6EE7FF),
+        accentHover = Color(0xFFA5F3FF),
+        secondary = Color(0xFFC4B5FD),
+        accentTint = Color(0x2E6EE7FF),
+        accentFg = Color(0xFF04131C),
+        danger = Color(0xFFFF5C8A),
+        heroTintAlpha = 0.22f
+    )
+
+    val GoldenMirage = PulseThemeSpec(
+        id = "golden-mirage",
+        name = "Golden Mirage",
+        tagline = "Desert dunes & shimmering heat",
+        isLive = true,
+        bgOuter = Color(0xFF0E0904),
+        bgPanel = Color(0xAD1A1108),
+        bgElevated = Color(0xC72E1E0E),
+        bgHover = Color(0xDB422C14),
+        bgCard = Color(0xBF22160A),
+        stroke = Color(0x2EF5B942),
+        strokeStrong = Color(0x57FF7B54),
+        textPrimary = Color(0xFFFFF9EE),
+        textSecondary = Color(0xFFD4BF9D),
+        textMuted = Color(0xFF937F5F),
+        accent = Color(0xFFF5B942),
+        accentHover = Color(0xFFFFD16B),
+        secondary = Color(0xFFFF7B54),
+        accentTint = Color(0x33F5B942),
+        accentFg = Color(0xFF180F04),
+        danger = Color(0xFFFF5C6C),
+        heroTintAlpha = 0.24f
+    )
+
     val PulseCoral = PulseThemeSpec(
         id = "pulse-coral",
         name = "Pulse Coral",
@@ -330,7 +449,8 @@ object PulseThemes {
     )
 
     val liveThemes: List<PulseThemeSpec> = listOf(
-        CosmicDrift, AuroraBorealis, CyberRain, SakuraBreeze, SolarEmber, AbyssalBiolume
+        CosmicDrift, AuroraBorealis, CyberRain, SakuraBreeze, SolarEmber, AbyssalBiolume,
+        VelvetSynthwave, EmeraldMatrix, CrimsonEclipse, GlacialPrism, GoldenMirage
     )
 
     val staticThemes: List<PulseThemeSpec> = listOf(

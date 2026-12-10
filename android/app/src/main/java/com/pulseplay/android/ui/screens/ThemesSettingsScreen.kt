@@ -66,7 +66,7 @@ fun ThemesSettingsScreen(
                 Text("Themes & Studio", style = MaterialTheme.typography.headlineLarge, color = active.textPrimary)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    "6 beat-reactive animated live themes + 6 static dark palettes",
+                    "11 beat-reactive animated live themes + 6 static dark palettes",
                     style = MaterialTheme.typography.bodySmall,
                     color = active.textMuted
                 )
@@ -107,12 +107,11 @@ fun ThemesSettingsScreen(
             }
         }
 
-        // 6 Animated Live Themes
         item(key = "live_hdr") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = active.accent, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Animated Live Themes (6)", style = MaterialTheme.typography.titleLarge, color = active.textPrimary)
+                Text("Animated Live Themes (11)", style = MaterialTheme.typography.titleLarge, color = active.textPrimary)
             }
         }
 

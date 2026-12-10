@@ -229,6 +229,101 @@
   --danger: #ff5c8a;
 }
 
+[data-theme="velvet-synthwave"] {
+  --bg-outer: #090414;
+  --bg-panel: rgba(18, 9, 34, 0.72);
+  --bg-elevated: rgba(32, 16, 58, 0.8);
+  --bg-hover: rgba(48, 24, 84, 0.88);
+  --bg-card: rgba(24, 12, 44, 0.78);
+  --stroke: rgba(255, 79, 216, 0.18);
+  --stroke-strong: rgba(255, 179, 71, 0.34);
+  --text-primary: #fdf4ff;
+  --text-secondary: #ccb0dc;
+  --text-muted: #8b6e9e;
+  --accent: #ff4fd8;
+  --accent-rgb: 255, 79, 216;
+  --secondary: #ffb347;
+  --accent-tint: rgba(255, 79, 216, 0.2);
+  --accent-fg: #ffffff;
+  --danger: #ff4d6d;
+}
+
+[data-theme="emerald-matrix"] {
+  --bg-outer: #020b06;
+  --bg-panel: rgba(4, 20, 12, 0.74);
+  --bg-elevated: rgba(10, 36, 22, 0.8);
+  --bg-hover: rgba(16, 54, 34, 0.88);
+  --bg-card: rgba(7, 26, 16, 0.78);
+  --stroke: rgba(0, 245, 155, 0.18);
+  --stroke-strong: rgba(56, 242, 255, 0.32);
+  --text-primary: #ecfff6;
+  --text-secondary: #98ccb5;
+  --text-muted: #5c917b;
+  --accent: #00f59b;
+  --accent-rgb: 0, 245, 155;
+  --secondary: #38f2ff;
+  --accent-tint: rgba(0, 245, 155, 0.18);
+  --accent-fg: #02140c;
+  --danger: #ff5566;
+}
+
+[data-theme="crimson-eclipse"] {
+  --bg-outer: #0d0306;
+  --bg-panel: rgba(24, 7, 13, 0.74);
+  --bg-elevated: rgba(44, 14, 24, 0.82);
+  --bg-hover: rgba(64, 20, 34, 0.88);
+  --bg-card: rgba(32, 10, 18, 0.78);
+  --stroke: rgba(255, 46, 76, 0.2);
+  --stroke-strong: rgba(255, 148, 77, 0.34);
+  --text-primary: #fff3f5;
+  --text-secondary: #d4a8b1;
+  --text-muted: #926771;
+  --accent: #ff2e4c;
+  --accent-rgb: 255, 46, 76;
+  --secondary: #ff944d;
+  --accent-tint: rgba(255, 46, 76, 0.2);
+  --accent-fg: #ffffff;
+  --danger: #ff4d6d;
+}
+
+[data-theme="glacial-prism"] {
+  --bg-outer: #030912;
+  --bg-panel: rgba(8, 19, 34, 0.72);
+  --bg-elevated: rgba(16, 35, 60, 0.8);
+  --bg-hover: rgba(25, 52, 86, 0.86);
+  --bg-card: rgba(11, 26, 46, 0.76);
+  --stroke: rgba(110, 231, 255, 0.18);
+  --stroke-strong: rgba(196, 181, 253, 0.32);
+  --text-primary: #f2faff;
+  --text-secondary: #a2c4dc;
+  --text-muted: #6788a3;
+  --accent: #6ee7ff;
+  --accent-rgb: 110, 231, 255;
+  --secondary: #c4b5fd;
+  --accent-tint: rgba(110, 231, 255, 0.18);
+  --accent-fg: #04131c;
+  --danger: #ff5c8a;
+}
+
+[data-theme="golden-mirage"] {
+  --bg-outer: #0e0904;
+  --bg-panel: rgba(26, 17, 8, 0.74);
+  --bg-elevated: rgba(46, 30, 14, 0.82);
+  --bg-hover: rgba(66, 44, 20, 0.88);
+  --bg-card: rgba(34, 22, 10, 0.78);
+  --stroke: rgba(245, 185, 66, 0.18);
+  --stroke-strong: rgba(255, 123, 84, 0.34);
+  --text-primary: #fff9ee;
+  --text-secondary: #d4bf9d;
+  --text-muted: #937f5f;
+  --accent: #f5b942;
+  --accent-rgb: 245, 185, 66;
+  --secondary: #ff7b54;
+  --accent-tint: rgba(245, 185, 66, 0.2);
+  --accent-fg: #180f04;
+  --danger: #ff5c6c;
+}
+
 :root {
   --font-display: "Syne", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-body: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
