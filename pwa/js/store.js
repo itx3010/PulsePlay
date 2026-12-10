@@ -43,7 +43,9 @@ export const DEFAULT_SETTINGS = {
   eqEnabled: false,
   eqPreset: "flat",
   eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  autoplayEnabled: true
+  autoplayEnabled: true,
+  sponsorblockEnabled: true,
+  loudnessNormEnabled: false
 };
 
 function safeParse(raw, fallback) {

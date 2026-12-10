@@ -7,6 +7,7 @@ use crate::discord_rpc::{
 use crate::downloads::DownloadManager;
 use crate::lan_sync::LanSyncManager;
 use crate::lyrics::LyricsClient;
+use crate::sponsorblock::SponsorBlockClient;
 use crate::models::{
     is_valid_eq_preset, sanitize_eq_bands, History, Library, Playlist, RecentTrack, Session,
     Settings, TopResult, Track, EQ_BAND_COUNT, MAX_CROSSFADE_SEC,
@@ -67,6 +68,7 @@ pub struct AppState {
     pub spotify: Arc<SpotifyClient>,
     pub catalog: Arc<CatalogClient>,
     pub lyrics: Arc<LyricsClient>,
+    pub sponsorblock: Arc<SponsorBlockClient>,
     pub downloads: Arc<DownloadManager>,
     pub lan_sync: Arc<LanSyncManager>,
     pub discord_rpc: Arc<DiscordRpcManager>,
@@ -124,6 +126,7 @@ impl AppState {
         ));
         let catalog = Arc::new(CatalogClient::new(http.clone()));
         let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
+        let sponsorblock = Arc::new(SponsorBlockClient::new(Some(Arc::clone(&store))));
         let downloads = Arc::new(DownloadManager::new(&data_dir, Arc::clone(&store)));
         let lan_sync = Arc::new(LanSyncManager::new());
         let updater = Arc::new(UpdateManager::new(&data_dir)?);
@@ -146,6 +149,7 @@ impl AppState {
             spotify,
             catalog,
             lyrics,
+            sponsorblock,
             downloads,
             lan_sync,
             discord_rpc,
@@ -220,6 +224,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/liked/toggle", post(handle_liked_toggle))
         .route("/api/search", get(handle_search))
         .route("/api/lyrics", get(handle_lyrics))
+        .route("/api/sponsorblock", get(handle_sponsorblock))
         .route("/api/downloads", get(handle_downloads_list))
         .route("/api/downloads/pin", post(handle_downloads_pin))
         .route("/api/downloads/pin-playlist", post(handle_downloads_pin_playlist))
@@ -333,6 +338,8 @@ struct SettingsPatch {
     discord_rpc_enabled: Option<bool>,
     discord_client_id: Option<String>,
     autoplay_enabled: Option<bool>,
+    sponsorblock_enabled: Option<bool>,
+    loudness_norm_enabled: Option<bool>,
 }
 
 fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), String> {
@@ -418,6 +425,12 @@ fn apply_settings_patch(next: &mut Settings, body: SettingsPatch) -> Result<(), 
     }
     if let Some(v) = body.autoplay_enabled {
         next.autoplay_enabled = v;
+    }
+    if let Some(v) = body.sponsorblock_enabled {
+        next.sponsorblock_enabled = v;
+    }
+    if let Some(v) = body.loudness_norm_enabled {
+        next.loudness_norm_enabled = v;
     }
     Ok(())
 }
@@ -1562,6 +1575,7 @@ async fn handle_resolve(
                 "sourceType": "offline",
                 "sourceTitle": offline.source_title,
                 "durationMs": offline.duration_ms,
+                "youtubeId": offline.youtube_id,
             }));
         }
     }
@@ -1591,8 +1605,42 @@ async fn handle_resolve(
                 "sourceType": resolved.kind,
                 "sourceTitle": resolved.source_title,
                 "durationMs": resolved.duration_ms,
+                "youtubeId": resolved.youtube_id,
             }))
         }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn handle_sponsorblock(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let mut video_id = params
+        .get("videoId")
+        .or_else(|| params.get("videoID"))
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if video_id.is_empty() {
+        if let Some(track_id) = params.get("trackId").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(entry) = state.audio.get_cached(track_id) {
+                video_id = entry.youtube_id;
+            } else if let Some(offline) = state.downloads.get_stream_entry(track_id) {
+                video_id = offline.youtube_id;
+            }
+        }
+    }
+    if video_id.is_empty() {
+        return json_ok(json!({ "ok": true, "videoId": "", "segments": [] }));
+    }
+    match state.sponsorblock.get_segments(&video_id).await {
+        Ok(segments) => json_ok(json!({
+            "ok": true,
+            "videoId": video_id,
+            "segments": segments,
+        })),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -2114,10 +2162,14 @@ mod tests {
 
         let autoplay_off = SettingsPatch {
             autoplay_enabled: Some(false),
+            sponsorblock_enabled: Some(false),
+            loudness_norm_enabled: Some(true),
             ..Default::default()
         };
         apply_settings_patch(&mut settings, autoplay_off).expect("autoplay patch");
         assert!(!settings.autoplay_enabled);
+        assert!(!settings.sponsorblock_enabled);
+        assert!(settings.loudness_norm_enabled);
 
         let valid_patch = SettingsPatch {
             eq_enabled: Some(true),

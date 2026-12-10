@@ -1,4 +1,5 @@
 import { EQ_FREQUENCIES, sanitizeEqBands } from "./store.js";
+import { findActiveSkipSegment } from "./sponsorblock.js";
 
 const SEED_INVIDIOUS_MIRRORS = [
   "https://yt.chocolatemoo53.com",
@@ -437,10 +438,19 @@ export class PlaybackController {
     this._beatPhase = 0;
     this._audioCtx = null;
     this._eqFilters = [];
+    this._compressor = null;
+    this._normGain = null;
     this._eqEnabled = Boolean(store?.settings?.eqEnabled);
     this._eqBands = sanitizeEqBands(store?.settings?.eqBands);
+    this._loudnessNormEnabled = Boolean(store?.settings?.loudnessNormEnabled);
     this._autoplayProvider = null;
     this._autoplayInFlight = false;
+    this._sponsorClient = null;
+    this._onSponsorSkipped = null;
+    this._skippedSegmentIds = new Set();
+    this._undoneSegmentIds = new Set();
+    this._lastSkippedInfo = null;
+    this.state.skipSegments = [];
 
     this._bindAudioEvents();
     this._bindMediaSession();
@@ -538,6 +548,7 @@ export class PlaybackController {
     }
     this._setState(patch);
     this._updateMediaSessionPosition(forceMediaSession);
+    this._checkSponsorSkip(clampedPos, dur);
   }
 
   _startAudioTimePoll() {
@@ -750,6 +761,10 @@ export class PlaybackController {
     this._stopAudioTimePoll();
     this._resolvedDurationSec = 0;
     this._ytTrackStarted = false;
+    this._skippedSegmentIds = new Set();
+    this._undoneSegmentIds = new Set();
+    this._lastSkippedInfo = null;
+    this._setState({ skipSegments: [] });
     if (this.audio) {
       try { this.audio.pause(); } catch {}
     }
@@ -765,6 +780,7 @@ export class PlaybackController {
       if (token !== this._playToken) return;
 
       this.activeVideoId = resolved.videoId || null;
+      this._loadSponsorSegments(this.activeVideoId, token);
 
       if (resolved.mode === "audio" && resolved.url && this.audio) {
         this.activeMode = "audio";
@@ -1206,13 +1222,103 @@ export class PlaybackController {
         chain.connect(f);
         chain = f;
       }
-      chain.connect(this._audioCtx.destination);
+      if (typeof this._audioCtx.createDynamicsCompressor === "function") {
+        this._compressor = this._audioCtx.createDynamicsCompressor();
+        this._normGain = this._audioCtx.createGain();
+        this._normGain.gain.value = 1;
+        chain.connect(this._compressor);
+        this._compressor.connect(this._normGain);
+        this._normGain.connect(this._audioCtx.destination);
+      } else {
+        chain.connect(this._audioCtx.destination);
+      }
+      this._applyLoudnessNodes(true);
       return true;
     } catch {
       this._audioCtx = null;
       this._eqFilters = [];
+      this._compressor = null;
+      this._normGain = null;
       return false;
     }
+  }
+
+  _applyLoudnessNodes(immediate = false) {
+    if (!this._audioCtx || !this._compressor || !this._normGain) return;
+    const now = this._audioCtx.currentTime;
+    const on = this._loudnessNormEnabled;
+    const threshold = on ? -18 : 0;
+    const knee = on ? 16 : 0;
+    const ratio = on ? 4 : 1;
+    const makeup = on ? 1.22 : 1.0;
+    if (immediate) {
+      this._compressor.threshold.setValueAtTime(threshold, now);
+      this._compressor.knee.setValueAtTime(knee, now);
+      this._compressor.ratio.setValueAtTime(ratio, now);
+      this._compressor.attack.setValueAtTime(0.006, now);
+      this._compressor.release.setValueAtTime(0.18, now);
+      this._normGain.gain.setValueAtTime(makeup, now);
+    } else {
+      this._compressor.threshold.setTargetAtTime(threshold, now, 0.03);
+      this._compressor.knee.setTargetAtTime(knee, now, 0.03);
+      this._compressor.ratio.setTargetAtTime(ratio, now, 0.03);
+      this._compressor.attack.setTargetAtTime(0.006, now, 0.03);
+      this._compressor.release.setTargetAtTime(0.18, now, 0.03);
+      this._normGain.gain.setTargetAtTime(makeup, now, 0.03);
+    }
+  }
+
+  applyLoudnessNormalization(enabled) {
+    this._loudnessNormEnabled = Boolean(enabled);
+    if (this._loudnessNormEnabled) {
+      this._ensureEqGraph();
+    }
+    this._applyLoudnessNodes(false);
+  }
+
+  setSponsorBlockClient(client, onSkipped = null) {
+    this._sponsorClient = client || null;
+    this._onSponsorSkipped = typeof onSkipped === "function" ? onSkipped : null;
+  }
+
+  async _loadSponsorSegments(videoId, token) {
+    if (!videoId || !this._sponsorClient || this.store?.settings?.sponsorblockEnabled === false) {
+      return;
+    }
+    try {
+      const segs = await this._sponsorClient.getSegments(videoId);
+      if (token !== this._playToken) return;
+      this._setState({ skipSegments: Array.isArray(segs) ? segs : [] });
+    } catch {}
+  }
+
+  _checkSponsorSkip(posSec, durSec) {
+    if (this.store?.settings?.sponsorblockEnabled === false) return;
+    const segs = this.state.skipSegments;
+    if (!Array.isArray(segs) || segs.length === 0) return;
+    const ignored = new Set([...this._skippedSegmentIds, ...this._undoneSegmentIds]);
+    const active = findActiveSkipSegment(segs, posSec, ignored);
+    if (!active) return;
+    this._skippedSegmentIds.add(active.uuid);
+    this._lastSkippedInfo = { segment: active, fromSec: posSec };
+    if (durSec > 0 && active.endSec >= durSec - 1.2) {
+      this.next();
+    } else {
+      const target = durSec > 0 ? Math.min(durSec - 0.25, active.endSec) : active.endSec;
+      this.seek(target);
+    }
+    if (this._onSponsorSkipped) {
+      try { this._onSponsorSkipped(this._lastSkippedInfo); } catch {}
+    }
+  }
+
+  undoLastSkip() {
+    const info = this._lastSkippedInfo;
+    if (!info || !info.segment) return false;
+    this._undoneSegmentIds.add(info.segment.uuid);
+    this._lastSkippedInfo = null;
+    this.seek(Math.max(0, info.fromSec - 0.2));
+    return true;
   }
 
   applyEq(enabled, bands) {

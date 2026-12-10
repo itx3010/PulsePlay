@@ -7,6 +7,11 @@ import { fileURLToPath } from "node:url";
 import { PulseStore, EQ_PRESETS, sanitizeEqBands, sanitizeEqPreset } from "../js/store.js";
 import { parseLrc, findActiveLyricIndex } from "../js/lyrics.js";
 import {
+  normalizeSponsorSegments,
+  findActiveSkipSegment,
+  SponsorBlockClient
+} from "../js/sponsorblock.js";
+import {
   PULSE_THEMES,
   LIVE_THEMES,
   STATIC_THEMES,
@@ -682,4 +687,79 @@ test("Endless Radio dedupes related tracks and continues playback when queue end
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(controller.state.queue.length, 2);
   assert.equal(controller.state.isPlaying, false);
+});
+
+test("SponsorBlock client normalizes segments, auto-skips with undo, and loudness setting persists", async () => {
+  const payload = [
+    {
+      videoID: "dQw4w9WgXcQ",
+      segments: [
+        { UUID: "s-outro", category: "outro", actionType: "skip", segment: [170, 180] },
+        { UUID: "s-intro", category: "music_offtopic", actionType: "skip", segment: [0, 12] },
+        { UUID: "s-overlap", category: "intro", actionType: "skip", segment: [11.9, 15] },
+        { UUID: "s-sponsor", category: "sponsor", actionType: "skip", segment: [40, 55] },
+        { UUID: "s-mute", category: "sponsor", actionType: "mute", segment: [60, 70] }
+      ]
+    }
+  ];
+  const segs = normalizeSponsorSegments(payload, "dQw4w9WgXcQ");
+  assert.equal(segs.length, 3);
+  assert.equal(segs[0].startSec, 0);
+  assert.equal(segs[0].endSec, 15);
+  assert.equal(findActiveSkipSegment(segs, 5, new Set())?.uuid, "s-intro");
+  assert.equal(findActiveSkipSegment(segs, 5, new Set(["s-intro"])), null);
+
+  let fetchCount = 0;
+  const sbClient = new SponsorBlockClient(async () => {
+    fetchCount += 1;
+    return { ok: true, status: 200, json: async () => payload };
+  });
+  const first = await sbClient.getSegments("dQw4w9WgXcQ");
+  const second = await sbClient.getSegments("dQw4w9WgXcQ");
+  assert.equal(first.length, 3);
+  assert.equal(second.length, 3);
+  assert.equal(fetchCount, 1);
+
+  const store = new PulseStore(makeMemoryStorage());
+  assert.equal(store.settings.sponsorblockEnabled, true);
+  assert.equal(store.settings.loudnessNormEnabled, false);
+  store.updateSettings({ loudnessNormEnabled: true });
+  assert.equal(store.settings.loudnessNormEnabled, true);
+
+  const mockAudio = makeMockAudio();
+  mockAudio.play = () => {
+    mockAudio.paused = false;
+    return Promise.resolve();
+  };
+  const resolver = {
+    prefetchTracks() {},
+    async resolveTrack() {
+      return { mode: "audio", videoId: "dQw4w9WgXcQ", url: "https://example.com/song.m4a", bitrateKbps: 128, durationSec: 180 };
+    }
+  };
+  const controller = new PlaybackController(store, resolver, mockAudio);
+  const skippedEvents = [];
+  controller.setSponsorBlockClient(sbClient, (info) => skippedEvents.push(info));
+  controller.applyLoudnessNormalization(true);
+  assert.equal(controller._loudnessNormEnabled, true);
+
+  const track = { id: "dz_sb_1", title: "Music Video", artist: "Artist", durationMs: 180000 };
+  await controller.playTrack(track, [track]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(controller.state.skipSegments.length, 3);
+  assert.equal(mockAudio.currentTime, 15);
+  assert.equal(skippedEvents.length, 1);
+
+  mockAudio.currentTime = 42;
+  mockAudio.duration = 180;
+  mockAudio.dispatch("timeupdate");
+  assert.equal(mockAudio.currentTime, 55);
+  assert.equal(skippedEvents.length, 2);
+
+  assert.equal(controller.undoLastSkip(), true);
+  assert.ok(mockAudio.currentTime < 42.1);
+  mockAudio.currentTime = 44;
+  mockAudio.dispatch("timeupdate");
+  assert.equal(mockAudio.currentTime, 44);
+  controller.pause();
 });

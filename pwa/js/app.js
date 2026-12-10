@@ -19,10 +19,12 @@ import {
 } from "./spotify.js";
 import { StandaloneAudioResolver, PlaybackController } from "./audio.js";
 import { LyricsClient, findActiveLyricIndex } from "./lyrics.js";
+import { SponsorBlockClient } from "./sponsorblock.js";
 
 const store = new PulseStore();
 const catalog = new DeezerCatalogClient();
 const lyricsClient = new LyricsClient();
+const sponsorBlockClient = new SponsorBlockClient();
 const resolver = new StandaloneAudioResolver(store);
 const playback = new PlaybackController(store, resolver);
 const backdrop = new LiveBackdropRenderer(document.getElementById("live-canvas"));
@@ -172,12 +174,56 @@ function fmtDurationMs(ms) {
 }
 
 let toastTimer = null;
-function showToast(msg, isError = false) {
-  dom.toast.textContent = msg;
+function showToast(msg, isError = false, action = null) {
+  dom.toast.textContent = "";
+  dom.toast.append(document.createTextNode(msg));
+  if (action && action.label && typeof action.onClick === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo-btn";
+    btn.textContent = action.label;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      action.onClick();
+      dom.toast.classList.add("hidden");
+    });
+    dom.toast.append(btn);
+  }
   dom.toast.classList.toggle("error", Boolean(isError));
   dom.toast.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => dom.toast.classList.add("hidden"), 2600);
+  toastTimer = setTimeout(() => dom.toast.classList.add("hidden"), action ? 5200 : 2600);
+}
+
+playback.setSponsorBlockClient(sponsorBlockClient, ({ segment }) => {
+  showToast(`Skipped ${segment.label}`, false, {
+    label: "Undo",
+    onClick: () => playback.undoLastSkip()
+  });
+});
+
+function renderPwaSkipMarkers(ps) {
+  if (!dom.npWaveform) return;
+  let layer = dom.npWaveform.querySelector(".sb-markers-layer");
+  const segs = Array.isArray(ps.skipSegments) ? ps.skipSegments : [];
+  const dur = Number(ps.durationSec) || 0;
+  if (segs.length === 0 || dur <= 0 || store.settings.sponsorblockEnabled === false) {
+    if (layer) layer.remove();
+    return;
+  }
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "sb-markers-layer";
+    dom.npWaveform.appendChild(layer);
+  }
+  layer.innerHTML = segs
+    .map((s) => {
+      const left = Math.max(0, Math.min(100, (s.startSec / dur) * 100));
+      const width = Math.max(1.2, Math.min(100 - left, ((s.endSec - s.startSec) / dur) * 100));
+      const cls = s.category === "music_offtopic" ? "sb-marker-band" : "sb-marker-band promo";
+      return `<span class="${cls}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;"></span>`;
+    })
+    .join("");
 }
 
 function applyTheme() {
@@ -692,6 +738,20 @@ function renderThemes() {
       </div>
       <div class="setting-row">
         <div>
+          <strong>SponsorBlock Auto-Skip</strong>
+          <span>Skip non-music intros, outros &amp; sponsor segments with Undo</span>
+        </div>
+        <button type="button" class="toggle ${store.settings.sponsorblockEnabled !== false ? "on" : ""}" id="toggle-sponsorblock" aria-label="Toggle SponsorBlock auto-skip"></button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>Volume Normalization</strong>
+          <span>Level quiet and loud tracks smoothly with Web Audio</span>
+        </div>
+        <button type="button" class="toggle ${store.settings.loudnessNormEnabled ? "on" : ""}" id="toggle-loudness" aria-label="Toggle volume normalization"></button>
+      </div>
+      <div class="setting-row">
+        <div>
           <strong>Live Backdrop Motion</strong>
           <span>Pause animated themes to save iPhone battery</span>
         </div>
@@ -958,7 +1018,7 @@ function updateWaveformVisual(displayPos, dur) {
   dom.miniProgressFill.style.width = `${progress.toFixed(2)}%`;
   dom.npTimeCur.textContent = fmtTime(displayPos);
   dom.npTimeDur.textContent = fmtTime(dur);
-  const bars = dom.npWaveform.children;
+  const bars = dom.npWaveform.querySelectorAll(".wf-bar");
   const filledCount = Math.round((progress / 100) * bars.length);
   for (let i = 0; i < bars.length; i++) {
     bars[i].classList.toggle("filled", i < filledCount);
@@ -1030,6 +1090,7 @@ function renderPlaybackUi(ps, kind = "state") {
       .join("");
   }
   updateWaveformVisual(displayPos, ps.durationSec);
+  renderPwaSkipMarkers(ps);
 
   renderBeatFrame(ps);
   if (state.nowPlayingOpen) {
@@ -1884,6 +1945,22 @@ dom.mainScroll.addEventListener("click", (e) => {
     store.updateSettings({ autoplayEnabled: next });
     renderThemes();
     showToast(next ? "Endless Radio enabled" : "Endless Radio paused");
+    return;
+  }
+  if (e.target.closest("#toggle-sponsorblock")) {
+    const next = store.settings.sponsorblockEnabled === false;
+    store.updateSettings({ sponsorblockEnabled: next });
+    renderThemes();
+    renderPwaSkipMarkers(playback.state);
+    showToast(next ? "SponsorBlock auto-skip enabled" : "SponsorBlock auto-skip paused");
+    return;
+  }
+  if (e.target.closest("#toggle-loudness")) {
+    const next = !store.settings.loudnessNormEnabled;
+    store.updateSettings({ loudnessNormEnabled: next });
+    playback.applyLoudnessNormalization(next);
+    renderThemes();
+    showToast(next ? "Volume normalization enabled" : "Volume normalization off");
     return;
   }
   if (e.target.closest("#toggle-motion")) {
