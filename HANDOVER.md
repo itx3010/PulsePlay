@@ -77,11 +77,43 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
    main thread. Clearing `hidden_in_tray` immediately lets the 150ms `on_tick` timer observe
    `IsIconic(app) != 0` before GPUI processes `SW_RESTORE` and immediately re-hide the window.
    Keep the `restoring_until` grace window (`800ms`, cleared as soon as `IsIconic(app) == 0`).
+8. **Swift `[Character]` treats `\r\n` as a single extended grapheme cluster** — In
+   `ios/PulsePlay/Services/SpotifyImporter.swift`, `switch ch` over `Array(content)` did not match
+   `case "\r":` or `case "\n":` on CRLF Exportify CSVs, collapsing all lines into one row. Always
+   match `case "\r\n", "\r", "\n":` when scanning Swift `Character`s for line endings.
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-10** — Multi-platform reliability, Windows Desktop CI, and unit test hardening (PRs
+  #9–#13):
+  - **PR #9** (`chore/docs-and-desktop-ci`): updated `README.md` for native GPUI + Rodio desktop and
+    added `.github/workflows/desktop-windows.yml` (`Windows Desktop CI` `test-and-build` green on
+    `windows-latest` MSVC).
+  - **PR #10 & PR #11** (`pwa/`): fixed silent WAV unlock premature `playing`/`ended` track-0 skip,
+    stream cache eviction on `<audio>` error, YouTube iframe settlement + stale-token cancellation,
+    `createTimeoutSignal` Safari < 16.4 fallback, navigation-only offline fallback in `pwa/sw.js`,
+    offline empty `homeError` surfacing (`isHomeFeedEmpty`), tagged `PulseStore` notifications
+    preserving playlist scroll/filter across `recordPlay()`, and non-numeric `btnNpArtist` name
+    lookup fallback (`resolveArtistNavigationTarget`). Verified `node --test pwa/tests/pwa.test.mjs`
+    (12/12 passed).
+  - **PR #13** (`android/`): synchronized `PlaybackController` connect with a `Mutex`, evicted
+    broken cached streams on `onPlayerError` with loop-safe `previewUrl` fallback, replaced
+    non-atomic `failed` counter in `SpotifyImporter` with `AtomicInteger`, moved CSV/GDPR file
+    import off Main onto `Dispatchers.IO`, serialized `PulseStore` read-modify-write inside
+    `writeMutex`, surfaced offline `homeError` + stale detail-route guards in `PulseViewModel`, and
+    added `ReliabilityFixesTest.kt`. Verified `./gradlew testDebugUnitTest assembleRelease
+    assembleDebug` (17/17 unit tests + APK builds green on CI).
+  - **PR #12** (`ios/`): observed `AVPlayerItem.status == .failed` and
+    `.AVPlayerItemFailedToPlayToEndTime` with `YouTubeAudioResolver` cache eviction + loop-safe
+    `previewUrl` fallback, cleaned up `timeObserver`/observers in `deinit`, gated 30Hz beat `Timer`
+    on `isPlaying`, guarded `seekTo` when `durationMs <= 0`, moved CSV/JSON export import off
+    `@MainActor`, switched track-list `ForEach` loops to index-qualified IDs, fixed `SearchView`
+    quick-seed debounce race and `DetailViews` `dismiss()`-before-delete ordering, fixed Swift
+    `\r\n` grapheme cluster CSV parsing in `SpotifyImporter.parseCsvRows`, and added 4 XCTests.
+    Verified macOS CI `build-ipa` + `unit-tests` (14/14 XCTests green).
 
 - **2026-12-10** — GPUI Phase 5 visual parity & tray restore race fix: added adaptive album-art
   accent extraction (`extract_album_accent` + `CoverCache::accent_for` in `src/ui/covers.rs`,
