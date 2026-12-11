@@ -320,7 +320,7 @@ async fn handle_state(State(state): State<Arc<AppState>>) -> Response {
     let settings: Settings = state.store.read("settings.json");
     let library: Library = state.store.read("library.json");
     let session: Session = state.store.read("session.json");
-    let yt = state.audio.check_yt_dlp().await;
+    let yt = state.audio.cached_yt_dlp_status();
     let (offline_ids, offline_bytes) = state.downloads.offline_ids_and_bytes();
     let offline_count = offline_ids.len();
     json_ok(json!({
@@ -1669,6 +1669,7 @@ async fn handle_resolve(
         }
     }
     if body.force_refresh {
+        state.audio.invalidate_innertube_session();
         if !body.youtube_id.is_empty() {
             state.audio.mark_innertube_failed(&body.youtube_id);
         }
@@ -1909,6 +1910,7 @@ async fn handle_stream(
         .unwrap_or(false);
 
     if force_refresh {
+        state.audio.invalidate_innertube_session();
         if !q_yt_id.is_empty() {
             state.audio.mark_innertube_failed(&q_yt_id);
         }
@@ -2004,6 +2006,7 @@ async fn handle_stream(
     if matches!(upstream.status().as_u16(), 400 | 403 | 404 | 410) || initial_ct_invalid {
         let stale_url = entry.url.clone();
         drop(upstream);
+        state.audio.invalidate_innertube_session();
         if !entry.youtube_id.is_empty() {
             state.audio.mark_innertube_failed(&entry.youtube_id);
         }
@@ -2018,7 +2021,12 @@ async fn handle_stream(
         } else {
             entry.artist.clone()
         };
-        if q_yt_id.is_empty() && (!retry_artist.is_empty() || !retry_title.is_empty()) {
+        let retry_yt_id = if !q_yt_id.is_empty() {
+            q_yt_id
+        } else {
+            entry.youtube_id.clone()
+        };
+        if retry_yt_id.is_empty() && (!retry_artist.is_empty() || !retry_title.is_empty()) {
             state.audio.invalidate_yt_map(&retry_artist, &retry_title);
         }
 
@@ -2028,7 +2036,7 @@ async fn handle_stream(
                 id: track_id.clone(),
                 title: retry_title,
                 artist: retry_artist,
-                youtube_id: q_yt_id,
+                youtube_id: retry_yt_id,
             })
             .await
         {

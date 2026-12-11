@@ -91,7 +91,7 @@ fn main() {
             };
             let audio_warm = Arc::clone(&state.audio);
             tokio::spawn(async move {
-                let _ = audio_warm.check_yt_dlp().await;
+                tokio::join!(audio_warm.warm_innertube_session(), audio_warm.check_yt_dlp());
             });
 
             let router = server::build_router(state);
@@ -173,7 +173,7 @@ fn run_webview_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleI
 
     let audio_warm = Arc::clone(&state.audio);
     rt.spawn(async move {
-        let _ = audio_warm.check_yt_dlp().await;
+        tokio::join!(audio_warm.warm_innertube_session(), audio_warm.check_yt_dlp());
     });
     spawn_update_watcher(&rt, Arc::clone(&state.updater));
 
@@ -250,7 +250,7 @@ fn run_gpui_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInst
 
     let audio_warm = Arc::clone(&state.audio);
     rt.spawn(async move {
-        let _ = audio_warm.check_yt_dlp().await;
+        tokio::join!(audio_warm.warm_innertube_session(), audio_warm.check_yt_dlp());
     });
     spawn_update_watcher(&rt, Arc::clone(&state.updater));
 
@@ -310,7 +310,7 @@ fn run_web_desktop(root_dir: PathBuf, port: u16, single_guard: tray::SingleInsta
             };
             let audio_warm = Arc::clone(&state.audio);
             tokio::spawn(async move {
-                let _ = audio_warm.check_yt_dlp().await;
+                tokio::join!(audio_warm.warm_innertube_session(), audio_warm.check_yt_dlp());
             });
 
             let router = server::build_router(state);

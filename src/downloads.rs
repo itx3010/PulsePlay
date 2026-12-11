@@ -291,7 +291,9 @@ impl DownloadManager {
                 .await
                 .map_err(|e| format!("Failed copying local audio: {e}"))?
         } else {
-            let mut req = stream_http.get(&entry.url);
+            let mut req = stream_http
+                .get(&entry.url)
+                .header(reqwest::header::RANGE, "bytes=0-");
             for (k, v) in &entry.http_headers {
                 if matches!(
                     k.to_ascii_lowercase().as_str(),

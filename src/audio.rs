@@ -28,6 +28,8 @@ const DEFAULT_STREAM_TTL_MS: u64 = 3 * 60 * 60 * 1000;
 const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(5);
 const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(25);
 const INNERTUBE_PLAYER_TIMEOUT: Duration = Duration::from_secs(4);
+const INNERTUBE_SESSION_TIMEOUT: Duration = Duration::from_secs(4);
+const INNERTUBE_SESSION_TTL: Duration = Duration::from_secs(25 * 60);
 const INNERTUBE_FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_INNERTUBE_FAILED_IDS: usize = 512;
 const MIN_PREFERRED_FULL_TRACK_MS: u64 = 45_000;
@@ -36,49 +38,15 @@ const YTDLP_EXTRACTOR_PROFILES: &[&str] = &[
     "youtube:player_client=android,web_safari;skip=hls,dash,translated_subs",
 ];
 
-struct InnerTubeClientProfile {
-    client_name: &'static str,
-    client_version: &'static str,
-    device_make: Option<&'static str>,
-    device_model: Option<&'static str>,
-    os_name: &'static str,
-    os_version: &'static str,
-    android_sdk_version: Option<u32>,
-    user_agent: &'static str,
-}
-
-const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
-    InnerTubeClientProfile {
-        client_name: "ANDROID",
-        client_version: "20.10.38",
-        device_make: None,
-        device_model: None,
-        os_name: "Android",
-        os_version: "14",
-        android_sdk_version: Some(34),
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-    },
-    InnerTubeClientProfile {
-        client_name: "ANDROID_VR",
-        client_version: "1.60.19",
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: "Android",
-        os_version: "12L",
-        android_sdk_version: Some(32),
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    },
-    InnerTubeClientProfile {
-        client_name: "IOS",
-        client_version: "20.10.4",
-        device_make: Some("Apple"),
-        device_model: Some("iPhone16,2"),
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        android_sdk_version: None,
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-    },
-];
+const VISIONOS_CLIENT_NAME: &str = "VISIONOS";
+const VISIONOS_CLIENT_NAME_ID: &str = "101";
+const VISIONOS_CLIENT_VERSION: &str = "1.02";
+const VISIONOS_DEVICE_MAKE: &str = "Apple";
+const VISIONOS_DEVICE_MODEL: &str = "RealityDevice17,1";
+const VISIONOS_OS_NAME: &str = "visionOS";
+const VISIONOS_OS_VERSION: &str = "26.5.23O471";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const YOUTUBE_BASE_COOKIES: &str = "PREF=hl=en&tz=UTC; SOCS=CAI";
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -337,6 +305,13 @@ struct CachedYtDlp {
     checked_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct InnerTubeSession {
+    visitor_data: String,
+    cookie_header: String,
+    fetched_at: Instant,
+}
+
 pub struct AudioResolver {
     http: Client,
     store: Option<Arc<JsonStore>>,
@@ -346,6 +321,8 @@ pub struct AudioResolver {
     yt_map: RwLock<HashMap<String, YtMapEntry>>,
     local_index: RwLock<Vec<LocalAudioItem>>,
     innertube_failed_ids: RwLock<HashMap<String, Instant>>,
+    innertube_session: RwLock<Option<InnerTubeSession>>,
+    innertube_session_lock: Mutex<()>,
     inflight: Arc<StdMutex<InflightMap>>,
     prefetching: Arc<StdMutex<HashSet<String>>>,
     prefetch_lock: Arc<Mutex<()>>,
@@ -404,6 +381,8 @@ impl AudioResolver {
             yt_map: RwLock::new(yt_map),
             local_index: RwLock::new(Vec::new()),
             innertube_failed_ids: RwLock::new(HashMap::new()),
+            innertube_session: RwLock::new(None),
+            innertube_session_lock: Mutex::new(()),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             prefetching: Arc::new(StdMutex::new(HashSet::new())),
             prefetch_lock: Arc::new(Mutex::new(())),
@@ -499,6 +478,38 @@ impl AudioResolver {
 
     pub async fn check_yt_dlp(&self) -> YtDlpStatus {
         self.check_yt_dlp_inner().await.0
+    }
+
+    pub fn cached_yt_dlp_status(&self) -> YtDlpStatus {
+        if let Ok(guard) = self.yt_dlp_status.try_lock() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.status.clone();
+            }
+        }
+        if let Ok(guard) = self.resolved_program.read() {
+            if guard.is_some() {
+                return YtDlpStatus {
+                    available: true,
+                    version: String::new(),
+                    bundled: bundled_deps::has_bundled_yt_dlp(),
+                };
+            }
+        }
+        let has_bundled = bundled_deps::has_bundled_yt_dlp();
+        let has_extracted = self
+            .store
+            .as_deref()
+            .map(|s| s.data_dir().join("bin").join(bundled_deps::YTDLP_BINARY_NAME).is_file())
+            .unwrap_or(false);
+        let has_sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(bundled_deps::YTDLP_BINARY_NAME).is_file()))
+            .unwrap_or(false);
+        YtDlpStatus {
+            available: has_bundled || has_extracted || has_sibling,
+            version: String::new(),
+            bundled: has_bundled || has_extracted,
+        }
     }
 
     pub fn local_track_count(&self) -> usize {
@@ -700,32 +711,100 @@ impl AudioResolver {
             .is_some_and(|ts| ts.elapsed() < INNERTUBE_FAILURE_TTL)
     }
 
+    pub fn invalidate_innertube_session(&self) {
+        if let Ok(mut guard) = self.innertube_session.write() {
+            *guard = None;
+        }
+    }
+
+    pub async fn warm_innertube_session(&self) {
+        let _ = self.get_innertube_session(false).await;
+    }
+
+    async fn fetch_fresh_innertube_session(&self) -> Option<InnerTubeSession> {
+        let resp = tokio::time::timeout(
+            INNERTUBE_SESSION_TIMEOUT,
+            self.http
+                .get("https://www.youtube.com/sw.js_data")
+                .header("User-Agent", VISIONOS_USER_AGENT)
+                .header("Cookie", YOUTUBE_BASE_COOKIES)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let cookie_header = build_innertube_cookie_header(resp.headers());
+        let raw = tokio::time::timeout(INNERTUBE_SESSION_TIMEOUT, resp.text())
+            .await
+            .ok()?
+            .ok()?;
+        let visitor_data = parse_sw_js_data_visitor_id(&raw)?;
+        Some(InnerTubeSession {
+            visitor_data,
+            cookie_header,
+            fetched_at: Instant::now(),
+        })
+    }
+
+    async fn get_innertube_session(&self, force_refresh: bool) -> Option<InnerTubeSession> {
+        if !force_refresh {
+            if let Ok(guard) = self.innertube_session.read() {
+                if let Some(ref s) = *guard {
+                    if s.fetched_at.elapsed() < INNERTUBE_SESSION_TTL {
+                        return Some(s.clone());
+                    }
+                }
+            }
+        }
+        let _refresh_guard = self.innertube_session_lock.lock().await;
+        if !force_refresh {
+            if let Ok(guard) = self.innertube_session.read() {
+                if let Some(ref s) = *guard {
+                    if s.fetched_at.elapsed() < INNERTUBE_SESSION_TTL {
+                        return Some(s.clone());
+                    }
+                }
+            }
+        }
+        let fresh = self.fetch_fresh_innertube_session().await?;
+        if let Ok(mut guard) = self.innertube_session.write() {
+            *guard = Some(fresh.clone());
+        }
+        Some(fresh)
+    }
+
     async fn extract_with_innertube(&self, video_id: &str) -> Option<ExtractedItem> {
         if !is_valid_youtube_id(video_id) || self.is_innertube_failed(video_id) {
             return None;
         }
-        for profile in INNERTUBE_PROFILES {
-            let mut client = serde_json::Map::new();
-            client.insert("clientName".to_string(), json!(profile.client_name));
-            client.insert("clientVersion".to_string(), json!(profile.client_version));
-            if let Some(make) = profile.device_make {
-                client.insert("deviceMake".to_string(), json!(make));
-            }
-            if let Some(model) = profile.device_model {
-                client.insert("deviceModel".to_string(), json!(model));
-            }
-            client.insert("osName".to_string(), json!(profile.os_name));
-            client.insert("osVersion".to_string(), json!(profile.os_version));
-            if let Some(sdk) = profile.android_sdk_version {
-                client.insert("androidSdkVersion".to_string(), json!(sdk));
-            }
-            client.insert("hl".to_string(), json!("en"));
-            client.insert("gl".to_string(), json!("US"));
-
+        for attempt in 0..2 {
+            let Some(session) = self.get_innertube_session(attempt > 0).await else {
+                return None;
+            };
             let body = json!({
-                "videoId": video_id,
                 "context": {
-                    "client": Value::Object(client)
+                    "client": {
+                        "clientName": VISIONOS_CLIENT_NAME,
+                        "clientVersion": VISIONOS_CLIENT_VERSION,
+                        "deviceMake": VISIONOS_DEVICE_MAKE,
+                        "deviceModel": VISIONOS_DEVICE_MODEL,
+                        "userAgent": VISIONOS_USER_AGENT,
+                        "osName": VISIONOS_OS_NAME,
+                        "osVersion": VISIONOS_OS_VERSION,
+                        "hl": "en",
+                        "timeZone": "UTC",
+                        "utcOffsetMinutes": 0,
+                        "visitorData": session.visitor_data
+                    }
+                },
+                "videoId": video_id,
+                "playbackContext": {
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS"
+                    }
                 },
                 "contentCheckOk": true,
                 "racyCheckOk": true
@@ -736,27 +815,41 @@ impl AudioResolver {
                 self.http
                     .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                     .header("Content-Type", "application/json")
-                    .header("User-Agent", profile.user_agent)
+                    .header("User-Agent", VISIONOS_USER_AGENT)
+                    .header("X-Youtube-Client-Name", VISIONOS_CLIENT_NAME_ID)
+                    .header("X-Youtube-Client-Version", VISIONOS_CLIENT_VERSION)
+                    .header("Origin", "https://www.youtube.com")
+                    .header("X-Goog-Visitor-Id", &session.visitor_data)
+                    .header("Cookie", &session.cookie_header)
                     .json(&body)
                     .send(),
             )
             .await
             {
                 Ok(Ok(r)) if r.status().is_success() => r,
-                _ => continue,
+                _ => return None,
             };
 
             let Ok(Ok(payload)) =
                 tokio::time::timeout(INNERTUBE_PLAYER_TIMEOUT, resp.json::<Value>()).await
             else {
-                continue;
+                return None;
             };
 
             if let Some(item) =
-                parse_innertube_player_response(video_id, &payload, profile.user_agent)
+                parse_innertube_player_response(video_id, &payload, VISIONOS_USER_AGENT)
             {
                 return Some(item);
             }
+
+            let status = payload
+                .pointer("/playabilityStatus/status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status == "OK" {
+                return None;
+            }
+            self.invalidate_innertube_session();
         }
         None
     }
@@ -1387,6 +1480,32 @@ fn parse_u64_field(val: Option<&Value>) -> Option<u64> {
         .map(|x| x.round() as u64)
 }
 
+fn parse_sw_js_data_visitor_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let body = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
+    let json: Value = serde_json::from_str(body).ok()?;
+    let vd = json
+        .pointer("/0/2/0/0/13")
+        .and_then(Value::as_str)?
+        .trim();
+    if vd.len() < 16 {
+        return None;
+    }
+    Some(vd.to_string())
+}
+
+fn build_innertube_cookie_header(headers: &reqwest::header::HeaderMap) -> String {
+    let mut parts: Vec<String> = vec!["PREF=hl=en&tz=UTC".to_string(), "SOCS=CAI".to_string()];
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(raw) = val.to_str() {
+            if let Some(pair) = raw.split(';').next().map(str::trim).filter(|s| s.contains('=')) {
+                parts.push(pair.to_string());
+            }
+        }
+    }
+    parts.join("; ")
+}
+
 fn ext_from_innertube_mime(mime_lower: &str) -> &'static str {
     if mime_lower.starts_with("audio/webm") {
         "webm"
@@ -1502,10 +1621,13 @@ fn parse_innertube_player_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_playable_direct_stream_url, normalize_stream_content_type,
-        parse_innertube_player_response, pick_best_extracted_item, AudioResolver, ExtractedItem,
-        ResolveInput, INNERTUBE_PROFILES, YTDLP_EXTRACTOR_PROFILES, YTDLP_VERSION_TIMEOUT,
+        build_innertube_cookie_header, is_playable_direct_stream_url,
+        normalize_stream_content_type, parse_innertube_player_response,
+        parse_sw_js_data_visitor_id, pick_best_extracted_item, AudioResolver, ExtractedItem,
+        ResolveInput, VISIONOS_CLIENT_NAME, VISIONOS_CLIENT_NAME_ID, VISIONOS_CLIENT_VERSION,
+        VISIONOS_USER_AGENT, YTDLP_EXTRACTOR_PROFILES, YTDLP_VERSION_TIMEOUT,
     };
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::watch;
@@ -1610,11 +1732,27 @@ mod tests {
     }
 
     #[test]
-    fn test_innertube_profiles_order_and_response_parsing() {
-        assert_eq!(INNERTUBE_PROFILES.len(), 3);
-        assert_eq!(INNERTUBE_PROFILES[0].client_name, "ANDROID");
-        assert_eq!(INNERTUBE_PROFILES[1].client_name, "ANDROID_VR");
-        assert_eq!(INNERTUBE_PROFILES[2].client_name, "IOS");
+    fn test_innertube_visionos_config_and_response_parsing() {
+        assert_eq!(VISIONOS_CLIENT_NAME, "VISIONOS");
+        assert_eq!(VISIONOS_CLIENT_NAME_ID, "101");
+        assert_eq!(VISIONOS_CLIENT_VERSION, "1.02");
+        assert!(VISIONOS_USER_AGENT.contains("Safari"));
+
+        let sw_raw = ")]}'\n[[null,null,[[[null,null,null,null,null,null,null,null,null,null,null,null,null,\"CgtDLWFoZjI4RHNTWSjy1e_YBjIKCgJKTxIEGgAgIw\"]]]]]";
+        assert_eq!(
+            parse_sw_js_data_visitor_id(sw_raw),
+            Some("CgtDLWFoZjI4RHNTWSjy1e_YBjIKCgJKTxIEGgAgIw".to_string())
+        );
+        assert_eq!(parse_sw_js_data_visitor_id(")]}'\n[[null,null,[[[]]]]]"), None);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.append(SET_COOKIE, HeaderValue::from_static("YSC=abc123; Path=/; HttpOnly"));
+        hdrs.append(SET_COOKIE, HeaderValue::from_static("GPS=1; Path=/"));
+        let cookie = build_innertube_cookie_header(&hdrs);
+        assert!(cookie.contains("PREF=hl=en&tz=UTC"));
+        assert!(cookie.contains("SOCS=CAI"));
+        assert!(cookie.contains("YSC=abc123"));
+        assert!(cookie.contains("GPS=1"));
 
         let payload = json!({
             "playabilityStatus": { "status": "OK" },
@@ -1654,13 +1792,12 @@ mod tests {
             }
         });
 
-        let ua = INNERTUBE_PROFILES[0].user_agent;
-        let parsed =
-            parse_innertube_player_response("dQw4w9WgXcQ", &payload, ua).expect("parsed stream");
+        let parsed = parse_innertube_player_response("dQw4w9WgXcQ", &payload, VISIONOS_USER_AGENT)
+            .expect("parsed stream");
         assert_eq!(parsed.youtube_id, "dQw4w9WgXcQ");
         assert_eq!(parsed.ext, "m4a");
         assert_eq!(parsed.duration_ms, 213_000);
-        assert_eq!(parsed.user_agent, ua);
+        assert_eq!(parsed.user_agent, VISIONOS_USER_AGENT);
         assert_eq!(parsed.source_title, "Rick Astley - Never Gonna Give You Up");
         assert!(parsed.url.contains("itag=140"));
     }

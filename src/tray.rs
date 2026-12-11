@@ -1568,7 +1568,6 @@ mod imp {
             if !self.shutting_down.load(Ordering::SeqCst) {
                 let app = self.app_hwnd.get();
                 if !app.is_null() && IsWindow(app) != 0 {
-                    ShowWindowAsync(app, SW_SHOW);
                     PostMessageW(app, WM_CLOSE, 0, 0);
                 }
             }
