@@ -107,11 +107,33 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
     `ANDROID_KEY_PASSWORD`; cert SHA-256 `A4:3E:59:A3:A0:46:7F:0C:FB:B3:B4:97:BF:74:F6:5F:B3:17:92:B8:53:03:27:D9:48:28:23:21:E6:75:84:5D`),
     enforced fail-closed by `PULSEPLAY_REQUIRE_RELEASE_SIGNING=true` in
     `android/app/build.gradle.kts` and `.github/workflows/android-apk.yml`.
+11. **Never force `android_vr` ahead of `yt-dlp`'s default YouTube client** — Overriding
+    `youtube:player_client=android_vr,android,tv_embedded,web` triggers YouTube's
+    `LOGIN_REQUIRED` bot-check on Profile 1 and forces every track into Profile 2's 360p MP4
+    video fallback (`itag=18`, 5–8× larger) or `ytsearch3` retries. Keep
+    `youtube:skip=hls,dash,translated_subs` as `YTDLP_EXTRACTOR_PROFILES[0]` so `yt-dlp` uses its
+    built-in default client chain and resolves audio-only `m4a` (`itag=140`, `HTTP 206 audio/mp4`)
+    on the first invocation.
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-11** — Desktop Fast & Reliable Stream Playback (`fix/desktop-fast-reliable-playback`):
+  - Restored `youtube:skip=hls,dash,translated_subs` as `YTDLP_EXTRACTOR_PROFILES[0]` in
+    `src/audio.rs` (keeping `android,web_safari` as fallback-only Profile 2), fixing the `v1.2.3`
+    regression where hardcoded `android_vr` hit YouTube bot-checks and degraded every track to slow
+    `itag=18` MP4 video or `RETRYING`/`ERROR` failures.
+  - Added fast cached `resolve_yt_dlp_program` so track extraction no longer stalls behind startup
+    `yt-dlp --version`, and decoupled `prefetch_tracks` from `self.inflight` using a dedicated
+    `prefetching` set and single-profile fast path so background prefetches never block user clicks
+    or propagate prefetch errors.
+  - Refactored `playQueueIndex` in `web/app.js` to resolve via `POST /api/resolve` first (eliminating
+    blind 3× `yt-dlp` retry waterfalls and surfacing real errors immediately), moved
+    `preResolveNext()` after playback starts to avoid competing with the active track, and reset
+    waveform progress (`pulseEngine.setProgress(0)`), skip markers, and timestamps on track switch
+    and when `duration <= 0` so stale progress never lingers at `0:00 / 0:00`.
 
 - **2026-12-10** — Android v1.2.0 Full Parity & Release `v1.2.0` APK Refresh (PR #30,
   `feat/android-v1-2-0-parity`):

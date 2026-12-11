@@ -2052,19 +2052,6 @@ function prewarmVisibleTracks(tracks) {
     }, 250);
 }
 
-function buildStreamUrl(track, forceRefresh = false) {
-    const params = new URLSearchParams();
-    if (track.title) params.set('title', track.title);
-    if (track.artist) params.set('artist', track.artist);
-    if (track.youtubeId) params.set('youtubeId', track.youtubeId);
-    if (forceRefresh) {
-        params.set('refresh', '1');
-        params.set('_r', String(Date.now()));
-    }
-    const trackId = track.id || `${track.artist || 'track'}-${track.title || 'audio'}`;
-    return `/api/stream/${encodeURIComponent(trackId)}?${params.toString()}`;
-}
-
 function isPlayablePreviewUrl(url) {
     return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
@@ -2090,14 +2077,19 @@ async function playQueueIndex(index) {
     const mySeq = ++state.playSeq;
     state.queueIndex = index;
     const track = state.queue[index];
+    audioEl.pause();
     pulseEngine.ensureAudioGraph();
+    pulseEngine.setProgress(0);
+    pulseEngine.setSkipSegments([], 0);
     pulseEngine.setTrackSeed(track.id || track.title);
+    timeCurEl.textContent = '0:00';
+    timeDurEl.textContent = track.durationMs > 0 ? formatMs(track.durationMs) : '0:00';
+    waveScrubber.setAttribute('aria-valuenow', '0');
     state.isResolving = true;
     updatePlayButtonUi();
     updateNowPlayingBar(track, 'Loading');
     renderQueue();
     highlightPlayingRows();
-    preResolveNext();
     if ((state.rightPanelOpen && state.rightTab === 'lyrics') || (!pulseOverlay.classList.contains('hidden') && state.pvLyricsOpen)) {
         loadLyricsForTrack(track);
     } else {
@@ -2118,45 +2110,71 @@ async function playQueueIndex(index) {
         await audioEl.play();
     };
 
+    const resolveTrackStream = async (forceRefresh) => {
+        const res = await api('/api/resolve', {
+            method: 'POST',
+            body: JSON.stringify({
+                id: track.id || '',
+                title: track.title || '',
+                artist: track.artist || '',
+                youtubeId: track.youtubeId || '',
+                forceRefresh,
+            }),
+        });
+        if (!res?.streamUrl) {
+            throw new Error(`Could not stream "${track.title}". Try again in a moment.`);
+        }
+        if (res.durationMs > 0 && !(track.durationMs > 0)) {
+            track.durationMs = res.durationMs;
+            timeDurEl.textContent = formatMs(res.durationMs);
+        }
+        if (res.youtubeId && !track.youtubeId) {
+            track.youtubeId = res.youtubeId;
+        }
+        return res;
+    };
+
+    const sourceBadgeFor = (sourceType) => {
+        if (sourceType === 'offline' || isTrackOffline(track.id)) return 'Offline';
+        if (sourceType === 'local') return 'Local';
+        return 'Stream';
+    };
+
+    const appendCacheBust = (streamUrl) => {
+        const sep = streamUrl.includes('?') ? '&' : '?';
+        return `${streamUrl}${sep}_r=${Date.now()}`;
+    };
+
     try {
         let activeBadge = isTrackOffline(track.id) ? 'Offline' : 'Stream';
         try {
-            await attemptPlay(buildStreamUrl(track, false));
-        } catch (firstErr) {
+            const resolved = await resolveTrackStream(false);
             if (mySeq !== state.playSeq) return;
-            if (firstErr?.name === 'AbortError' || firstErr?.name === 'NotAllowedError') {
-                throw firstErr;
-            }
-            updateNowPlayingBar(track, 'Retrying');
+            activeBadge = sourceBadgeFor(resolved.sourceType);
             try {
-                await attemptPlay(buildStreamUrl(track, true));
-            } catch (retryErr) {
+                await attemptPlay(resolved.streamUrl);
+            } catch (playErr) {
                 if (mySeq !== state.playSeq) return;
-                if (retryErr?.name === 'AbortError' || retryErr?.name === 'NotAllowedError') {
-                    throw retryErr;
+                if (playErr?.name === 'AbortError' || playErr?.name === 'NotAllowedError') {
+                    throw playErr;
                 }
-                if (isPlayablePreviewUrl(track.previewUrl)) {
-                    activeBadge = 'Preview';
-                    await attemptPlay(track.previewUrl.trim());
-                    toast('Full stream unavailable right now — playing 30s preview.');
-                } else {
-                    let detail = '';
-                    try {
-                        await api('/api/resolve', {
-                            method: 'POST',
-                            body: JSON.stringify({
-                                id: track.id || '',
-                                title: track.title || '',
-                                artist: track.artist || '',
-                                youtubeId: track.youtubeId || '',
-                                forceRefresh: true,
-                            }),
-                        });
-                    } catch (resolveErr) {
-                        detail = resolveErr?.message || '';
-                    }
-                    throw new Error(detail || `Could not stream "${track.title}". Try again in a moment.`);
-                }
+                updateNowPlayingBar(track, 'Retrying');
+                const refreshed = await resolveTrackStream(true);
+                if (mySeq !== state.playSeq) return;
+                activeBadge = sourceBadgeFor(refreshed.sourceType);
+                await attemptPlay(appendCacheBust(refreshed.streamUrl));
+            }
+        } catch (streamErr) {
+            if (mySeq !== state.playSeq) return;
+            if (streamErr?.name === 'AbortError' || streamErr?.name === 'NotAllowedError') {
+                throw streamErr;
+            }
+            if (isPlayablePreviewUrl(track.previewUrl)) {
+                activeBadge = 'Preview';
+                await attemptPlay(track.previewUrl.trim());
+                toast('Full stream unavailable right now — playing 30s preview.');
+            } else {
+                throw streamErr;
             }
         }
         if (mySeq !== state.playSeq) return;
@@ -2169,6 +2187,7 @@ async function playQueueIndex(index) {
         updateNowPlayingBar(track, activeBadge);
         beginListeningSession(track);
         loadSponsorBlockForTrack(track, mySeq);
+        preResolveNext();
         api('/api/history/record', { method: 'POST', body: JSON.stringify({ track }) }).catch(() => {});
     } catch (err) {
         if (mySeq !== state.playSeq) return;
@@ -6146,9 +6165,15 @@ audioEl.addEventListener('error', () => {
 audioEl.addEventListener('timeupdate', () => {
     const cur = audioEl.currentTime || 0;
     const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+    const activeTrack = currentTrack();
     tickListeningSession(cur);
     timeCurEl.textContent = formatMs(cur * 1000);
-    timeDurEl.textContent = formatMs(dur * 1000);
+    timeDurEl.textContent =
+        dur > 0
+            ? formatMs(dur * 1000)
+            : activeTrack?.durationMs > 0
+              ? formatMs(activeTrack.durationMs)
+              : '0:00';
     if (dur > 0) {
         checkDesktopSponsorSkip(cur, dur);
         const ratio = cur / dur;
@@ -6177,6 +6202,10 @@ audioEl.addEventListener('timeupdate', () => {
                 playNext();
             }, Math.round(fadeSec * 1000));
         }
+    } else {
+        pulseEngine.setProgress(0);
+        pulseEngine.drawWaveform();
+        waveScrubber.setAttribute('aria-valuenow', '0');
     }
     syncLyricsActiveLine(cur * 1000);
 });
