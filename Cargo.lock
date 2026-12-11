@@ -5001,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "pulseplay"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
