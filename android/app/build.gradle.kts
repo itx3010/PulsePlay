@@ -23,13 +23,44 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("PULSEPLAY_KEYSTORE_FILE")?.trim().orEmpty()
+    val releaseStorePassword = System.getenv("PULSEPLAY_KEYSTORE_PASSWORD")?.trim().orEmpty()
+    val releaseKeyAlias = System.getenv("PULSEPLAY_KEY_ALIAS")?.trim().orEmpty()
+    val releaseKeyPassword = System.getenv("PULSEPLAY_KEY_PASSWORD")?.trim().orEmpty()
+    val requireReleaseSigning = System.getenv("PULSEPLAY_REQUIRE_RELEASE_SIGNING")
+        ?.equals("true", ignoreCase = true) == true
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        file(releaseKeystorePath).isFile &&
+        releaseStorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    if (requireReleaseSigning && !hasReleaseSigning) {
+        throw GradleException("PULSEPLAY_REQUIRE_RELEASE_SIGNING=true requires a valid release keystore and credentials.")
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
-            // Sign release builds with debug key by default when no custom keystore is configured
-            // so downloaded APKs can be sideloaded directly on Android devices.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
