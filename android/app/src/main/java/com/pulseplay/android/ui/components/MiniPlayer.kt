@@ -1,5 +1,6 @@
 package com.pulseplay.android.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -105,13 +106,50 @@ fun MiniPlayerBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = if (playback.isResolving) "Resolving ad-free audio..." else track.artist,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (playback.isResolving) dynamicAccent else theme.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (playback.isResolving) {
+                    Text(
+                        text = "Resolving ad-free audio...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = dynamicAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (playback.isPreviewFallback) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 1.dp)
+                    ) {
+                        Surface(
+                            color = theme.warning.copy(alpha = 0.16f),
+                            border = BorderStroke(0.75.dp, theme.warning.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = "30s preview",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = theme.warning,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = track.artist,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = theme.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Text(
+                        text = track.artist,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = theme.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             if (playback.isResolving || playback.isBuffering) {

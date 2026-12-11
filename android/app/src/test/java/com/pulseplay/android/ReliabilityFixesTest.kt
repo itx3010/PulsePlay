@@ -8,8 +8,12 @@ import com.pulseplay.android.data.model.ResolvedAudioStream
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.data.store.PulseStore
 import com.pulseplay.android.playback.PlaybackController
+import com.pulseplay.android.playback.PlaybackUiState
 import com.pulseplay.android.ui.DetailRoute
 import com.pulseplay.android.ui.PulseViewModel
+import com.pulseplay.android.ui.components.nowPlayingQualitySubtitle
+import java.io.IOException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -169,6 +173,111 @@ class ReliabilityFixesTest {
         )
         assertNull(
             PlaybackController.selectPreviewFallbackUrl(null, currentSourceIsPreview = false)
+        )
+    }
+
+    @Test
+    fun shouldRetryFreshStreamResolution_retriesExactlyOnceForFullStream() {
+        val track = Track(
+            id = "t1",
+            title = "Blinding Lights",
+            artist = "The Weeknd",
+            previewUrl = "https://cdns-preview.dzcdn.net/sample.mp3"
+        )
+
+        assertTrue(
+            PlaybackController.shouldRetryFreshStreamResolution(
+                track = track,
+                currentSourceIsPreview = false,
+                hasRetriedStream = false
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldRetryFreshStreamResolution(
+                track = track,
+                currentSourceIsPreview = false,
+                hasRetriedStream = true
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldRetryFreshStreamResolution(
+                track = track,
+                currentSourceIsPreview = true,
+                hasRetriedStream = false
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldRetryFreshStreamResolution(
+                track = null,
+                currentSourceIsPreview = false,
+                hasRetriedStream = false
+            )
+        )
+    }
+
+    @Test
+    fun classifyPreviewFallbackReason_mapsKnownErrorsToPlainMessages() {
+        val botCheckError = RuntimeException(
+            "LOGIN_REQUIRED: Sign in to confirm that you're not a bot"
+        )
+        assertEquals(
+            PlaybackController.REASON_YOUTUBE_SIGN_IN,
+            PlaybackController.classifyPreviewFallbackReason(botCheckError)
+        )
+
+        val nestedBotError = IllegalStateException("Extraction failed", botCheckError)
+        assertEquals(
+            PlaybackController.REASON_YOUTUBE_SIGN_IN,
+            PlaybackController.classifyPreviewFallbackReason(nestedBotError)
+        )
+
+        assertEquals(
+            PlaybackController.REASON_YOUTUBE_RATE_LIMIT,
+            PlaybackController.classifyPreviewFallbackReason(RuntimeException("HTTP 429 Too Many Requests"))
+        )
+
+        assertEquals(
+            PlaybackController.REASON_NO_FULL_MATCH,
+            PlaybackController.classifyPreviewFallbackReason(
+                IllegalStateException("No matching YouTube audio stream found for \"Song\".")
+            )
+        )
+
+        assertEquals(
+            PlaybackController.REASON_STREAM_UNREACHABLE,
+            PlaybackController.classifyPreviewFallbackReason(IOException("Response code: 403"))
+        )
+        assertEquals(
+            PlaybackController.REASON_STREAM_UNREACHABLE,
+            PlaybackController.classifyPreviewFallbackReason(SocketTimeoutException("Read timed out"))
+        )
+
+        assertEquals(
+            PlaybackController.REASON_STREAM_UNAVAILABLE,
+            PlaybackController.classifyPreviewFallbackReason(IllegalArgumentException("Unexpected error"))
+        )
+        assertEquals(
+            PlaybackController.REASON_STREAM_UNAVAILABLE,
+            PlaybackController.classifyPreviewFallbackReason(null)
+        )
+    }
+
+    @Test
+    fun nowPlayingQualitySubtitle_reflectsPreviewFallbackClearly() {
+        assertEquals(
+            "128 kbps · Ad-Free",
+            nowPlayingQualitySubtitle(PlaybackUiState(bitrateKbps = 128, isPreviewFallback = false))
+        )
+        assertEquals(
+            "30s Preview · 128 kbps",
+            nowPlayingQualitySubtitle(PlaybackUiState(bitrateKbps = 128, isPreviewFallback = true))
+        )
+        assertEquals(
+            "30s Preview · 128 kbps",
+            nowPlayingQualitySubtitle(PlaybackUiState(bitrateKbps = 0, isPreviewFallback = true))
+        )
+        assertNull(
+            nowPlayingQualitySubtitle(PlaybackUiState(bitrateKbps = 0, isPreviewFallback = false))
         )
     }
 }

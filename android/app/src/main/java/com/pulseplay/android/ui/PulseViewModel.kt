@@ -341,6 +341,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun selectQueueIndex(idx: Int) = app.playbackController.playFromQueueIndex(idx)
     fun undoLastSponsorSkip() = app.playbackController.undoLastSponsorSkip()
     fun dismissSponsorSkipNotice() = app.playbackController.dismissSponsorSkipNotice()
+    fun retryCurrentTrackFullStream() = app.playbackController.retryCurrentTrackFullStream()
 
     fun toggleLike(track: Track) {
         viewModelScope.launch {

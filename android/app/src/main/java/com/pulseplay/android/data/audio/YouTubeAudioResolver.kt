@@ -8,9 +8,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -157,16 +154,19 @@ class YouTubeAudioResolver(
         return removed
     }
 
-    suspend fun resolveTrack(track: Track): Result<ResolvedAudioStream> {
+    suspend fun resolveTrack(track: Track, forceRefresh: Boolean = false): Result<ResolvedAudioStream> {
         val lookupKey = lookupKeyForTrack(track)
 
-        val now = System.currentTimeMillis()
-        streamCache[lookupKey]?.let { cached ->
-            if (cached.expiresAtMs > now) return Result.success(cached)
+        if (forceRefresh) {
             streamCache.remove(lookupKey)
+        } else {
+            val now = System.currentTimeMillis()
+            streamCache[lookupKey]?.let { cached ->
+                if (cached.expiresAtMs > now) return Result.success(cached)
+                streamCache.remove(lookupKey)
+            }
         }
 
-        // Deduplicate concurrent requests for the exact same track
         val (deferred, isOwner) = inflightMutex.withLock {
             val existing = inflight[lookupKey]
             if (existing != null) {
@@ -202,13 +202,13 @@ class YouTubeAudioResolver(
         return result
     }
 
-    fun prefetchTracks(tracks: List<Track>, maxCount: Int = 2) {
-        val batch = tracks.take(maxCount)
+    fun prefetchTracks(tracks: List<Track>, maxCount: Int = 1) {
+        val batch = tracks.take(maxCount.coerceAtLeast(0))
         if (batch.isEmpty()) return
         scope.launch {
-            batch.map { track ->
-                async { runCatching { resolveTrack(track) } }
-            }.awaitAll()
+            for (track in batch) {
+                runCatching { resolveTrack(track) }
+            }
         }
     }
 
