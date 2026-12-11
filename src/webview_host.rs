@@ -215,6 +215,16 @@ mod platform {
         }
     }
 
+    fn begin_window_close(
+        window: &Window,
+        webview_slot: &mut Option<WebView>,
+        control_flow: &mut ControlFlow,
+    ) {
+        window.set_visible(false);
+        let _ = webview_slot.take();
+        *control_flow = ControlFlow::Exit;
+    }
+
     fn sync_maximized_ui(
         window: &Window,
         webview_slot: &Option<WebView>,
@@ -307,6 +317,7 @@ mod platform {
         let mut window_builder = WindowBuilder::new()
             .with_title("Pulse Play")
             .with_decorations(false)
+            .with_visible(false)
             .with_resizable(true)
             .with_inner_size(LogicalSize::new(NORMAL_DEFAULT_WIDTH, NORMAL_DEFAULT_HEIGHT))
             .with_min_inner_size(LogicalSize::new(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT))
@@ -368,6 +379,7 @@ mod platform {
                 )
             })?;
 
+        window.set_visible(true);
         let mut webview_slot = Some(webview);
         let mut shell = WindowShellState::new();
         event_loop.run_return(|event, _, control_flow| {
@@ -377,8 +389,7 @@ mod platform {
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
-                    let _ = webview_slot.take();
-                    *control_flow = ControlFlow::Exit;
+                    begin_window_close(&window, &mut webview_slot, control_flow);
                 }
                 Event::WindowEvent {
                     event: WindowEvent::Focused(true),
@@ -431,8 +442,7 @@ mod platform {
                         sync_maximized_ui(&window, &webview_slot, &mut shell, true);
                     }
                     NativeIpcCommand::WindowClose => {
-                        let _ = webview_slot.take();
-                        *control_flow = ControlFlow::Exit;
+                        begin_window_close(&window, &mut webview_slot, control_flow);
                     }
                     NativeIpcCommand::WindowToggleMiniPlayer => {
                         let next = !shell.mini_mode;

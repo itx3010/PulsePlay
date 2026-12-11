@@ -427,7 +427,9 @@ impl AudioCacheManager {
     }
 
     async fn download_and_store(&self, http: Client, entry: StreamEntry) -> Result<(), String> {
-        let mut req = http.get(&entry.url);
+        let mut req = http
+            .get(&entry.url)
+            .header(header::RANGE, "bytes=0-");
         for (k, v) in &entry.http_headers {
             if matches!(
                 k.to_ascii_lowercase().as_str(),

@@ -114,11 +114,40 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
     `youtube:skip=hls,dash,translated_subs` as `YTDLP_EXTRACTOR_PROFILES[0]` so `yt-dlp` uses its
     built-in default client chain and resolves audio-only `m4a` (`itag=140`, `HTTP 206 audio/mp4`)
     on the first invocation.
+12. **YouTube `ANDROID`/`IOS` InnerTube URLs 403 on `Range: bytes=0-` and past 1 MB** — Without a
+    GVS PO token, `ANDROID` and `IOS` `googlevideo.com` URLs reject Chromium `<audio>`'s open-ended
+    `Range: bytes=0-` (and any byte past 1 MB) with `HTTP 403`, silently forcing every track into a
+    >5s `yt-dlp.exe` retry waterfall. Use `VISIONOS` (`clientName: "VISIONOS"`, `clientVersion:
+    "1.02"`, `X-Youtube-Client-Name: 101`) with a cached `https://www.youtube.com/sw.js_data`
+    visitor session (`visitorData` + `Cookie`), and send `Range: bytes=0-` on background cache /
+    offline downloads (39 MB/s vs 33 KB/s without `Range`). Also hide the Win32 `tao::Window`
+    (`window.set_visible(false)`) BEFORE dropping `WebView` on close (and never call
+    `ShowWindowAsync(SW_SHOW)` in `GpuiTrayState::shutdown_all`) so the unpainted white parent
+    window never flashes on close.
 
 ## 5. Log
 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
+
+- **2026-12-11** — Desktop `VISIONOS` InnerTube Fix, Non-Blocking Startup & Close White-Screen Fix (`fix/desktop-fast-visionos-and-close-flash`):
+  - **Root cause of >5s wait (`src/audio.rs`, `src/server.rs`, `src/audio_cache.rs`, `src/downloads.rs`, `src/bundled_deps.rs`, `src/main.rs`)**:
+    - `ANDROID`/`IOS` InnerTube URLs returned `HTTP 403` on WebView2 `<audio>`'s `Range: bytes=0-`
+      and past 1 MB, causing `handle_stream` to clear `yt_map` and fall back to `yt-dlp.exe` on
+      every track (>5s); `/api/state` also blocked app startup behind `yt-dlp.exe --version`.
+    - Switched `extract_with_innertube` to YouTube's `VISIONOS` client (`1.02`, `X-Youtube-Client-Name: 101`)
+      with a pre-warmed cached `sw.js_data` visitor session (1-retry session refresh on non-`OK`,
+      ~150–250ms resolution + `HTTP 206` on `Range: bytes=0-` and full playback past 1 MB), preserved
+      valid `youtube_id` on `handle_stream` retries instead of wiping `yt_map`, added `Range: bytes=0-`
+      to `audio_cache` and `downloads` (~39 MB/s vs 33 KB/s throttled), and made `/api/state` use
+      non-blocking `cached_yt_dlp_status()`.
+  - **Root cause of white screen on close (`src/webview_host.rs`, `src/tray.rs`)**:
+    - `webview_host.rs` dropped `webview_slot` while the Win32 parent window was still visible,
+      exposing its unpainted white client area, and `GpuiTrayState::shutdown_all` called
+      `ShowWindowAsync(app, SW_SHOW)` right before `WM_CLOSE`.
+    - Added `begin_window_close()` calling `window.set_visible(false)` before `webview_slot.take()`
+      on both `CloseRequested` and `WindowClose`, started `WindowBuilder` with `with_visible(false)`
+      until WebView2 attaches, and removed `ShowWindowAsync(app, SW_SHOW)` from `shutdown_all()`.
 
 - **2026-12-11** — Desktop Native Rust InnerTube Fast-Path & Bounded LRU Disk Audio Cache (`feat/desktop-fast-innertube-and-audio-cache`):
   - **Native Rust InnerTube Fast-Path (`src/audio.rs`)**:

@@ -224,6 +224,10 @@ pub fn resolve_yt_dlp_with(
     ResolvedYtDlp::SystemPath(PathBuf::from("yt-dlp"))
 }
 
+pub fn has_bundled_yt_dlp() -> bool {
+    !BUNDLED_YTDLP_BYTES.is_empty()
+}
+
 pub fn resolve_yt_dlp(data_dir: Option<&Path>) -> ResolvedYtDlp {
     let exe_dir = std::env::current_exe()
         .ok()
