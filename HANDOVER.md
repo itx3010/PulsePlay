@@ -99,6 +99,14 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
    `build.rs` copies `WebView2Loader.dll` into `target/<profile>/` automatically for non-MSVC
    Windows builds; copy `WebView2Loader.dll` alongside `PulsePlay.exe` whenever relocating a
    MinGW-built binary (such as `build/PulsePlay.exe`).
+10. **Never sign Android release APKs with an ephemeral CI `debug.keystore`** — Each GitHub
+    Actions `ubuntu-latest` runner generates a random `~/.android/debug.keystore`, causing
+    Android in-app updates to fail with *"App not installed as package conflicts with an existing
+    package"*. Release APKs must always be signed with the persistent keystore stored in GitHub
+    Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+    `ANDROID_KEY_PASSWORD`; cert SHA-256 `A4:3E:59:A3:A0:46:7F:0C:FB:B3:B4:97:BF:74:F6:5F:B3:17:92:B8:53:03:27:D9:48:28:23:21:E6:75:84:5D`),
+    enforced fail-closed by `PULSEPLAY_REQUIRE_RELEASE_SIGNING=true` in
+    `android/app/build.gradle.kts` and `.github/workflows/android-apk.yml`.
 
 ## 5. Log
 

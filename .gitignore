@@ -18,12 +18,16 @@ package.json
 
 # Android build & local config
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
 android/.idea/
 android/*.iml
 android/app/*.iml
+*.jks
+*.keystore
+*.p12
 
 # iOS generated project & build outputs
 ios/*.xcodeproj/
