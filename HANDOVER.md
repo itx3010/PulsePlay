@@ -120,6 +120,22 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-11** — Android Playback Hardening, Auto-Retry & `v1.2.4` Release (PRs #36, #37, #39):
+  - **PR #36 (`fix/android-playback-hardening`)**: hardened `PlaybackController.kt` to retry fresh
+    full-stream resolution once after invalidating expired cached URLs on `onPlayerError`, removed
+    automatic parallel `prefetchTracks` bursts in `loadAndPlayIndex` and `startTrackRadio`,
+    serialized `YouTubeAudioResolver.prefetchTracks` and added `forceRefresh`, added semantic
+    `warning` token to `PulseThemeSpec`, and surfaced a `30s preview` badge in `MiniPlayerBar`
+    plus a persistent `Playing 30s preview` notice with plain-English fallback reason and one-tap
+    **Retry** button in `NowPlayingOverlay`.
+  - **PR #37 (`fix/android-auto-retry-preview`)**: added automatic single background full-track
+    retry (`2.5s` delay, `shouldAutoRetryPreviewFallback`) when a track lands on the 30-second
+    preview, seamlessly upgrading the active `MediaItem` from the current playback position
+    (`computeUpgradeResumePositionMs`) while preserving play/pause state and showing live retry
+    status in `MiniPlayerBar` and `NowPlayingOverlay`.
+  - **Version `1.2.4`**: bumped `Cargo.toml`/`Cargo.lock` and `android/app/build.gradle.kts`
+    (`versionCode = 6`, `versionName = "1.2.4"`) with unit tests in `ReliabilityFixesTest.kt`.
+
 - **2026-12-11** — Desktop Fast & Reliable Stream Playback (`fix/desktop-fast-reliable-playback`):
   - Restored `youtube:skip=hls,dash,translated_subs` as `YTDLP_EXTRACTOR_PROFILES[0]` in
     `src/audio.rs` (keeping `android,web_safari` as fallback-only Profile 2), fixing the `v1.2.3`
