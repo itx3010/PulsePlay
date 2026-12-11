@@ -212,7 +212,7 @@ class AppUpdater(
         }
 
         fun cleanCurrentVersion(rawVersion: String = BuildConfig.VERSION_NAME): String {
-            return sanitizeVersionFilename(rawVersion.substringBefore("-")) ?: "1.2.3"
+            return sanitizeVersionFilename(rawVersion.substringBefore("-")) ?: "1.2.8"
         }
 
         fun isNewerVersion(current: String, candidate: String): Boolean {

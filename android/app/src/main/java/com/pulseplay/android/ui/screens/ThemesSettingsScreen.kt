@@ -56,6 +56,7 @@ import com.pulseplay.android.ui.theme.PulseThemes
 fun ThemesSettingsScreen(
     settings: AppSettings,
     cacheStats: Pair<Int, Int>,
+    diskCacheStats: Pair<Int, Long> = 0 to 0L,
     updateState: UpdateUiState,
     onSelectTheme: (String) -> Unit,
     onToggleLiveMotion: (Boolean) -> Unit,
@@ -310,13 +311,14 @@ fun ThemesSettingsScreen(
                     Text("Standalone Audio Engine", style = MaterialTheme.typography.titleMedium, color = active.textPrimary)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "On-device NewPipeExtractor + Media3 ExoPlayer foreground playback. Zero PC required.",
+                        "On-device VISIONOS fast-path + 512 MB LRU disk audio cache + NewPipe fallback + Media3 ExoPlayer.",
                         style = MaterialTheme.typography.bodySmall,
                         color = active.textSecondary
                     )
                     Spacer(Modifier.height(8.dp))
+                    val diskMb = String.format(java.util.Locale.US, "%.1f MB", diskCacheStats.second / (1024.0 * 1024.0))
                     Text(
-                        "Cached track mappings: ${cacheStats.first} · Active stream URLs: ${cacheStats.second}",
+                        "Disk cache: ${diskCacheStats.first} tracks ($diskMb) · Track map: ${cacheStats.first} · Active URLs: ${cacheStats.second}",
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                         color = active.textMuted
                     )
@@ -327,7 +329,7 @@ fun ThemesSettingsScreen(
                     ) {
                         Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = active.textPrimary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Clear Stream Cache", color = active.textPrimary)
+                        Text("Clear Audio Cache", color = active.textPrimary)
                     }
                 }
             }

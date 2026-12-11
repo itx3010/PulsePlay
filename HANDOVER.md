@@ -130,6 +130,23 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-11** — Android `v1.2.8` Parity (`VISIONOS` InnerTube Fast-Path & 512 MB LRU Disk Audio Cache, `feat/android-v1-2-8-visionos-and-audio-cache`):
+  - **Native `VISIONOS` InnerTube Fast-Path (`YouTubeAudioResolver.kt`, `PulsePlayApp.kt`)**:
+    - Ported desktop `v1.2.8`'s `VISIONOS` InnerTube client (`1.02`, `X-Youtube-Client-Name: 101`,
+      cached `sw.js_data` visitor session pre-warmed at startup, 25-min TTL, 1-retry session refresh
+      on non-`OK`, 4s call timeout, AAC-LC `itag=140`/`mp4a.40.2` preference over `audio/webm`) ahead
+      of `NewPipeExtractor` (`StreamInfo.getInfo`), with a 5-minute per-video `innertubeFailedIds`
+      backoff guard on `forceRefresh` / `invalidateCachedStream`.
+  - **Automatic Bounded 512 MB LRU Disk Audio Cache (`AudioDiskCache.kt`, `PulsePlaybackService.kt`, `PlaybackController.kt`, `PulseViewModel.kt`, `ThemesSettingsScreen.kt`)**:
+    - Added `AudioDiskCache` under `cacheDir/audio_cache` (`512 MB` / `400` tracks, `40 MB` max single
+      track, `16 KB` min integrity check, SHA-256 filenames, `Range: bytes=0-` background downloads,
+      atomic `.part` writes, `Content-Length` truncation rejection, startup orphan pruning, and LRU
+      eviction).
+    - Wrapped `OkHttpDataSource.Factory` in `DefaultDataSource.Factory` inside `PulsePlaybackService`
+      so Media3 ExoPlayer plays both instant local `file://` cached audio and remote `https://`
+      streams seamlessly, surfaced disk cache count & MB in Settings, bumped Android to `versionCode = 8`
+      / `versionName = "1.2.8"`, and added `AndroidV128ParityTest.kt`.
+
 - **2026-12-11** — Desktop `VISIONOS` InnerTube Fix, Non-Blocking Startup & Close White-Screen Fix (`fix/desktop-fast-visionos-and-close-flash`):
   - **Root cause of >5s wait (`src/audio.rs`, `src/server.rs`, `src/audio_cache.rs`, `src/downloads.rs`, `src/bundled_deps.rs`, `src/main.rs`)**:
     - `ANDROID`/`IOS` InnerTube URLs returned `HTTP 403` on WebView2 `<audio>`'s `Range: bytes=0-`

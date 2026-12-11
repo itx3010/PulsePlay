@@ -12,6 +12,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -74,8 +75,9 @@ class PulsePlaybackService : MediaSessionService() {
         val app = application as PulsePlayApp
         currentAudioFx = AudioFxConfig.from(app.store.settings.value)
 
-        val dataSourceFactory = OkHttpDataSource.Factory(app.httpClient)
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(app.httpClient)
             .setUserAgent(OkHttpNewPipeDownloader.USER_AGENT)
+        val dataSourceFactory = DefaultDataSource.Factory(this, okHttpDataSourceFactory)
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(

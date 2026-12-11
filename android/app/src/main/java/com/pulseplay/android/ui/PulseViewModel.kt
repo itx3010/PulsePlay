@@ -63,7 +63,8 @@ data class PulseUiState(
     val isStationLoading: Boolean = false,
     val isImporting: Boolean = false,
     val importStatus: String? = null,
-    val cacheStats: Pair<Int, Int> = 0 to 0
+    val cacheStats: Pair<Int, Int> = 0 to 0,
+    val diskCacheStats: Pair<Int, Long> = 0 to 0L
 )
 
 class PulseViewModel(application: Application) : AndroidViewModel(application) {
@@ -76,7 +77,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val playback = app.playbackController.state
     val beatTelemetry = PulseAudioTelemetry.state
 
-    private val _ui = MutableStateFlow(PulseUiState(cacheStats = app.audioResolver.cacheStats()))
+    private val _ui = MutableStateFlow(
+        PulseUiState(
+            cacheStats = app.audioResolver.cacheStats(),
+            diskCacheStats = app.audioResolver.diskCacheStats()
+        )
+    )
     val ui: StateFlow<PulseUiState> = _ui.asStateFlow()
 
     private val _updateState = MutableStateFlow(UpdateUiState())
@@ -146,7 +152,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         if (tab != MainTab.SEARCH) {
             cancelSearchPrefetch()
         }
-        _ui.update { it.copy(activeTab = tab, detailStack = emptyList(), cacheStats = app.audioResolver.cacheStats()) }
+        _ui.update {
+            it.copy(
+                activeTab = tab,
+                detailStack = emptyList(),
+                cacheStats = app.audioResolver.cacheStats(),
+                diskCacheStats = app.audioResolver.diskCacheStats()
+            )
+        }
     }
 
     fun setNowPlayingVisible(visible: Boolean) {
@@ -578,8 +591,13 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAudioCache() {
         viewModelScope.launch {
             app.audioResolver.clearCaches()
-            _ui.update { it.copy(cacheStats = app.audioResolver.cacheStats()) }
-            _toasts.tryEmit("Cleared audio stream cache")
+            _ui.update {
+                it.copy(
+                    cacheStats = app.audioResolver.cacheStats(),
+                    diskCacheStats = app.audioResolver.diskCacheStats()
+                )
+            }
+            _toasts.tryEmit("Cleared audio cache")
         }
     }
 
