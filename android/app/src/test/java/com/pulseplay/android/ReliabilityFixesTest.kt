@@ -4,6 +4,7 @@ import com.pulseplay.android.data.audio.YouTubeAudioResolver
 import com.pulseplay.android.data.model.AudioCacheSnapshot
 import com.pulseplay.android.data.model.HomeFeed
 import com.pulseplay.android.data.model.Playlist
+import com.pulseplay.android.data.model.RepeatMode
 import com.pulseplay.android.data.model.ResolvedAudioStream
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.data.store.PulseStore
@@ -327,5 +328,194 @@ class ReliabilityFixesTest {
         assertEquals(12_400L, PlaybackController.computeUpgradeResumePositionMs(12_400L, 200_000L))
         assertEquals(18_500L, PlaybackController.computeUpgradeResumePositionMs(25_000L, 20_000L))
         assertEquals(9_000L, PlaybackController.computeUpgradeResumePositionMs(9_000L, 0L))
+    }
+
+    @Test
+    fun computeUpcomingIndices_handlesSequentialRepeatAllRepeatOneAndShuffle() {
+        assertEquals(
+            listOf(1, 2, 3),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 0,
+                repeatMode = RepeatMode.OFF,
+                shuffleEnabled = false
+            )
+        )
+        assertEquals(
+            listOf(5),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 4,
+                repeatMode = RepeatMode.OFF,
+                shuffleEnabled = false
+            )
+        )
+        assertEquals(
+            emptyList<Int>(),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 5,
+                repeatMode = RepeatMode.OFF,
+                shuffleEnabled = false
+            )
+        )
+        assertEquals(
+            listOf(5, 0, 1),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 4,
+                repeatMode = RepeatMode.ALL,
+                shuffleEnabled = false
+            )
+        )
+        assertEquals(
+            emptyList<Int>(),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 1,
+                repeatMode = RepeatMode.ONE,
+                shuffleEnabled = false
+            )
+        )
+        assertEquals(
+            emptyList<Int>(),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 6,
+                currentIndex = 1,
+                repeatMode = RepeatMode.OFF,
+                shuffleEnabled = true
+            )
+        )
+        assertEquals(
+            emptyList<Int>(),
+            PlaybackController.computeUpcomingIndices(
+                queueSize = 1,
+                currentIndex = 0,
+                repeatMode = RepeatMode.ALL,
+                shuffleEnabled = false
+            )
+        )
+    }
+
+    @Test
+    fun shouldPromotePrebufferedNext_validatesIndexTrackAndPlayerWindow() {
+        val nextTrack = Track(id = "t2", title = "Next", artist = "Artist")
+        val otherTrack = Track(id = "t3", title = "Other", artist = "Artist")
+        val prebuffered = PlaybackController.PrebufferedNextTrack(
+            queueIndex = 2,
+            track = nextTrack,
+            streamUrl = "https://example.com/t2.m4a",
+            videoId = "abc12345678",
+            bitrateKbps = 128,
+            durationMs = 180_000L
+        )
+
+        assertTrue(
+            PlaybackController.shouldPromotePrebufferedNext(
+                prebuffered = prebuffered,
+                targetIndex = 2,
+                targetTrack = nextTrack,
+                mediaItemCount = 2,
+                currentMediaItemIndex = 0
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldPromotePrebufferedNext(
+                prebuffered = prebuffered,
+                targetIndex = 3,
+                targetTrack = nextTrack,
+                mediaItemCount = 2,
+                currentMediaItemIndex = 0
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldPromotePrebufferedNext(
+                prebuffered = prebuffered,
+                targetIndex = 2,
+                targetTrack = otherTrack,
+                mediaItemCount = 2,
+                currentMediaItemIndex = 0
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldPromotePrebufferedNext(
+                prebuffered = prebuffered,
+                targetIndex = 2,
+                targetTrack = nextTrack,
+                mediaItemCount = 1,
+                currentMediaItemIndex = 0
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldPromotePrebufferedNext(
+                prebuffered = prebuffered,
+                targetIndex = 2,
+                targetTrack = nextTrack,
+                mediaItemCount = 2,
+                currentMediaItemIndex = 1
+            )
+        )
+    }
+
+    @Test
+    fun selectPrefetchCandidates_deduplicatesSkipsCachedAndEnforcesCap() {
+        val tracks = listOf(
+            Track(id = "t1", title = "One", artist = "Artist", youtubeId = "vid00000001"),
+            Track(id = "t2", title = "Two", artist = "Artist", youtubeId = "vid00000002"),
+            Track(id = "t2_dup", title = "Two", artist = "Artist", youtubeId = "vid00000002"),
+            Track(id = "t3", title = "Three", artist = "Artist", youtubeId = "vid00000003"),
+            Track(id = "t4", title = "Four", artist = "Artist", youtubeId = "vid00000004"),
+            Track(id = "t5", title = "Five", artist = "Artist", youtubeId = "vid00000005"),
+            Track(id = "t6", title = "Six", artist = "Artist", youtubeId = "vid00000006"),
+            Track(id = "t7", title = "Seven", artist = "Artist", youtubeId = "vid00000007")
+        )
+
+        val picked = YouTubeAudioResolver.selectPrefetchCandidates(
+            tracks = tracks,
+            maxCount = PulseViewModel.MAX_SEARCH_PREFETCH_COUNT
+        ) { it.id == "t1" }
+
+        assertEquals(listOf("t2", "t3", "t4", "t5", "t6"), picked.map { it.id })
+    }
+
+    @Test
+    fun prefetchTracksSerially_resolvesInOrderAndStopsWhenInterrupted() = runTest {
+        val dir = tempFolder.newFolder("yt_serial_prefetch")
+        val store = PulseStore(dir)
+        val resolver = YouTubeAudioResolver(store)
+        val tracks = (1..5).map { idx ->
+            Track(
+                id = "s_$idx",
+                title = "Song $idx",
+                artist = "Artist $idx",
+                youtubeId = "vid0000000$idx"
+            )
+        }
+        val visited = mutableListOf<String>()
+        var keepGoing = true
+
+        val resolvedCount = resolver.prefetchTracksSerially(
+            tracks = tracks,
+            maxCount = 5,
+            settleDelayMs = 0L,
+            interTrackDelayMs = 0L,
+            shouldContinue = { keepGoing },
+            resolveOverride = { track ->
+                visited.add(track.id)
+                if (visited.size >= 2) {
+                    keepGoing = false
+                }
+                Result.success(
+                    ResolvedAudioStream(
+                        videoId = track.youtubeId,
+                        streamUrl = "https://example.com/${track.id}.m4a",
+                        expiresAtMs = System.currentTimeMillis() + 600_000L
+                    )
+                )
+            }
+        )
+
+        assertEquals(2, resolvedCount)
+        assertEquals(listOf("s_1", "s_2"), visited)
     }
 }

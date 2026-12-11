@@ -240,7 +240,8 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                                 onAddToQueue = viewModel::addToQueue,
                                 onStartRadio = viewModel::startTrackRadio,
                                 onOpenArtist = viewModel::openArtist,
-                                onOpenAlbum = viewModel::openAlbum
+                                onOpenAlbum = viewModel::openAlbum,
+                                onVisibleTracksChanged = viewModel::onVisibleSearchTracksChanged
                             )
                             MainTab.LIBRARY -> LibraryScreen(
                                 library = library,

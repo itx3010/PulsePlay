@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -37,10 +38,13 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +79,7 @@ fun SearchScreen(
     onStartRadio: (Track) -> Unit,
     onOpenArtist: (String?, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
+    onVisibleTracksChanged: (List<Track>) -> Unit = {},
     bottomPadding: PaddingValues = PaddingValues(bottom = 12.dp)
 ) {
     val theme = LocalPulseTheme.current
@@ -169,7 +174,35 @@ fun SearchScreen(
                 CircularProgressIndicator(color = theme.accent, strokeWidth = 3.dp)
             }
         } else if (result != null) {
-            // Filter pills
+            val resultsListState = rememberLazyListState()
+            val displayedTracks = remember(result, filter) {
+                when (filter) {
+                    "all" -> result.tracks.take(10)
+                    "tracks" -> result.tracks
+                    else -> emptyList()
+                }
+            }
+            val trackByKey = remember(displayedTracks) {
+                displayedTracks.mapIndexed { idx, t -> "sr_${t.id}_$idx" to t }.toMap()
+            }
+
+            LaunchedEffect(resultsListState, trackByKey) {
+                if (trackByKey.isEmpty()) return@LaunchedEffect
+                snapshotFlow {
+                    resultsListState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                        trackByKey[info.key as? String]
+                    }
+                }
+                    .distinctUntilChanged { old, new ->
+                        old.size == new.size && old.zip(new).all { (a, b) -> a.id == b.id }
+                    }
+                    .collect { visible ->
+                        if (visible.isNotEmpty()) {
+                            onVisibleTracksChanged(visible)
+                        }
+                    }
+            }
+
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -181,6 +214,7 @@ fun SearchScreen(
             }
 
             LazyColumn(
+                state = resultsListState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     top = 8.dp,

@@ -108,8 +108,10 @@ export const EQ_PRESETS = {
 };
 
 export class PulseEngine {
-    constructor({ audioEl, waveCanvas, waveScrubber, visualizerCanvas, playAnchors, onSeekRatio }) {
+    constructor({ audioEl, audioEls, waveCanvas, waveScrubber, visualizerCanvas, playAnchors, onSeekRatio }) {
         this.audioEl = audioEl;
+        this.audioEls = Array.isArray(audioEls) && audioEls.length > 0 ? audioEls.filter(Boolean) : [audioEl].filter(Boolean);
+        this.connectedAudioEls = new WeakSet();
         this.waveCanvas = waveCanvas;
         this.waveScrubber = waveScrubber;
         this.visualizerCanvas = visualizerCanvas;
@@ -140,10 +142,31 @@ export class PulseEngine {
         this.startLoop();
     }
 
+    attachAudioElement(el) {
+        if (!el || !this.ctx || !this.filters.length || this.connectedAudioEls.has(el)) return;
+        try {
+            const source = this.ctx.createMediaElementSource(el);
+            source.connect(this.filters[0]);
+            this.connectedAudioEls.add(el);
+        } catch {}
+    }
+
+    setActiveAudioEl(nextAudioEl) {
+        if (!nextAudioEl) return;
+        this.audioEl = nextAudioEl;
+        if (!this.audioEls.includes(nextAudioEl)) {
+            this.audioEls.push(nextAudioEl);
+        }
+        this.attachAudioElement(nextAudioEl);
+    }
+
     ensureAudioGraph() {
         if (this.ctx) {
             if (this.ctx.state === 'suspended') {
                 this.ctx.resume().catch(() => {});
+            }
+            for (const el of this.audioEls) {
+                this.attachAudioElement(el);
             }
             return;
         }
@@ -151,7 +174,6 @@ export class PulseEngine {
         if (!AudioCtx) return;
         try {
             this.ctx = new AudioCtx();
-            const source = this.ctx.createMediaElementSource(this.audioEl);
             this.filters = EQ_FREQUENCIES.map((freq, idx) => {
                 const node = this.ctx.createBiquadFilter();
                 if (idx === 0) node.type = 'lowshelf';
@@ -172,17 +194,19 @@ export class PulseEngine {
             this.analyser = this.ctx.createAnalyser();
             this.analyser.fftSize = 256;
             this.analyser.smoothingTimeConstant = 0.78;
-            let chain = source;
-            for (const filter of this.filters) {
-                chain.connect(filter);
-                chain = filter;
+            for (let i = 0; i < this.filters.length - 1; ++i) {
+                this.filters[i].connect(this.filters[i + 1]);
             }
-            chain.connect(this.compressor);
+            const lastFilter = this.filters[this.filters.length - 1];
+            lastFilter.connect(this.compressor);
             this.compressor.connect(this.normGainNode);
             this.normGainNode.connect(this.gainNode);
             this.gainNode.connect(this.analyser);
             this.analyser.connect(this.ctx.destination);
             this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+            for (const el of this.audioEls) {
+                this.attachAudioElement(el);
+            }
             this.applyEqNodes(true);
             this.applyLoudnessNodes(true);
         } catch {
