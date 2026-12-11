@@ -280,4 +280,52 @@ class ReliabilityFixesTest {
             nowPlayingQualitySubtitle(PlaybackUiState(bitrateKbps = 0, isPreviewFallback = false))
         )
     }
+
+    @Test
+    fun shouldAutoRetryPreviewFallback_allowsExactlyOneRetryWhenPreviewActive() {
+        val track = Track(
+            id = "t1",
+            title = "Blinding Lights",
+            artist = "The Weeknd",
+            previewUrl = "https://cdns-preview.dzcdn.net/sample.mp3"
+        )
+
+        assertTrue(
+            PlaybackController.shouldAutoRetryPreviewFallback(
+                track = track,
+                isPreviewFallback = true,
+                hasRetriedStream = false
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldAutoRetryPreviewFallback(
+                track = track,
+                isPreviewFallback = true,
+                hasRetriedStream = true
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldAutoRetryPreviewFallback(
+                track = track,
+                isPreviewFallback = false,
+                hasRetriedStream = false
+            )
+        )
+        assertFalse(
+            PlaybackController.shouldAutoRetryPreviewFallback(
+                track = null,
+                isPreviewFallback = true,
+                hasRetriedStream = false
+            )
+        )
+    }
+
+    @Test
+    fun computeUpgradeResumePositionMs_preservesPositionAndClampsNearTrackEnd() {
+        assertEquals(0L, PlaybackController.computeUpgradeResumePositionMs(0L, 200_000L))
+        assertEquals(0L, PlaybackController.computeUpgradeResumePositionMs(-500L, 200_000L))
+        assertEquals(12_400L, PlaybackController.computeUpgradeResumePositionMs(12_400L, 200_000L))
+        assertEquals(18_500L, PlaybackController.computeUpgradeResumePositionMs(25_000L, 20_000L))
+        assertEquals(9_000L, PlaybackController.computeUpgradeResumePositionMs(9_000L, 0L))
+    }
 }
