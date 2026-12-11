@@ -86,6 +86,8 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
     private var searchJob: Job? = null
+    private var searchPrefetchJob: Job? = null
+    private var visibleSearchPrefetchJob: Job? = null
     private var updateJob: Job? = null
     private var periodicUpdateJob: Job? = null
     private var latestReleaseCandidate: ParsedApkRelease? = null
@@ -96,6 +98,10 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     internal companion object {
         internal const val PERIODIC_UPDATE_CHECK_MS = 4L * 60L * 60L * 1000L
+        internal const val MAX_SEARCH_PREFETCH_COUNT = 5
+        internal const val MAX_VISIBLE_SEARCH_PREFETCH_COUNT = 3
+        internal const val SEARCH_PREFETCH_SETTLE_MS = 320L
+        internal const val VISIBLE_SEARCH_PREFETCH_SETTLE_MS = 280L
 
         internal fun isHomeFeedEmpty(feed: HomeFeed): Boolean =
             feed.topMixes.isEmpty() &&
@@ -137,6 +143,9 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
+        if (tab != MainTab.SEARCH) {
+            cancelSearchPrefetch()
+        }
         _ui.update { it.copy(activeTab = tab, detailStack = emptyList(), cacheStats = app.audioResolver.cacheStats()) }
     }
 
@@ -181,9 +190,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelSearchPrefetch() {
+        searchPrefetchJob?.cancel()
+        searchPrefetchJob = null
+        visibleSearchPrefetchJob?.cancel()
+        visibleSearchPrefetchJob = null
+    }
+
     fun onSearchQueryChange(newQuery: String) {
         _ui.update { it.copy(searchQuery = newQuery) }
         searchJob?.cancel()
+        cancelSearchPrefetch()
         if (newQuery.isBlank()) {
             _ui.update { it.copy(searchResult = null, isSearching = false) }
             return
@@ -198,10 +215,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         val q = _ui.value.searchQuery
         if (q.isBlank()) return
         searchJob?.cancel()
+        cancelSearchPrefetch()
         searchJob = viewModelScope.launch { executeSearch(q) }
     }
 
     private suspend fun executeSearch(query: String) {
+        cancelSearchPrefetch()
         _ui.update { it.copy(isSearching = true) }
         val deezer = runCatching { app.catalog.searchCatalog(query) }.getOrNull()
         val hasDeezerHits = deezer != null &&
@@ -218,6 +237,47 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _ui.update { it.copy(searchResult = finalResult, isSearching = false) }
+        if (finalResult.tracks.isNotEmpty()) {
+            scheduleSearchPrefetch(query, finalResult.tracks)
+        }
+    }
+
+    private fun scheduleSearchPrefetch(query: String, tracks: List<Track>) {
+        searchPrefetchJob?.cancel()
+        searchPrefetchJob = viewModelScope.launch {
+            app.audioResolver.prefetchTracksSerially(
+                tracks = tracks,
+                maxCount = MAX_SEARCH_PREFETCH_COUNT,
+                settleDelayMs = SEARCH_PREFETCH_SETTLE_MS,
+                shouldContinue = {
+                    _ui.value.activeTab == MainTab.SEARCH &&
+                        _ui.value.searchQuery == query &&
+                        !playback.value.isResolving
+                }
+            )
+        }
+    }
+
+    fun onVisibleSearchTracksChanged(tracks: List<Track>) {
+        visibleSearchPrefetchJob?.cancel()
+        if (tracks.isEmpty() || _ui.value.activeTab != MainTab.SEARCH || playback.value.isResolving) {
+            return
+        }
+        val query = _ui.value.searchQuery
+        val uncached = tracks.filterNot { app.audioResolver.isCached(it) }
+        if (uncached.isEmpty()) return
+        visibleSearchPrefetchJob = viewModelScope.launch {
+            app.audioResolver.prefetchTracksSerially(
+                tracks = uncached,
+                maxCount = MAX_VISIBLE_SEARCH_PREFETCH_COUNT,
+                settleDelayMs = VISIBLE_SEARCH_PREFETCH_SETTLE_MS,
+                shouldContinue = {
+                    _ui.value.activeTab == MainTab.SEARCH &&
+                        _ui.value.searchQuery == query &&
+                        !playback.value.isResolving
+                }
+            )
+        }
     }
 
     fun openArtist(artistId: String?, artistName: String) {
@@ -313,10 +373,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playTracks(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
+        cancelSearchPrefetch()
         app.playbackController.playTrackList(tracks, startIndex, shuffle)
     }
 
     fun startTrackRadio(track: Track) {
+        cancelSearchPrefetch()
         _toasts.tryEmit("Starting radio based on \"${track.title}\"...")
         app.playbackController.startTrackRadio(track) { count ->
             if (count > 0) {

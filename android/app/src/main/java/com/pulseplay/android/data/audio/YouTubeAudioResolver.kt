@@ -8,6 +8,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,6 +22,7 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class YouTubeAudioResolver(
@@ -27,6 +31,8 @@ class YouTubeAudioResolver(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val persistMutex = Mutex()
     private val inflightMutex = Mutex()
+    private val prefetchMutex = Mutex()
+    private val activeUserResolves = AtomicInteger(0)
 
     private val ytMap = ConcurrentHashMap<String, String>()
     private val streamCache = ConcurrentHashMap<String, ResolvedAudioStream>()
@@ -135,9 +141,35 @@ class YouTubeAudioResolver(
             }
             return score
         }
+        fun selectPrefetchCandidates(
+            tracks: List<Track>,
+            maxCount: Int,
+            isAlreadyCached: (Track) -> Boolean
+        ): List<Track> {
+            val cap = maxCount.coerceAtLeast(0)
+            if (cap == 0 || tracks.isEmpty()) return emptyList()
+            val seen = HashSet<String>()
+            val out = ArrayList<Track>(cap)
+            for (track in tracks) {
+                if (track.title.isBlank() && track.youtubeId.isBlank()) continue
+                val key = lookupKeyForTrack(track)
+                if (!seen.add(key)) continue
+                if (isAlreadyCached(track)) continue
+                out.add(track)
+                if (out.size >= cap) break
+            }
+            return out
+        }
     }
 
     fun cacheStats(): Pair<Int, Int> = Pair(ytMap.size, streamCache.size)
+
+    fun isCached(track: Track, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val cached = streamCache[lookupKeyForTrack(track)] ?: return false
+        return cached.expiresAtMs > nowMs
+    }
+
+    fun hasActiveUserResolve(): Boolean = activeUserResolves.get() > 0
 
     suspend fun clearCaches() {
         ytMap.clear()
@@ -154,7 +186,11 @@ class YouTubeAudioResolver(
         return removed
     }
 
-    suspend fun resolveTrack(track: Track, forceRefresh: Boolean = false): Result<ResolvedAudioStream> {
+    suspend fun resolveTrack(
+        track: Track,
+        forceRefresh: Boolean = false,
+        isBackgroundPrefetch: Boolean = false
+    ): Result<ResolvedAudioStream> {
         val lookupKey = lookupKeyForTrack(track)
 
         if (forceRefresh) {
@@ -167,48 +203,106 @@ class YouTubeAudioResolver(
             }
         }
 
-        val (deferred, isOwner) = inflightMutex.withLock {
-            val existing = inflight[lookupKey]
-            if (existing != null) {
-                existing to false
-            } else {
-                val created = CompletableDeferred<Result<ResolvedAudioStream>>()
-                inflight[lookupKey] = created
-                created to true
-            }
+        if (isBackgroundPrefetch && hasActiveUserResolve()) {
+            return Result.failure(IllegalStateException("Background prefetch yielded to active playback."))
         }
 
-        if (!isOwner) return deferred.await()
-
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                val videoId = resolveVideoId(track, lookupKey)
-                val resolved = extractBestAudioStream(videoId)
-                streamCache[lookupKey] = resolved
-                if (streamCache.size > MAX_STREAM_CACHE) {
-                    val stale = streamCache.entries
-                        .sortedBy { it.value.expiresAtMs }
-                        .take(streamCache.size - MAX_STREAM_CACHE + 50)
-                        .map { it.key }
-                    stale.forEach { streamCache.remove(it) }
+        if (!isBackgroundPrefetch) {
+            activeUserResolves.incrementAndGet()
+        }
+        try {
+            val (deferred, isOwner) = inflightMutex.withLock {
+                val existing = inflight[lookupKey]
+                if (existing != null) {
+                    existing to false
+                } else {
+                    val created = CompletableDeferred<Result<ResolvedAudioStream>>()
+                    inflight[lookupKey] = created
+                    created to true
                 }
-                scope.launch { persistCache() }
-                resolved
+            }
+
+            if (!isOwner) return deferred.await()
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val videoId = resolveVideoId(track, lookupKey)
+                    val resolved = extractBestAudioStream(videoId)
+                    streamCache[lookupKey] = resolved
+                    if (streamCache.size > MAX_STREAM_CACHE) {
+                        val stale = streamCache.entries
+                            .sortedBy { it.value.expiresAtMs }
+                            .take(streamCache.size - MAX_STREAM_CACHE + 50)
+                            .map { it.key }
+                        stale.forEach { streamCache.remove(it) }
+                    }
+                    scope.launch { persistCache() }
+                    resolved
+                }
+            }
+
+            inflightMutex.withLock { inflight.remove(lookupKey) }
+            deferred.complete(result)
+            return result
+        } finally {
+            if (!isBackgroundPrefetch) {
+                activeUserResolves.decrementAndGet()
             }
         }
+    }
 
-        inflightMutex.withLock { inflight.remove(lookupKey) }
-        deferred.complete(result)
-        return result
+    suspend fun prefetchTracksSerially(
+        tracks: List<Track>,
+        maxCount: Int,
+        settleDelayMs: Long = 350L,
+        interTrackDelayMs: Long = 220L,
+        shouldContinue: () -> Boolean = { true },
+        resolveOverride: (suspend (Track) -> Result<ResolvedAudioStream>)? = null
+    ): Int {
+        val candidates = selectPrefetchCandidates(tracks, maxCount) { isCached(it) }
+        if (candidates.isEmpty()) return 0
+        if (settleDelayMs > 0L) {
+            delay(settleDelayMs)
+        }
+        if (!currentCoroutineContext().isActive || !shouldContinue() || hasActiveUserResolve()) {
+            return 0
+        }
+        return prefetchMutex.withLock {
+            var resolvedCount = 0
+            for ((idx, track) in candidates.withIndex()) {
+                if (!currentCoroutineContext().isActive || !shouldContinue() || hasActiveUserResolve()) {
+                    break
+                }
+                if (isCached(track)) continue
+                val res = if (resolveOverride != null) {
+                    runCatching { resolveOverride(track) }.getOrElse { Result.failure(it) }
+                } else {
+                    runCatching { resolveTrack(track, forceRefresh = false, isBackgroundPrefetch = true) }
+                        .getOrElse { Result.failure(it) }
+                }
+                if (res.isSuccess) {
+                    resolvedCount += 1
+                }
+                if (idx < candidates.lastIndex && interTrackDelayMs > 0L) {
+                    if (!currentCoroutineContext().isActive || !shouldContinue() || hasActiveUserResolve()) {
+                        break
+                    }
+                    delay(interTrackDelayMs)
+                }
+            }
+            resolvedCount
+        }
     }
 
     fun prefetchTracks(tracks: List<Track>, maxCount: Int = 1) {
-        val batch = tracks.take(maxCount.coerceAtLeast(0))
-        if (batch.isEmpty()) return
+        if (tracks.isEmpty() || maxCount <= 0) return
         scope.launch {
-            for (track in batch) {
-                runCatching { resolveTrack(track) }
-            }
+            prefetchTracksSerially(
+                tracks = tracks,
+                maxCount = maxCount,
+                settleDelayMs = 0L,
+                interTrackDelayMs = 200L
+            )
         }
     }
 

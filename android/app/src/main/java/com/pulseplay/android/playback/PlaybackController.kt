@@ -84,10 +84,12 @@ class PlaybackController(
     private var controller: MediaController? = null
     private var resolveJob: Job? = null
     private var previewAutoRetryJob: Job? = null
+    private var upcomingPrefetchJob: Job? = null
     private var connectJob: Job? = null
     private var accentJob: Job? = null
     private var sponsorJob: Job? = null
     private var autoplayJob: Job? = null
+    private var prebufferedNext: PrebufferedNextTrack? = null
     private var currentSourceIsPreview: Boolean = false
     private var hasRetriedStreamForCurrentTrack: Boolean = false
     private var playbackToken: Long = 0L
@@ -99,16 +101,65 @@ class PlaybackController(
     private var statsLastTickWallMs: Long = 0L
     private var statsLastFlushedSec: Int = 0
 
+    internal data class PrebufferedNextTrack(
+        val queueIndex: Int,
+        val track: Track,
+        val streamUrl: String,
+        val videoId: String,
+        val bitrateKbps: Int,
+        val durationMs: Long
+    )
+
     internal companion object {
         private const val SKIP_NOTICE_DURATION_MS = 6_000L
         private const val STATS_CHECKPOINT_INTERVAL_SEC = 20
         internal const val PREVIEW_AUTO_RETRY_DELAY_MS = 2_500L
+        internal const val MAX_PLAYLIST_PRELOAD_AHEAD = 3
+        internal const val UPCOMING_PRELOAD_START_DELAY_MS = 1_200L
+        internal const val UPCOMING_RESOLVE_GAP_MS = 450L
 
         internal const val REASON_YOUTUBE_SIGN_IN = "YouTube asked for sign-in verification"
         internal const val REASON_YOUTUBE_RATE_LIMIT = "YouTube temporarily limited requests"
         internal const val REASON_STREAM_UNREACHABLE = "Full audio stream couldn't be reached"
         internal const val REASON_NO_FULL_MATCH = "No full audio match was found"
         internal const val REASON_STREAM_UNAVAILABLE = "Full stream unavailable right now"
+
+        internal fun computeUpcomingIndices(
+            queueSize: Int,
+            currentIndex: Int,
+            repeatMode: RepeatMode,
+            shuffleEnabled: Boolean,
+            maxCount: Int = MAX_PLAYLIST_PRELOAD_AHEAD
+        ): List<Int> {
+            if (queueSize <= 1 || currentIndex !in 0 until queueSize || maxCount <= 0) return emptyList()
+            if (repeatMode == RepeatMode.ONE || shuffleEnabled) return emptyList()
+            val out = ArrayList<Int>(maxCount)
+            for (offset in 1..maxCount) {
+                val candidate = currentIndex + offset
+                val resolvedIdx = when {
+                    candidate < queueSize -> candidate
+                    repeatMode == RepeatMode.ALL -> candidate % queueSize
+                    else -> break
+                }
+                if (resolvedIdx == currentIndex || resolvedIdx in out) break
+                out.add(resolvedIdx)
+            }
+            return out
+        }
+
+        internal fun shouldPromotePrebufferedNext(
+            prebuffered: PrebufferedNextTrack?,
+            targetIndex: Int,
+            targetTrack: Track?,
+            mediaItemCount: Int,
+            currentMediaItemIndex: Int
+        ): Boolean =
+            prebuffered != null &&
+                targetTrack != null &&
+                prebuffered.queueIndex == targetIndex &&
+                prebuffered.track.id == targetTrack.id &&
+                mediaItemCount > 1 &&
+                currentMediaItemIndex == 0
 
         internal fun selectPreviewFallbackUrl(
             track: Track?,
@@ -194,7 +245,29 @@ class PlaybackController(
             }
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) return
+            val promoted = prebufferedNext ?: return
+            val mc = controller ?: return
+            if (mediaItem?.mediaId != promoted.track.id) return
+            promotePrebufferedNext(promoted, mc, seekToQueuedItem = false)
+        }
+
         override fun onPlayerError(error: PlaybackException) {
+            val promoted = prebufferedNext
+            if (promoted != null && controller?.currentMediaItemIndex == 1) {
+                prebufferedNext = null
+                currentSourceIsPreview = false
+                hasRetriedStreamForCurrentTrack = false
+                _state.update {
+                    it.copy(
+                        currentTrack = promoted.track,
+                        currentIndex = promoted.queueIndex,
+                        positionMs = 0L,
+                        durationMs = promoted.durationMs
+                    )
+                }
+            }
             val track = _state.value.currentTrack
             val wasPreview = currentSourceIsPreview
             val token = playbackToken
@@ -251,6 +324,7 @@ class PlaybackController(
     fun playTrackList(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
         if (tracks.isEmpty()) return
         autoplayJob?.cancel()
+        clearPrebufferedNext(removeFromPlayer = true)
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
         _state.update {
             it.copy(
@@ -291,6 +365,9 @@ class PlaybackController(
                     val unique = related.filter { existingIds.add(it.id) }
                     current.copy(queue = current.queue + unique, isAutoplayLoading = false)
                 }
+                if (token == playbackToken && !_state.value.isResolving && !currentSourceIsPreview) {
+                    scheduleUpcomingPreload(token)
+                }
             } else {
                 _state.update { it.copy(isAutoplayLoading = false) }
             }
@@ -299,9 +376,13 @@ class PlaybackController(
     }
 
     fun addToQueue(track: Track) {
+        val wasAtEnd = _state.value.let { it.currentIndex >= 0 && it.currentIndex == it.queue.lastIndex }
         _state.update { s ->
             if (s.queue.any { it.id == track.id }) s
             else s.copy(queue = s.queue + track)
+        }
+        if (wasAtEnd && !_state.value.isResolving && !currentSourceIsPreview) {
+            scheduleUpcomingPreload(playbackToken)
         }
     }
 
@@ -347,6 +428,21 @@ class PlaybackController(
         val s = _state.value
         if (s.queue.isEmpty()) return
         val nextIdx = computeNextIndex(s, manual = true) ?: return
+        val mc = controller
+        val promoted = prebufferedNext
+        if (
+            mc != null &&
+            shouldPromotePrebufferedNext(
+                prebuffered = promoted,
+                targetIndex = nextIdx,
+                targetTrack = s.queue.getOrNull(nextIdx),
+                mediaItemCount = mc.mediaItemCount,
+                currentMediaItemIndex = mc.currentMediaItemIndex
+            )
+        ) {
+            promotePrebufferedNext(promoted!!, mc, seekToQueuedItem = true)
+            return
+        }
         loadAndPlayIndex(nextIdx)
     }
 
@@ -369,6 +465,10 @@ class PlaybackController(
 
     fun toggleShuffle() {
         _state.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        clearPrebufferedNext(removeFromPlayer = true)
+        if (_state.value.currentTrack != null && !_state.value.isResolving && !currentSourceIsPreview) {
+            scheduleUpcomingPreload(playbackToken)
+        }
     }
 
     fun cycleRepeatMode() {
@@ -379,6 +479,10 @@ class PlaybackController(
                 RepeatMode.ONE -> RepeatMode.OFF
             }
             s.copy(repeatMode = next)
+        }
+        clearPrebufferedNext(removeFromPlayer = true)
+        if (_state.value.currentTrack != null && !_state.value.isResolving && !currentSourceIsPreview) {
+            scheduleUpcomingPreload(playbackToken)
         }
     }
 
@@ -466,6 +570,7 @@ class PlaybackController(
         resolveJob?.cancel()
         previewAutoRetryJob?.cancel()
         sponsorJob?.cancel()
+        clearPrebufferedNext(removeFromPlayer = true)
         ignoredSegmentUuids.clear()
         currentSourceIsPreview = false
         hasRetriedStreamForCurrentTrack = forceRefreshStream
@@ -555,6 +660,8 @@ class PlaybackController(
 
             if (shouldAutoRetryPreviewFallback(track, isPreviewFallback, hasRetriedStreamForCurrentTrack)) {
                 scheduleAutoRetryFromPreview(track, token)
+            } else if (!isPreviewFallback) {
+                scheduleUpcomingPreload(token)
             }
 
             val vid = resolvedVideoId
@@ -615,6 +722,7 @@ class PlaybackController(
                             }
                         }
                     }
+                    scheduleUpcomingPreload(token)
                 },
                 onFailure = { err ->
                     if (token == playbackToken) {
@@ -688,6 +796,7 @@ class PlaybackController(
                             }
                         }
                     }
+                    scheduleUpcomingPreload(token)
                 },
                 onFailure = { retryErr ->
                     val fallbackUrl = selectPreviewFallbackUrl(track, currentSourceIsPreview = false)
@@ -774,6 +883,175 @@ class PlaybackController(
         }
     }
 
+    private fun buildMediaItem(track: Track, streamUrl: String): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+            .setAlbumTitle(track.album)
+            .apply {
+                if (track.image.isNotBlank()) {
+                    setArtworkUri(Uri.parse(track.image))
+                }
+            }
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(streamUrl)
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun clearPrebufferedNext(removeFromPlayer: Boolean) {
+        upcomingPrefetchJob?.cancel()
+        upcomingPrefetchJob = null
+        prebufferedNext = null
+        if (!removeFromPlayer) return
+        val mc = controller ?: return
+        val keepUntil = mc.currentMediaItemIndex + 1
+        if (mc.mediaItemCount > keepUntil) {
+            mc.removeMediaItems(keepUntil, mc.mediaItemCount)
+        }
+    }
+
+    private fun promotePrebufferedNext(
+        promoted: PrebufferedNextTrack,
+        mc: MediaController,
+        seekToQueuedItem: Boolean
+    ) {
+        statsLastTickWallMs = 0L
+        flushListeningSession(force = true)
+        beginListeningSession(promoted.track)
+
+        val token = ++playbackToken
+        resolveJob?.cancel()
+        previewAutoRetryJob?.cancel()
+        sponsorJob?.cancel()
+        upcomingPrefetchJob?.cancel()
+        upcomingPrefetchJob = null
+        prebufferedNext = null
+        ignoredSegmentUuids.clear()
+        currentSourceIsPreview = false
+        hasRetriedStreamForCurrentTrack = false
+
+        if (seekToQueuedItem) {
+            mc.seekTo(1, 0L)
+            mc.play()
+        }
+        if (mc.mediaItemCount > 1 && mc.currentMediaItemIndex > 0) {
+            mc.removeMediaItem(0)
+        }
+
+        val durMs = mc.duration.takeIf { it > 0L } ?: promoted.durationMs
+        _state.update {
+            it.copy(
+                currentTrack = promoted.track,
+                currentIndex = promoted.queueIndex,
+                isResolving = false,
+                isBuffering = false,
+                positionMs = 0L,
+                durationMs = durMs,
+                bitrateKbps = promoted.bitrateKbps,
+                errorMessage = null,
+                isPreviewFallback = false,
+                isAutoRetryingPreview = false,
+                previewFallbackReason = null,
+                skipSegments = emptyList(),
+                lastSkippedSegment = null
+            )
+        }
+
+        extractAdaptiveAccent(promoted.track.image)
+        if (promoted.videoId.isNotBlank() && store.settings.value.sponsorblockEnabled) {
+            sponsorJob = scope.launch {
+                val segments = sponsorBlockClient.getSegments(promoted.videoId)
+                if (token == playbackToken) {
+                    _state.update { it.copy(skipSegments = segments) }
+                }
+            }
+        }
+        scope.launch(Dispatchers.IO) { store.recordPlayedTrack(promoted.track) }
+        scheduleUpcomingPreload(token)
+    }
+
+    private fun scheduleUpcomingPreload(token: Long) {
+        upcomingPrefetchJob?.cancel()
+        upcomingPrefetchJob = scope.launch {
+            delay(UPCOMING_PRELOAD_START_DELAY_MS)
+            val snapshot = _state.value
+            if (token != playbackToken || snapshot.isResolving || currentSourceIsPreview) return@launch
+
+            val upcomingIndices = computeUpcomingIndices(
+                queueSize = snapshot.queue.size,
+                currentIndex = snapshot.currentIndex,
+                repeatMode = snapshot.repeatMode,
+                shuffleEnabled = snapshot.shuffleEnabled,
+                maxCount = MAX_PLAYLIST_PRELOAD_AHEAD
+            )
+            if (upcomingIndices.isEmpty()) {
+                clearPrebufferedNext(removeFromPlayer = true)
+                return@launch
+            }
+
+            val nextIndex = upcomingIndices.first()
+            val nextTrack = snapshot.queue.getOrNull(nextIndex) ?: return@launch
+            val alreadyQueued = prebufferedNext?.let {
+                it.queueIndex == nextIndex && it.track.id == nextTrack.id
+            } == true
+
+            if (!alreadyQueued) {
+                val resolved = audioResolver.resolveTrack(
+                    track = nextTrack,
+                    forceRefresh = false,
+                    isBackgroundPrefetch = true
+                )
+                val stream = resolved.getOrNull()
+                val latest = _state.value
+                val mc = controller
+                if (
+                    stream != null &&
+                    token == playbackToken &&
+                    !latest.isResolving &&
+                    !currentSourceIsPreview &&
+                    latest.currentIndex == snapshot.currentIndex &&
+                    latest.repeatMode == snapshot.repeatMode &&
+                    latest.shuffleEnabled == snapshot.shuffleEnabled &&
+                    latest.queue.getOrNull(nextIndex)?.id == nextTrack.id &&
+                    mc != null &&
+                    mc.mediaItemCount >= 1 &&
+                    mc.currentMediaItemIndex == 0 &&
+                    mc.currentMediaItem?.mediaId == latest.currentTrack?.id
+                ) {
+                    if (mc.mediaItemCount > 1) {
+                        mc.removeMediaItems(1, mc.mediaItemCount)
+                    }
+                    val nextMediaItem = buildMediaItem(nextTrack, stream.streamUrl)
+                    mc.addMediaItem(nextMediaItem)
+                    val durMs = if (stream.durationSec > 0L) stream.durationSec * 1000L else nextTrack.durationMs
+                    prebufferedNext = PrebufferedNextTrack(
+                        queueIndex = nextIndex,
+                        track = nextTrack,
+                        streamUrl = stream.streamUrl,
+                        videoId = stream.videoId,
+                        bitrateKbps = stream.bitrateKbps,
+                        durationMs = durMs
+                    )
+                }
+            }
+
+            val laterTracks = upcomingIndices.drop(1).mapNotNull { _state.value.queue.getOrNull(it) }
+            if (laterTracks.isNotEmpty() && token == playbackToken && !_state.value.isResolving) {
+                audioResolver.prefetchTracksSerially(
+                    tracks = laterTracks,
+                    maxCount = laterTracks.size,
+                    settleDelayMs = UPCOMING_RESOLVE_GAP_MS,
+                    interTrackDelayMs = UPCOMING_RESOLVE_GAP_MS,
+                    shouldContinue = { token == playbackToken && !_state.value.isResolving }
+                )
+            }
+        }
+    }
+
     private fun prepareAndPlayMediaItem(
         mc: MediaController,
         track: Track,
@@ -786,22 +1064,7 @@ class PlaybackController(
         playWhenReady: Boolean = true
     ) {
         currentSourceIsPreview = isPreview
-        val metadata = MediaMetadata.Builder()
-            .setTitle(track.title)
-            .setArtist(track.artist)
-            .setAlbumTitle(track.album)
-            .apply {
-                if (track.image.isNotBlank()) {
-                    setArtworkUri(Uri.parse(track.image))
-                }
-            }
-            .build()
-
-        val mediaItem = MediaItem.Builder()
-            .setMediaId(track.id)
-            .setUri(streamUrl)
-            .setMediaMetadata(metadata)
-            .build()
+        val mediaItem = buildMediaItem(track, streamUrl)
 
         if (startPositionMs > 0L) {
             mc.setMediaItem(mediaItem, startPositionMs)
