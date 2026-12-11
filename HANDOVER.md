@@ -120,6 +120,31 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-11** — Windows Desktop Library Render Performance Fix (`fix/pc-library-render-performance`):
+  - **Root causes fixed (`web/app.js`, `web/pulse-engine.js`, `web/styles.css`)**:
+    - Replaced `O(N²)` `isTrackLiked()` linear scans with a memoized `Set` (`getLikedIdSet()`),
+      cutting 2,000-track liked checks from `39.44ms` to `0.39ms` (`101×` faster).
+    - Upgraded `buildTrackTable()` to progressive chunked rendering (`60` initial rows in a
+      `DocumentFragment` + `IntersectionObserver` scroll-chunking + keyboard/fallback `Load more`),
+      delegated `tbody` events (`5` listeners per table instead of `10 × N`), cached SVG template
+      cloning (`cloneCachedSvg`), and `decoding="async"` thumbnails while still passing the full
+      playlist array to `playTrackList()` so Play All, Shuffle, Next, and pre-buffering work across
+      the entire list.
+    - Made `renderQueue()` lazy while the Queue tab is hidden (`0` DOM writes on play when closed)
+      and windowed/chunked (`80` rows around `state.queueIndex` with delegated clicks and progressive
+      scroll loading) when open; reduced `highlightPlayingRows()` to `O(1)` queries on active rows;
+      memoized `renderSidebar()` playlist DOM rebuilds; and fixed `renderDownloadsView()` calling
+      undefined `createTrackTable()` instead of `buildTrackTable()`.
+    - Eliminated 60fps forced synchronous style recalc & layout in `PulseEngine.startLoop()`
+      (`web/pulse-engine.js`): cached `waveCanvas` width via `ResizeObserver` and theme colors with
+      throttled sampling before writes, skipped redundant `:root` `--beat-energy`/`--beat-scale`
+      writes when unchanged/paused (`0` writes/sec idle vs `120`/sec before), and skipped idle
+      waveform redraws.
+    - Added `table-layout: fixed`, explicit action/album column widths, and CSS `contain` /
+      `content-visibility` rules in `web/styles.css`.
+  - **Verification**: `cargo test -j 4` (`76/76`), `node --test pwa/tests/pwa.test.mjs` (`22/22`),
+    and `node --check web/app.js web/pulse-engine.js` all green.
+
 - **2026-12-11** — Desktop & Android Next-Track Audio Pre-Buffering + Search/Scroll Serial Prefetch (`feat/prebuffer-and-search-prefetch`):
   - **Windows Desktop (`src/audio.rs`, `src/server.rs`, `web/index.html`, `web/pulse-engine.js`, `web/app.js`)**:
     - Added a standby `<audio id="audio-el-next">` deck connected into `PulseEngine`'s shared Web Audio

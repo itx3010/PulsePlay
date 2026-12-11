@@ -137,9 +137,52 @@ export class PulseEngine {
         this.normGainNode = null;
         this.skipSegments = [];
         this.trackDurationSec = 0;
+        this.cachedWaveWidth = 320;
+        this.cachedThemeRgb = '255, 61, 104';
+        this.cachedSecondary = '#22f0c4';
+        this.lastThemeSampleMs = 0;
+        this.lastBeatEnergyStr = '';
+        this.lastBeatScaleStr = '';
+        this.waveformDirty = true;
+        this.waveResizeObserver = null;
 
+        this.observeWaveCanvas();
+        this.refreshThemeColors(true);
         this.bindScrubber();
         this.startLoop();
+    }
+
+    observeWaveCanvas() {
+        const canvas = this.waveCanvas;
+        if (!canvas) return;
+        const measured = Math.round(canvas.clientWidth || 0);
+        if (measured > 0) this.cachedWaveWidth = Math.max(120, measured);
+        if (typeof ResizeObserver === 'function') {
+            this.waveResizeObserver = new ResizeObserver((entries) => {
+                for (const entry of entries) {
+                    const width = Math.round(entry.contentRect?.width || 0);
+                    if (width > 0 && width !== this.cachedWaveWidth) {
+                        this.cachedWaveWidth = Math.max(120, width);
+                        this.waveformDirty = true;
+                    }
+                }
+            });
+            this.waveResizeObserver.observe(canvas);
+        }
+    }
+
+    refreshThemeColors(force = false) {
+        const now = performance.now();
+        if (!force && now - this.lastThemeSampleMs < 350) return;
+        this.lastThemeSampleMs = now;
+        const style = getComputedStyle(document.documentElement);
+        const rgb = style.getPropertyValue('--dynamic-rgb').trim() || '255, 61, 104';
+        const secondary = style.getPropertyValue('--secondary').trim() || '#22f0c4';
+        if (rgb !== this.cachedThemeRgb || secondary !== this.cachedSecondary) {
+            this.cachedThemeRgb = rgb;
+            this.cachedSecondary = secondary;
+            this.waveformDirty = true;
+        }
     }
 
     attachAudioElement(el) {
@@ -307,12 +350,17 @@ export class PulseEngine {
 
     setTrackSeed(seed) {
         this.profile = generateHeartbeatProfile(seed || 'pulseplay', 72);
+        this.waveformDirty = true;
         this.drawWaveform();
     }
 
     setProgress(ratio) {
         if (!this.dragging) {
-            this.progress = Math.max(0, Math.min(1, Number(ratio) || 0));
+            const next = Math.max(0, Math.min(1, Number(ratio) || 0));
+            if (Math.abs(next - this.progress) > 0.0005) {
+                this.progress = next;
+                this.waveformDirty = true;
+            }
         }
     }
 
@@ -370,8 +418,9 @@ export class PulseEngine {
     drawWaveform() {
         const canvas = this.waveCanvas;
         if (!canvas) return;
+        this.waveformDirty = false;
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const w = Math.max(120, Math.round(canvas.clientWidth || 320));
+        const w = Math.max(120, this.cachedWaveWidth || 320);
         const h = 24;
         if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
             canvas.width = w * dpr;
@@ -381,9 +430,8 @@ export class PulseEngine {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, w, h);
 
-        const style = getComputedStyle(document.documentElement);
-        const rgb = style.getPropertyValue('--dynamic-rgb').trim() || '255, 61, 104';
-        const secondary = style.getPropertyValue('--secondary').trim() || '#22f0c4';
+        const rgb = this.cachedThemeRgb;
+        const secondary = this.cachedSecondary;
 
         const n = this.profile.length;
         const step = w / n;
@@ -429,15 +477,14 @@ export class PulseEngine {
 
     drawFullVisualizer() {
         const canvas = this.visualizerCanvas;
-        if (!canvas || canvas.offsetParent === null) return;
+        if (!canvas || canvas.closest('.hidden')) return;
         const ctx = canvas.getContext('2d');
         const w = canvas.width;
         const h = canvas.height;
         ctx.clearRect(0, 0, w, h);
 
-        const style = getComputedStyle(document.documentElement);
-        const rgb = style.getPropertyValue('--dynamic-rgb').trim() || '255, 61, 104';
-        const secondary = style.getPropertyValue('--secondary').trim() || '#22f0c4';
+        const rgb = this.cachedThemeRgb;
+        const secondary = this.cachedSecondary;
 
         const bars = 48;
         const gap = 4;
@@ -461,15 +508,15 @@ export class PulseEngine {
 
     startLoop() {
         const tick = (now) => {
-            if (!this.audioEl.paused && this.analyser && this.freqData) {
+            this.refreshThemeColors(false);
+            const playing = Boolean(this.audioEl && !this.audioEl.paused);
+            if (playing && this.analyser && this.freqData) {
                 this.analyser.getByteFrequencyData(this.freqData);
-                // Measure low bass bins (roughly 40–180 Hz)
                 let bassSum = 0;
                 for (let i = 1; i <= 7; ++i) bassSum += this.freqData[i];
                 const bass = bassSum / (7 * 255);
                 this.energy = this.energy * 0.72 + bass * 0.28;
 
-                // Beat spike trigger
                 if (bass > 0.56 && bass - this.prevBass > 0.075 && now - this.lastBeatMs > 230) {
                     this.lastBeatMs = now;
                     this.spawnBeatRing();
@@ -477,16 +524,29 @@ export class PulseEngine {
                 this.prevBass = bass;
             } else {
                 this.energy *= 0.88;
+                if (this.energy < 0.002) this.energy = 0;
                 this.prevBass = 0;
             }
 
             const root = document.documentElement;
             const clamped = Math.min(1, Math.max(0, this.energy));
-            root.style.setProperty('--beat-energy', clamped.toFixed(3));
-            root.style.setProperty('--beat-scale', REDUCED_MOTION ? '1' : (1 + clamped * 0.032).toFixed(4));
+            const energyStr = clamped.toFixed(2);
+            const scaleStr = REDUCED_MOTION ? '1' : (1 + clamped * 0.032).toFixed(3);
+            if (energyStr !== this.lastBeatEnergyStr) {
+                this.lastBeatEnergyStr = energyStr;
+                root.style.setProperty('--beat-energy', energyStr);
+            }
+            if (scaleStr !== this.lastBeatScaleStr) {
+                this.lastBeatScaleStr = scaleStr;
+                root.style.setProperty('--beat-scale', scaleStr);
+            }
 
-            this.drawWaveform();
-            this.drawFullVisualizer();
+            if (playing || clamped > 0 || this.waveformDirty) {
+                this.drawWaveform();
+            }
+            if (this.visualizerCanvas && !this.visualizerCanvas.closest('.hidden')) {
+                this.drawFullVisualizer();
+            }
             this.rafId = requestAnimationFrame(tick);
         };
         this.rafId = requestAnimationFrame(tick);
