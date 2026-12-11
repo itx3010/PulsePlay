@@ -1713,9 +1713,12 @@ async fn handle_sponsorblock(
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct PrefetchBody {
     #[serde(default)]
     tracks: Vec<ResolveBody>,
+    #[serde(default)]
+    wait: bool,
 }
 
 async fn handle_prefetch(
@@ -1735,6 +1738,10 @@ async fn handle_prefetch(
         .collect();
     let queued = items.len();
     let audio = Arc::clone(&state.audio);
+    if body.wait {
+        let resolved = audio.prefetch_tracks(items).await;
+        return json_ok(json!({ "ok": true, "queued": queued, "resolved": resolved }));
+    }
     tokio::spawn(async move {
         let _ = audio.prefetch_tracks(items).await;
     });

@@ -300,6 +300,7 @@ pub struct AudioResolver {
     local_index: RwLock<Vec<LocalAudioItem>>,
     inflight: Arc<StdMutex<InflightMap>>,
     prefetching: Arc<StdMutex<HashSet<String>>>,
+    prefetch_lock: Arc<Mutex<()>>,
 }
 
 struct PrefetchGuard {
@@ -356,6 +357,7 @@ impl AudioResolver {
             local_index: RwLock::new(Vec::new()),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             prefetching: Arc::new(StdMutex::new(HashSet::new())),
+            prefetch_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -961,8 +963,20 @@ impl AudioResolver {
         val.unwrap_or_else(|| Err("Audio resolution failed.".to_string()))
     }
 
+    pub fn has_active_user_resolve(&self) -> bool {
+        self.inflight
+            .lock()
+            .map(|guard| !guard.is_empty())
+            .unwrap_or(false)
+    }
+
     pub async fn prefetch_tracks(self: &Arc<Self>, tracks: Vec<ResolveInput>) -> usize {
-        if tracks.is_empty() {
+        if tracks.is_empty() || self.has_active_user_resolve() {
+            return 0;
+        }
+
+        let _prefetch_slot = self.prefetch_lock.lock().await;
+        if self.has_active_user_resolve() {
             return 0;
         }
 
@@ -1033,7 +1047,7 @@ impl AudioResolver {
             keys: reserved_keys,
         };
 
-        if batch_items.is_empty() {
+        if batch_items.is_empty() || self.has_active_user_resolve() {
             return 0;
         }
 
@@ -1204,8 +1218,11 @@ fn pick_best_extracted_item(items: Vec<ExtractedItem>) -> Option<ExtractedItem> 
 mod tests {
     use super::{
         is_playable_direct_stream_url, normalize_stream_content_type, pick_best_extracted_item,
-        ExtractedItem, YTDLP_EXTRACTOR_PROFILES, YTDLP_VERSION_TIMEOUT,
+        AudioResolver, ExtractedItem, ResolveInput, YTDLP_EXTRACTOR_PROFILES,
+        YTDLP_VERSION_TIMEOUT,
     };
+    use std::sync::Arc;
+    use tokio::sync::watch;
 
     #[test]
     fn test_playable_direct_stream_url_rejects_hls_manifests() {
@@ -1273,5 +1290,36 @@ mod tests {
         };
         let picked = pick_best_extracted_item(vec![short_clip, full_track]).expect("picked");
         assert_eq!(picked.youtube_id, "full0000002");
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_yields_when_user_resolve_inflight() {
+        let resolver = Arc::new(AudioResolver::new(reqwest::Client::new(), None));
+        assert!(!resolver.has_active_user_resolve());
+
+        let (_tx, rx) = watch::channel(None);
+        resolver
+            .inflight
+            .lock()
+            .expect("inflight lock")
+            .insert("active_track".to_string(), rx);
+        assert!(resolver.has_active_user_resolve());
+
+        let count = resolver
+            .prefetch_tracks(vec![ResolveInput {
+                id: "bg_track".to_string(),
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                youtube_id: "dQw4w9WgXcQ".to_string(),
+            }])
+            .await;
+        assert_eq!(count, 0);
+
+        resolver
+            .inflight
+            .lock()
+            .expect("inflight lock")
+            .remove("active_track");
+        assert!(!resolver.has_active_user_resolve());
     }
 }
