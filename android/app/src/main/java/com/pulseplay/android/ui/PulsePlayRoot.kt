@@ -419,6 +419,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                     onStartRadio = viewModel::startTrackRadio,
                     onUndoSponsorSkip = viewModel::undoLastSponsorSkip,
                     onDismissSponsorSkip = viewModel::dismissSponsorSkipNotice,
+                    onRetryFullStream = viewModel::retryCurrentTrackFullStream,
                     onOpenArtist = viewModel::openArtist,
                     onSelectQueueIndex = viewModel::selectQueueIndex,
                     onToggleEq = viewModel::setEqEnabled,

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,6 +68,7 @@ import com.pulseplay.android.data.model.AppSettings
 import com.pulseplay.android.data.model.RepeatMode
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.playback.BeatTelemetry
+import com.pulseplay.android.playback.PlaybackController
 import com.pulseplay.android.playback.PlaybackUiState
 import com.pulseplay.android.ui.theme.LocalPulseTheme
 import com.pulseplay.android.ui.theme.PulseThemeSpec
@@ -75,6 +78,12 @@ internal fun nowPlayingBackdropBaseColor(theme: PulseThemeSpec): Color =
 
 internal fun nowPlayingGlowAlpha(energy: Float): Float =
     (0.30f + energy.coerceIn(0f, 1f) * 0.14f).coerceAtMost(0.46f)
+
+internal fun nowPlayingQualitySubtitle(playback: PlaybackUiState): String? = when {
+    playback.isPreviewFallback -> "30s Preview · ${playback.bitrateKbps.coerceAtLeast(128)} kbps"
+    playback.bitrateKbps > 0 -> "${playback.bitrateKbps} kbps · Ad-Free"
+    else -> null
+}
 
 @Composable
 fun NowPlayingOverlay(
@@ -96,6 +105,7 @@ fun NowPlayingOverlay(
     onStartRadio: (Track) -> Unit,
     onUndoSponsorSkip: () -> Unit,
     onDismissSponsorSkip: () -> Unit,
+    onRetryFullStream: () -> Unit = {},
     onOpenArtist: (String?, String) -> Unit,
     onSelectQueueIndex: (Int) -> Unit,
     onToggleEq: (Boolean) -> Unit,
@@ -172,11 +182,11 @@ fun NowPlayingOverlay(
                         style = MaterialTheme.typography.labelSmall,
                         color = theme.textMuted
                     )
-                    if (playback.bitrateKbps > 0) {
+                    nowPlayingQualitySubtitle(playback)?.let { subtitle ->
                         Text(
-                            text = "${playback.bitrateKbps} kbps · Ad-Free",
+                            text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = dynamicAccent
+                            color = if (playback.isPreviewFallback) theme.warning else dynamicAccent
                         )
                     }
                 }
@@ -433,6 +443,57 @@ fun NowPlayingOverlay(
                         onUndo = onUndoSponsorSkip,
                         onDismiss = onDismissSponsorSkip
                     )
+                }
+            }
+
+            if (playback.isPreviewFallback && playback.errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    color = theme.warning.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, theme.warning.copy(alpha = 0.42f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = theme.warning,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Playing 30s preview",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = theme.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = playback.previewFallbackReason ?: PlaybackController.REASON_STREAM_UNAVAILABLE,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = theme.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = onRetryFullStream,
+                            enabled = !playback.isResolving
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = theme.warning
+                            )
+                        }
+                    }
                 }
             }
 

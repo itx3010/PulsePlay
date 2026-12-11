@@ -35,6 +35,7 @@ data class PulseThemeSpec(
     val accentTint: Color,
     val accentFg: Color,
     val danger: Color,
+    val warning: Color = Color(0xFFFFB84D),
     val heroTintAlpha: Float = 0.22f
 )
 

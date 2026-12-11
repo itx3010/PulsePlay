@@ -58,6 +58,8 @@ data class PlaybackUiState(
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val errorMessage: String? = null,
+    val isPreviewFallback: Boolean = false,
+    val previewFallbackReason: String? = null,
     val dynamicAccentRgb: Triple<Int, Int, Int>? = null,
     val bitrateKbps: Int = 0,
     val skipSegments: List<SkipSegment> = emptyList(),
@@ -85,6 +87,7 @@ class PlaybackController(
     private var sponsorJob: Job? = null
     private var autoplayJob: Job? = null
     private var currentSourceIsPreview: Boolean = false
+    private var hasRetriedStreamForCurrentTrack: Boolean = false
     private var playbackToken: Long = 0L
     private val ignoredSegmentUuids = HashSet<String>()
 
@@ -98,12 +101,53 @@ class PlaybackController(
         private const val SKIP_NOTICE_DURATION_MS = 6_000L
         private const val STATS_CHECKPOINT_INTERVAL_SEC = 20
 
+        internal const val REASON_YOUTUBE_SIGN_IN = "YouTube asked for sign-in verification"
+        internal const val REASON_YOUTUBE_RATE_LIMIT = "YouTube temporarily limited requests"
+        internal const val REASON_STREAM_UNREACHABLE = "Full audio stream couldn't be reached"
+        internal const val REASON_NO_FULL_MATCH = "No full audio match was found"
+        internal const val REASON_STREAM_UNAVAILABLE = "Full stream unavailable right now"
+
         internal fun selectPreviewFallbackUrl(
             track: Track?,
             currentSourceIsPreview: Boolean
         ): String? {
             if (track == null || currentSourceIsPreview) return null
             return track.previewUrl.takeIf { it.isNotBlank() }
+        }
+
+        internal fun shouldRetryFreshStreamResolution(
+            track: Track?,
+            currentSourceIsPreview: Boolean,
+            hasRetriedStream: Boolean
+        ): Boolean = track != null && !currentSourceIsPreview && !hasRetriedStream
+
+        internal fun classifyPreviewFallbackReason(error: Throwable?): String {
+            val chain = generateSequence(error) { it.cause }.take(8).toList()
+            val classNames = chain.joinToString(" ") { it::class.java.simpleName }.lowercase()
+            val messages = chain.mapNotNull { it.message }.joinToString(" ").lowercase()
+
+            return when {
+                classNames.contains("signinconfirmnotbot") ||
+                    classNames.contains("agerestricted") ||
+                    messages.contains("not a bot") ||
+                    messages.contains("login_required") ||
+                    messages.contains("sign in to confirm") -> REASON_YOUTUBE_SIGN_IN
+                messages.contains("429") ||
+                    messages.contains("too many requests") ||
+                    messages.contains("rate limit") -> REASON_YOUTUBE_RATE_LIMIT
+                messages.contains("no matching youtube") ||
+                    messages.contains("no direct playable") -> REASON_NO_FULL_MATCH
+                chain.any { it is java.io.IOException } ||
+                    messages.contains("timeout") ||
+                    messages.contains("unable to resolve host") ||
+                    messages.contains("http 403") ||
+                    messages.contains("http 404") ||
+                    messages.contains("http 410") ||
+                    messages.contains("response code: 403") ||
+                    messages.contains("response code: 404") ||
+                    messages.contains("response code: 410") -> REASON_STREAM_UNREACHABLE
+                else -> REASON_STREAM_UNAVAILABLE
+            }
         }
     }
 
@@ -134,12 +178,18 @@ class PlaybackController(
         override fun onPlayerError(error: PlaybackException) {
             val track = _state.value.currentTrack
             val wasPreview = currentSourceIsPreview
+            val token = playbackToken
+            if (shouldRetryFreshStreamResolution(track, wasPreview, hasRetriedStreamForCurrentTrack)) {
+                hasRetriedStreamForCurrentTrack = true
+                retryFreshStreamOrFallback(track!!, token, error)
+                return
+            }
             if (track != null && !wasPreview) {
                 scope.launch { audioResolver.invalidateCachedStream(track) }
             }
             val fallbackUrl = selectPreviewFallbackUrl(track, wasPreview)
             if (track != null && fallbackUrl != null) {
-                playPreviewFallback(track, fallbackUrl)
+                playPreviewFallback(track, fallbackUrl, classifyPreviewFallbackReason(error), token)
                 return
             }
             _state.update {
@@ -147,6 +197,8 @@ class PlaybackController(
                     isPlaying = false,
                     isBuffering = false,
                     isResolving = false,
+                    isPreviewFallback = false,
+                    previewFallbackReason = null,
                     errorMessage = "Playback failed: ${error.localizedMessage ?: "Audio stream unavailable"}"
                 )
             }
@@ -219,7 +271,6 @@ class PlaybackController(
                     val unique = related.filter { existingIds.add(it.id) }
                     current.copy(queue = current.queue + unique, isAutoplayLoading = false)
                 }
-                audioResolver.prefetchTracks(related, maxCount = 2)
             } else {
                 _state.update { it.copy(isAutoplayLoading = false) }
             }
@@ -315,6 +366,13 @@ class PlaybackController(
         _state.update { it.copy(errorMessage = null) }
     }
 
+    fun retryCurrentTrackFullStream() {
+        val s = _state.value
+        val idx = s.currentIndex
+        if (s.currentTrack == null || idx !in s.queue.indices) return
+        loadAndPlayIndex(idx, forceRefreshStream = true)
+    }
+
     private fun onTrackEnded() {
         statsLastTickWallMs = 0L
         flushListeningSession(force = true)
@@ -376,7 +434,7 @@ class PlaybackController(
         }
     }
 
-    private fun loadAndPlayIndex(index: Int) {
+    private fun loadAndPlayIndex(index: Int, forceRefreshStream: Boolean = false) {
         val queue = _state.value.queue
         val track = queue.getOrNull(index) ?: return
 
@@ -389,6 +447,7 @@ class PlaybackController(
         sponsorJob?.cancel()
         ignoredSegmentUuids.clear()
         currentSourceIsPreview = false
+        hasRetriedStreamForCurrentTrack = forceRefreshStream
 
         _state.update {
             it.copy(
@@ -399,6 +458,8 @@ class PlaybackController(
                 positionMs = 0L,
                 durationMs = track.durationMs,
                 errorMessage = null,
+                isPreviewFallback = false,
+                previewFallbackReason = null,
                 skipSegments = emptyList(),
                 lastSkippedSegment = null
             )
@@ -408,18 +469,25 @@ class PlaybackController(
 
         resolveJob = scope.launch {
             val mc = runCatching { ensureController() }.getOrElse { err ->
+                if (token != playbackToken) return@launch
                 _state.update {
                     it.copy(
                         isResolving = false,
                         isBuffering = false,
+                        isPreviewFallback = false,
+                        previewFallbackReason = null,
                         errorMessage = "Could not start playback service: ${err.localizedMessage}"
                     )
                 }
                 return@launch
             }
 
-            val resolved = audioResolver.resolveTrack(track)
+            if (forceRefreshStream) {
+                audioResolver.invalidateCachedStream(track)
+            }
+            val resolved = audioResolver.resolveTrack(track, forceRefresh = forceRefreshStream)
             var isPreviewFallback = false
+            var previewReason: String? = null
             var resolvedVideoId: String? = null
             val (streamUrl, bitrate, resolvedDurMs) = resolved.fold(
                 onSuccess = { stream ->
@@ -433,14 +501,19 @@ class PlaybackController(
                 onFailure = { err ->
                     if (track.previewUrl.isNotBlank()) {
                         isPreviewFallback = true
+                        previewReason = classifyPreviewFallbackReason(err)
                         Triple(track.previewUrl, 128, 30_000L)
                     } else {
-                        _state.update {
-                            it.copy(
-                                isResolving = false,
-                                isBuffering = false,
-                                errorMessage = err.localizedMessage ?: "Could not resolve audio stream"
-                            )
+                        if (token == playbackToken) {
+                            _state.update {
+                                it.copy(
+                                    isResolving = false,
+                                    isBuffering = false,
+                                    isPreviewFallback = false,
+                                    previewFallbackReason = null,
+                                    errorMessage = err.localizedMessage ?: "Could not resolve audio stream"
+                                )
+                            }
                         }
                         return@launch
                     }
@@ -448,7 +521,15 @@ class PlaybackController(
             )
 
             if (token != playbackToken) return@launch
-            prepareAndPlayMediaItem(mc, track, streamUrl, bitrate, resolvedDurMs, isPreviewFallback)
+            prepareAndPlayMediaItem(
+                mc = mc,
+                track = track,
+                streamUrl = streamUrl,
+                bitrate = bitrate,
+                durationMs = resolvedDurMs,
+                isPreview = isPreviewFallback,
+                previewReason = previewReason
+            )
 
             val vid = resolvedVideoId
             if (!isPreviewFallback && !vid.isNullOrBlank() && store.settings.value.sponsorblockEnabled) {
@@ -461,17 +542,104 @@ class PlaybackController(
             }
 
             launch(Dispatchers.IO) { store.recordPlayedTrack(track) }
-
-            val liveQueue = _state.value.queue
-            val upcoming = buildList {
-                if (index + 1 < liveQueue.size) add(liveQueue[index + 1])
-                if (index + 2 < liveQueue.size) add(liveQueue[index + 2])
-            }
-            audioResolver.prefetchTracks(upcoming, maxCount = 2)
         }
     }
 
-    private fun playPreviewFallback(track: Track, previewUrl: String) {
+    private fun retryFreshStreamOrFallback(track: Track, token: Long, originalError: Throwable) {
+        resolveJob?.cancel()
+        sponsorJob?.cancel()
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isResolving = true,
+                isBuffering = true,
+                isPreviewFallback = false,
+                previewFallbackReason = null,
+                errorMessage = null,
+                skipSegments = emptyList(),
+                lastSkippedSegment = null
+            )
+        }
+        resolveJob = scope.launch {
+            audioResolver.invalidateCachedStream(track)
+            val mc = runCatching { ensureController() }.getOrElse { err ->
+                if (token != playbackToken) return@launch
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isResolving = false,
+                        isPreviewFallback = false,
+                        previewFallbackReason = null,
+                        errorMessage = "Could not start playback service: ${err.localizedMessage}"
+                    )
+                }
+                return@launch
+            }
+
+            val resolved = audioResolver.resolveTrack(track, forceRefresh = true)
+            if (token != playbackToken) return@launch
+
+            resolved.fold(
+                onSuccess = { stream ->
+                    val durMs = if (stream.durationSec > 0L) stream.durationSec * 1000L else track.durationMs
+                    prepareAndPlayMediaItem(
+                        mc = mc,
+                        track = track,
+                        streamUrl = stream.streamUrl,
+                        bitrate = stream.bitrateKbps,
+                        durationMs = durMs,
+                        isPreview = false,
+                        previewReason = null
+                    )
+                    val vid = stream.videoId
+                    if (vid.isNotBlank() && store.settings.value.sponsorblockEnabled) {
+                        sponsorJob = launch {
+                            val segments = sponsorBlockClient.getSegments(vid)
+                            if (token == playbackToken) {
+                                _state.update { it.copy(skipSegments = segments) }
+                            }
+                        }
+                    }
+                },
+                onFailure = { retryErr ->
+                    val fallbackUrl = selectPreviewFallbackUrl(track, currentSourceIsPreview = false)
+                    if (fallbackUrl != null) {
+                        prepareAndPlayMediaItem(
+                            mc = mc,
+                            track = track,
+                            streamUrl = fallbackUrl,
+                            bitrate = 128,
+                            durationMs = 30_000L,
+                            isPreview = true,
+                            previewReason = classifyPreviewFallbackReason(retryErr)
+                        )
+                    } else {
+                        _state.update {
+                            it.copy(
+                                isPlaying = false,
+                                isBuffering = false,
+                                isResolving = false,
+                                isPreviewFallback = false,
+                                previewFallbackReason = null,
+                                errorMessage = retryErr.localizedMessage
+                                    ?: originalError.localizedMessage
+                                    ?: "Audio stream unavailable"
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private fun playPreviewFallback(
+        track: Track,
+        previewUrl: String,
+        reason: String,
+        expectedToken: Long = playbackToken
+    ) {
+        if (expectedToken != playbackToken) return
         resolveJob?.cancel()
         sponsorJob?.cancel()
         currentSourceIsPreview = true
@@ -482,23 +650,37 @@ class PlaybackController(
                 positionMs = 0L,
                 durationMs = 30_000L,
                 errorMessage = null,
+                isPreviewFallback = true,
+                previewFallbackReason = reason,
                 skipSegments = emptyList(),
                 lastSkippedSegment = null
             )
         }
         resolveJob = scope.launch {
             val mc = runCatching { ensureController() }.getOrElse { err ->
+                if (expectedToken != playbackToken) return@launch
                 _state.update {
                     it.copy(
                         isPlaying = false,
                         isBuffering = false,
                         isResolving = false,
+                        isPreviewFallback = false,
+                        previewFallbackReason = null,
                         errorMessage = "Playback failed: ${err.localizedMessage ?: "Audio stream unavailable"}"
                     )
                 }
                 return@launch
             }
-            prepareAndPlayMediaItem(mc, track, previewUrl, 128, 30_000L, isPreview = true)
+            if (expectedToken != playbackToken) return@launch
+            prepareAndPlayMediaItem(
+                mc = mc,
+                track = track,
+                streamUrl = previewUrl,
+                bitrate = 128,
+                durationMs = 30_000L,
+                isPreview = true,
+                previewReason = reason
+            )
         }
     }
 
@@ -508,7 +690,8 @@ class PlaybackController(
         streamUrl: String,
         bitrate: Int,
         durationMs: Long,
-        isPreview: Boolean
+        isPreview: Boolean,
+        previewReason: String? = null
     ) {
         currentSourceIsPreview = isPreview
         val metadata = MediaMetadata.Builder()
@@ -536,7 +719,9 @@ class PlaybackController(
             it.copy(
                 isResolving = false,
                 bitrateKbps = bitrate,
-                durationMs = durationMs
+                durationMs = durationMs,
+                isPreviewFallback = isPreview,
+                previewFallbackReason = if (isPreview) previewReason else null
             )
         }
     }
