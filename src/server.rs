@@ -1,4 +1,5 @@
 use crate::audio::{normalize_stream_content_type, AudioResolver, ResolveInput, StreamEntry};
+use crate::audio_cache::{AudioCacheManager, DEFAULT_AUDIO_CACHE_MAX_BYTES};
 use crate::backup::{apply_backup_bundle, build_backup_bundle, BackupBundle, ImportMode};
 use crate::catalog::CatalogClient;
 use crate::discord_rpc::{
@@ -74,6 +75,7 @@ pub struct AppState {
     pub lyrics: Arc<LyricsClient>,
     pub sponsorblock: Arc<SponsorBlockClient>,
     pub downloads: Arc<DownloadManager>,
+    pub audio_cache: Arc<AudioCacheManager>,
     pub lan_sync: Arc<LanSyncManager>,
     pub discord_rpc: Arc<DiscordRpcManager>,
     pub updater: Arc<UpdateManager>,
@@ -132,6 +134,11 @@ impl AppState {
         let lyrics = Arc::new(LyricsClient::new(http.clone(), Some(Arc::clone(&store))));
         let sponsorblock = Arc::new(SponsorBlockClient::new(Some(Arc::clone(&store))));
         let downloads = Arc::new(DownloadManager::new(&data_dir, Arc::clone(&store)));
+        let audio_cache = Arc::new(AudioCacheManager::new(
+            &data_dir,
+            Arc::clone(&store),
+            DEFAULT_AUDIO_CACHE_MAX_BYTES,
+        ));
         let lan_sync = Arc::new(LanSyncManager::new());
         let updater = Arc::new(UpdateManager::new(&data_dir)?);
         let audio = Arc::new(AudioResolver::new(http.clone(), Some(Arc::clone(&store))));
@@ -155,6 +162,7 @@ impl AppState {
             lyrics,
             sponsorblock,
             downloads,
+            audio_cache,
             lan_sync,
             discord_rpc,
             updater,
@@ -296,12 +304,15 @@ fn merge_imported_playlists(library: &mut Library, incoming: Vec<Playlist>) {
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     let yt = state.audio.check_yt_dlp().await;
+    let (cache_count, cache_bytes) = state.audio_cache.stats();
     json_ok(json!({
         "ok": true,
         "appVersion": APP_VERSION,
         "redirectUri": state.redirect_uri,
         "ytDlp": yt,
         "localTrackCount": state.audio.local_track_count(),
+        "audioCacheCount": cache_count,
+        "audioCacheBytes": cache_bytes,
     }))
 }
 
@@ -1645,9 +1656,33 @@ async fn handle_resolve(
                 "youtubeId": offline.youtube_id,
             }));
         }
+        if let Some(cached) = state.audio_cache.get_stream_entry(&body.id) {
+            let encoded = encode_path_segment(&cached.id);
+            return json_ok(json!({
+                "ok": true,
+                "streamUrl": format!("/api/stream/{encoded}"),
+                "sourceType": "cache",
+                "sourceTitle": cached.source_title,
+                "durationMs": cached.duration_ms,
+                "youtubeId": cached.youtube_id,
+            }));
+        }
     }
     if body.force_refresh {
+        if !body.youtube_id.is_empty() {
+            state.audio.mark_innertube_failed(&body.youtube_id);
+        }
         if !body.id.is_empty() {
+            if let Some(prev) = state
+                .audio
+                .get_cached(&body.id)
+                .or_else(|| state.audio_cache.get_stream_entry(&body.id))
+            {
+                if !prev.youtube_id.is_empty() {
+                    state.audio.mark_innertube_failed(&prev.youtube_id);
+                }
+            }
+            state.audio_cache.invalidate(&body.id);
             state.audio.invalidate_stream(&body.id, None);
         }
         if body.youtube_id.is_empty() && (!body.artist.is_empty() || !body.title.is_empty()) {
@@ -1694,6 +1729,8 @@ async fn handle_sponsorblock(
         if let Some(track_id) = params.get("trackId").map(|s| s.trim()).filter(|s| !s.is_empty()) {
             if let Some(entry) = state.audio.get_cached(track_id) {
                 video_id = entry.youtube_id;
+            } else if let Some(cached) = state.audio_cache.get_stream_entry(track_id) {
+                video_id = cached.youtube_id;
             } else if let Some(offline) = state.downloads.get_stream_entry(track_id) {
                 video_id = offline.youtube_id;
             }
@@ -1729,6 +1766,10 @@ async fn handle_prefetch(
         .tracks
         .into_iter()
         .take(6)
+        .filter(|t| {
+            t.id.is_empty()
+                || (!state.downloads.is_downloaded(&t.id) && !state.audio_cache.has(&t.id))
+        })
         .map(|t| ResolveInput {
             id: t.id,
             title: t.title,
@@ -1868,6 +1909,19 @@ async fn handle_stream(
         .unwrap_or(false);
 
     if force_refresh {
+        if !q_yt_id.is_empty() {
+            state.audio.mark_innertube_failed(&q_yt_id);
+        }
+        if let Some(prev) = state
+            .audio
+            .get_cached(&track_id)
+            .or_else(|| state.audio_cache.get_stream_entry(&track_id))
+        {
+            if !prev.youtube_id.is_empty() {
+                state.audio.mark_innertube_failed(&prev.youtube_id);
+            }
+        }
+        state.audio_cache.invalidate(&track_id);
         state.audio.invalidate_stream(&track_id, None);
         if q_yt_id.is_empty() && (!q_artist.is_empty() || !q_title.is_empty()) {
             state.audio.invalidate_yt_map(&q_artist, &q_title);
@@ -1880,6 +1934,7 @@ async fn handle_stream(
         state
             .downloads
             .get_stream_entry(&track_id)
+            .or_else(|| state.audio_cache.get_stream_entry(&track_id))
             .or_else(|| state.audio.get_cached(&track_id))
     };
     if entry.is_none() && (!q_title.is_empty() || !q_artist.is_empty() || !q_yt_id.is_empty()) {
@@ -1949,6 +2004,9 @@ async fn handle_stream(
     if matches!(upstream.status().as_u16(), 400 | 403 | 404 | 410) || initial_ct_invalid {
         let stale_url = entry.url.clone();
         drop(upstream);
+        if !entry.youtube_id.is_empty() {
+            state.audio.mark_innertube_failed(&entry.youtube_id);
+        }
         state.audio.invalidate_stream(&track_id, Some(&stale_url));
         let retry_title = if !q_title.is_empty() {
             q_title
@@ -2016,6 +2074,15 @@ async fn handle_stream(
     ) else {
         return (StatusCode::BAD_GATEWAY, "Upstream returned non-audio content").into_response();
     };
+
+    if !is_head
+        && !state.downloads.is_downloaded(&entry.id)
+        && !state.audio_cache.has(&entry.id)
+    {
+        state
+            .audio_cache
+            .cache_in_background(state.stream_http.clone(), entry.clone());
+    }
 
     let mut builder = Response::builder()
         .status(up_status)

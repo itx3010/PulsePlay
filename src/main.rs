@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod audio_cache;
 mod backup;
 mod bundled_deps;
 mod catalog;

@@ -27,10 +27,57 @@ const STREAM_EXPIRY_SAFETY_MS: u64 = 5 * 60 * 1000;
 const DEFAULT_STREAM_TTL_MS: u64 = 3 * 60 * 60 * 1000;
 const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(5);
 const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(25);
+const INNERTUBE_PLAYER_TIMEOUT: Duration = Duration::from_secs(4);
+const INNERTUBE_FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_INNERTUBE_FAILED_IDS: usize = 512;
 const MIN_PREFERRED_FULL_TRACK_MS: u64 = 45_000;
 const YTDLP_EXTRACTOR_PROFILES: &[&str] = &[
     "youtube:skip=hls,dash,translated_subs",
     "youtube:player_client=android,web_safari;skip=hls,dash,translated_subs",
+];
+
+struct InnerTubeClientProfile {
+    client_name: &'static str,
+    client_version: &'static str,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    os_name: &'static str,
+    os_version: &'static str,
+    android_sdk_version: Option<u32>,
+    user_agent: &'static str,
+}
+
+const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
+    InnerTubeClientProfile {
+        client_name: "ANDROID",
+        client_version: "20.10.38",
+        device_make: None,
+        device_model: None,
+        os_name: "Android",
+        os_version: "14",
+        android_sdk_version: Some(34),
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+    },
+    InnerTubeClientProfile {
+        client_name: "ANDROID_VR",
+        client_version: "1.60.19",
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        os_name: "Android",
+        os_version: "12L",
+        android_sdk_version: Some(32),
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    },
+    InnerTubeClientProfile {
+        client_name: "IOS",
+        client_version: "20.10.4",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: "iPhone",
+        os_version: "18.3.2.22D82",
+        android_sdk_version: None,
+        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+    },
 ];
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -298,6 +345,7 @@ pub struct AudioResolver {
     stream_cache: RwLock<HashMap<String, StreamEntry>>,
     yt_map: RwLock<HashMap<String, YtMapEntry>>,
     local_index: RwLock<Vec<LocalAudioItem>>,
+    innertube_failed_ids: RwLock<HashMap<String, Instant>>,
     inflight: Arc<StdMutex<InflightMap>>,
     prefetching: Arc<StdMutex<HashSet<String>>>,
     prefetch_lock: Arc<Mutex<()>>,
@@ -355,6 +403,7 @@ impl AudioResolver {
             stream_cache: RwLock::new(stream_cache),
             yt_map: RwLock::new(yt_map),
             local_index: RwLock::new(Vec::new()),
+            innertube_failed_ids: RwLock::new(HashMap::new()),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             prefetching: Arc::new(StdMutex::new(HashSet::new())),
             prefetch_lock: Arc::new(Mutex::new(())),
@@ -623,6 +672,95 @@ impl AudioResolver {
         Some(yt_id)
     }
 
+    pub fn mark_innertube_failed(&self, youtube_id: &str) {
+        if !is_valid_youtube_id(youtube_id) {
+            return;
+        }
+        if let Ok(mut guard) = self.innertube_failed_ids.write() {
+            guard.retain(|_, ts| ts.elapsed() < INNERTUBE_FAILURE_TTL);
+            if guard.len() >= MAX_INNERTUBE_FAILED_IDS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(youtube_id.to_string(), Instant::now());
+        }
+    }
+
+    fn is_innertube_failed(&self, youtube_id: &str) -> bool {
+        let Ok(guard) = self.innertube_failed_ids.read() else {
+            return false;
+        };
+        guard
+            .get(youtube_id)
+            .is_some_and(|ts| ts.elapsed() < INNERTUBE_FAILURE_TTL)
+    }
+
+    async fn extract_with_innertube(&self, video_id: &str) -> Option<ExtractedItem> {
+        if !is_valid_youtube_id(video_id) || self.is_innertube_failed(video_id) {
+            return None;
+        }
+        for profile in INNERTUBE_PROFILES {
+            let mut client = serde_json::Map::new();
+            client.insert("clientName".to_string(), json!(profile.client_name));
+            client.insert("clientVersion".to_string(), json!(profile.client_version));
+            if let Some(make) = profile.device_make {
+                client.insert("deviceMake".to_string(), json!(make));
+            }
+            if let Some(model) = profile.device_model {
+                client.insert("deviceModel".to_string(), json!(model));
+            }
+            client.insert("osName".to_string(), json!(profile.os_name));
+            client.insert("osVersion".to_string(), json!(profile.os_version));
+            if let Some(sdk) = profile.android_sdk_version {
+                client.insert("androidSdkVersion".to_string(), json!(sdk));
+            }
+            client.insert("hl".to_string(), json!("en"));
+            client.insert("gl".to_string(), json!("US"));
+
+            let body = json!({
+                "videoId": video_id,
+                "context": {
+                    "client": Value::Object(client)
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+
+            let resp = match tokio::time::timeout(
+                INNERTUBE_PLAYER_TIMEOUT,
+                self.http
+                    .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", profile.user_agent)
+                    .json(&body)
+                    .send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) if r.status().is_success() => r,
+                _ => continue,
+            };
+
+            let Ok(Ok(payload)) =
+                tokio::time::timeout(INNERTUBE_PLAYER_TIMEOUT, resp.json::<Value>()).await
+            else {
+                continue;
+            };
+
+            if let Some(item) =
+                parse_innertube_player_response(video_id, &payload, profile.user_agent)
+            {
+                return Some(item);
+            }
+        }
+        None
+    }
+
     async fn extract_with_yt_dlp(&self, targets: &[String]) -> Result<Vec<ExtractedItem>, String> {
         let mut last_err = String::new();
         for profile in YTDLP_EXTRACTOR_PROFILES {
@@ -857,9 +995,12 @@ impl AudioResolver {
 
         let mut extracted = None;
         if !clean_yt_id.is_empty() {
-            let target = format!("https://www.youtube.com/watch?v={clean_yt_id}");
-            if let Ok(list) = self.extract_with_yt_dlp(&[target]).await {
-                extracted = list.into_iter().next();
+            extracted = self.extract_with_innertube(&clean_yt_id).await;
+            if extracted.is_none() {
+                let target = format!("https://www.youtube.com/watch?v={clean_yt_id}");
+                if let Ok(list) = self.extract_with_yt_dlp(&[target]).await {
+                    extracted = list.into_iter().next();
+                }
             }
         }
 
@@ -1051,27 +1192,45 @@ impl AudioResolver {
             return 0;
         }
 
-        let urls: Vec<String> = batch_items
-            .iter()
-            .map(|(_, _, yt_id)| format!("https://www.youtube.com/watch?v={yt_id}"))
-            .collect();
-
-        let extracted_res = self
-            .extract_with_yt_dlp_profile(&urls, YTDLP_EXTRACTOR_PROFILES[0])
-            .await;
-        let mut by_id: HashMap<String, ExtractedItem> = match extracted_res {
-            Ok(list) => list.into_iter().map(|e| (e.youtube_id.clone(), e)).collect(),
-            Err(_) => HashMap::new(),
-        };
-
         let mut ok_count = 0usize;
+        let mut fallback_items = Vec::new();
         for (t, key, yt_id) in batch_items {
+            if self.has_active_user_resolve() {
+                break;
+            }
             if self.get_cached(&key).is_some() {
                 continue;
             }
-            if let Some(ex) = by_id.remove(&yt_id) {
+            if let Some(ex) = self.extract_with_innertube(&yt_id).await {
                 let _ = self.insert_remote_entry(&key, &ex, &t.title, &t.artist, &yt_id);
                 ok_count += 1;
+            } else {
+                fallback_items.push((t, key, yt_id));
+            }
+        }
+
+        if !fallback_items.is_empty() && !self.has_active_user_resolve() {
+            let urls: Vec<String> = fallback_items
+                .iter()
+                .map(|(_, _, yt_id)| format!("https://www.youtube.com/watch?v={yt_id}"))
+                .collect();
+
+            let extracted_res = self
+                .extract_with_yt_dlp_profile(&urls, YTDLP_EXTRACTOR_PROFILES[0])
+                .await;
+            let mut by_id: HashMap<String, ExtractedItem> = match extracted_res {
+                Ok(list) => list.into_iter().map(|e| (e.youtube_id.clone(), e)).collect(),
+                Err(_) => HashMap::new(),
+            };
+
+            for (t, key, yt_id) in fallback_items {
+                if self.get_cached(&key).is_some() {
+                    continue;
+                }
+                if let Some(ex) = by_id.remove(&yt_id) {
+                    let _ = self.insert_remote_entry(&key, &ex, &t.title, &t.artist, &yt_id);
+                    ok_count += 1;
+                }
             }
         }
         if ok_count > 0 {
@@ -1214,13 +1373,140 @@ fn pick_best_extracted_item(items: Vec<ExtractedItem>) -> Option<ExtractedItem> 
     items.into_iter().next()
 }
 
+fn parse_u64_field(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+        return Some(f.round() as u64);
+    }
+    v.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| x.round() as u64)
+}
+
+fn ext_from_innertube_mime(mime_lower: &str) -> &'static str {
+    if mime_lower.starts_with("audio/webm") {
+        "webm"
+    } else if mime_lower.starts_with("audio/ogg") {
+        "ogg"
+    } else {
+        "m4a"
+    }
+}
+
+fn parse_innertube_player_response(
+    video_id: &str,
+    json: &Value,
+    user_agent: &str,
+) -> Option<ExtractedItem> {
+    let status = json
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)?;
+    if status != "OK" {
+        return None;
+    }
+
+    let formats = json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)?;
+
+    let mut best: Option<((bool, u8, u64), &Value, String, &'static str)> = None;
+    for fmt in formats {
+        let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_playable_direct_stream_url(url) {
+            continue;
+        }
+        let Some(mime) = fmt.get("mimeType").and_then(Value::as_str) else {
+            continue;
+        };
+        let mime_lower = mime.trim().to_ascii_lowercase();
+        if !mime_lower.starts_with("audio/") {
+            continue;
+        }
+
+        let is_default_audio = fmt
+            .get("audioTrack")
+            .and_then(|t| t.get("audioIsDefault"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let is_mp4 = mime_lower.starts_with("audio/mp4");
+        let is_aac_lc = is_mp4
+            && (mime_lower.contains("mp4a.40.2")
+                || fmt.get("itag").and_then(Value::as_u64) == Some(140));
+        let rank: u8 = if is_aac_lc {
+            4
+        } else if is_mp4 {
+            3
+        } else if mime_lower.starts_with("audio/webm") {
+            2
+        } else {
+            1
+        };
+        let bitrate = parse_u64_field(fmt.get("averageBitrate"))
+            .or_else(|| parse_u64_field(fmt.get("bitrate")))
+            .unwrap_or(0);
+        let score = (is_default_audio, rank, bitrate);
+
+        let replace = match &best {
+            Some((best_score, _, _, _)) => score > *best_score,
+            None => true,
+        };
+        if replace {
+            let ext = ext_from_innertube_mime(&mime_lower);
+            best = Some((score, fmt, url.to_string(), ext));
+        }
+    }
+
+    let (_, chosen_fmt, url, ext) = best?;
+    let length_sec_ms = parse_u64_field(json.pointer("/videoDetails/lengthSeconds"))
+        .map(|s| s.saturating_mul(1000))
+        .unwrap_or(0);
+    let approx_ms = parse_u64_field(chosen_fmt.get("approxDurationMs")).unwrap_or(0);
+    let duration_ms = if length_sec_ms > 0 {
+        length_sec_ms
+    } else {
+        approx_ms
+    };
+    let source_title = json
+        .pointer("/videoDetails/title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let resolved_id = json
+        .pointer("/videoDetails/videoId")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_youtube_id(s))
+        .unwrap_or(video_id)
+        .to_string();
+    let ua = if user_agent.trim().is_empty() {
+        BROWSER_UA.to_string()
+    } else {
+        user_agent.to_string()
+    };
+
+    Some(ExtractedItem {
+        youtube_id: resolved_id,
+        ext: ext.to_string(),
+        duration_ms,
+        url,
+        user_agent: ua,
+        source_title,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        is_playable_direct_stream_url, normalize_stream_content_type, pick_best_extracted_item,
-        AudioResolver, ExtractedItem, ResolveInput, YTDLP_EXTRACTOR_PROFILES,
-        YTDLP_VERSION_TIMEOUT,
+        is_playable_direct_stream_url, normalize_stream_content_type,
+        parse_innertube_player_response, pick_best_extracted_item, AudioResolver, ExtractedItem,
+        ResolveInput, INNERTUBE_PROFILES, YTDLP_EXTRACTOR_PROFILES, YTDLP_VERSION_TIMEOUT,
     };
+    use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::watch;
 
@@ -1321,5 +1607,124 @@ mod tests {
             .expect("inflight lock")
             .remove("active_track");
         assert!(!resolver.has_active_user_resolve());
+    }
+
+    #[test]
+    fn test_innertube_profiles_order_and_response_parsing() {
+        assert_eq!(INNERTUBE_PROFILES.len(), 3);
+        assert_eq!(INNERTUBE_PROFILES[0].client_name, "ANDROID");
+        assert_eq!(INNERTUBE_PROFILES[1].client_name, "ANDROID_VR");
+        assert_eq!(INNERTUBE_PROFILES[2].client_name, "IOS");
+
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "dQw4w9WgXcQ",
+                "title": "Rick Astley - Never Gonna Give You Up",
+                "lengthSeconds": "213"
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 160000,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=251"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129000,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=140"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 256000,
+                        "audioTrack": { "audioIsDefault": false },
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=141&dub=1"
+                    },
+                    {
+                        "itag": 18,
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "averageBitrate": 500000,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=18"
+                    }
+                ]
+            }
+        });
+
+        let ua = INNERTUBE_PROFILES[0].user_agent;
+        let parsed =
+            parse_innertube_player_response("dQw4w9WgXcQ", &payload, ua).expect("parsed stream");
+        assert_eq!(parsed.youtube_id, "dQw4w9WgXcQ");
+        assert_eq!(parsed.ext, "m4a");
+        assert_eq!(parsed.duration_ms, 213_000);
+        assert_eq!(parsed.user_agent, ua);
+        assert_eq!(parsed.source_title, "Rick Astley - Never Gonna Give You Up");
+        assert!(parsed.url.contains("itag=140"));
+    }
+
+    #[test]
+    fn test_innertube_parser_rejects_non_ok_hls_and_cipher_only_and_falls_back_to_webm() {
+        let non_ok = json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED" },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=140"
+                }]
+            }
+        });
+        assert!(parse_innertube_player_response("dQw4w9WgXcQ", &non_ok, "ua").is_none());
+
+        let cipher_and_hls = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "signatureCipher": "s=abc&sp=sig&url=https%3A%2F%2Fexample.com"
+                    },
+                    {
+                        "itag": 234,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"
+                    }
+                ]
+            }
+        });
+        assert!(parse_innertube_player_response("dQw4w9WgXcQ", &cipher_and_hls, "ua").is_none());
+
+        let webm_only = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "title": "Opus Track" },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 251,
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 142000,
+                    "approxDurationMs": "185400",
+                    "url": "https://rr2---sn.googlevideo.com/videoplayback?itag=251"
+                }]
+            }
+        });
+        let parsed =
+            parse_innertube_player_response("dQw4w9WgXcQ", &webm_only, "ua").expect("webm track");
+        assert_eq!(parsed.ext, "webm");
+        assert_eq!(parsed.duration_ms, 185_400);
+        assert_eq!(parsed.source_title, "Opus Track");
+    }
+
+    #[test]
+    fn test_innertube_failed_id_guard() {
+        let resolver = AudioResolver::new(reqwest::Client::new(), None);
+        assert!(!resolver.is_innertube_failed("dQw4w9WgXcQ"));
+        resolver.mark_innertube_failed("not-valid");
+        assert!(!resolver.is_innertube_failed("not-valid"));
+        resolver.mark_innertube_failed("dQw4w9WgXcQ");
+        assert!(resolver.is_innertube_failed("dQw4w9WgXcQ"));
     }
 }

@@ -120,6 +120,35 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-11** — Desktop Native Rust InnerTube Fast-Path & Bounded LRU Disk Audio Cache (`feat/desktop-fast-innertube-and-audio-cache`):
+  - **Native Rust InnerTube Fast-Path (`src/audio.rs`)**:
+    - Added `extract_with_innertube()` and `parse_innertube_player_response()` querying YouTube's
+      `/youtubei/v1/player?prettyPrint=false` over the pooled keep-alive `reqwest::Client` using
+      verified mobile profiles (`ANDROID` -> `ANDROID_VR` -> `IOS`, 4s per-profile timeout),
+      preferring default-track AAC-LC `audio/mp4` (`mp4a.40.2` / `itag=140`) over `audio/webm`,
+      rejecting non-`OK` statuses, HLS manifests, and `signatureCipher`-only entries, and attaching
+      the profile's matched `User-Agent` (~143ms vs ~3,280ms `yt-dlp.exe` cold start).
+    - Wired InnerTube ahead of `yt-dlp.exe` in both `resolve_uncached()` and `prefetch_tracks()`
+      with transparent fallback to `extract_with_yt_dlp` (keeping `YTDLP_EXTRACTOR_PROFILES`
+      unchanged per §4 Trap #11), plus a 5-minute per-video `innertube_failed_ids` backoff guard
+      triggered on HTTP `400|403|404|410`, invalid content-type retries, and `forceRefresh` so
+      blocked InnerTube streams immediately fall back to `yt-dlp.exe` without retry loops.
+  - **Automatic Bounded 512 MB LRU Disk Audio Cache (`src/audio_cache.rs`, `src/server.rs`, `src/main.rs`)**:
+    - Added `AudioCacheManager` storing played tracks under `data/audio-cache/` with SHA-256
+      generated filenames, `data/audio-cache.json` index, `512 MB` total cap, `40 MB` single-track
+      cap, `16 KB` minimum integrity check, `400`-track cap, `Content-Length` truncation rejection,
+      atomic `.part` rename, startup orphan/missing-file pruning, and LRU eviction by
+      `last_accessed_at` (with throttled access-timestamp persistence).
+    - Wired `audio_cache` into `AppState`: `/api/resolve` and `/api/stream/{id}` serve cached
+      tracks directly via `serve_local_audio` (HTTP 206 byte-ranges from disk, `"sourceType": "cache"`),
+      non-HEAD remote streams trigger deduplicated non-blocking `cache_in_background`,
+      `forceRefresh` invalidates cached entries, `/api/prefetch` skips already-cached/offline IDs,
+      `/api/sponsorblock` checks `audio_cache` for `youtube_id`, and `/api/health` exposes
+      `audioCacheCount`/`audioCacheBytes`.
+  - **Verification**: `cargo check -j 4` (0 warnings in touched files), `cargo test -j 4` (`84/84`,
+    including 3 InnerTube parser/guard tests and 5 disk cache/LRU/mock-HTTP background tests), and
+    `node --test pwa/tests/pwa.test.mjs` (`22/22`) all green.
+
 - **2026-12-11** — Windows Desktop Library Render Performance Fix (`fix/pc-library-render-performance`):
   - **Root causes fixed (`web/app.js`, `web/pulse-engine.js`, `web/styles.css`)**:
     - Replaced `O(N²)` `isTrackLiked()` linear scans with a memoized `Set` (`getLikedIdSet()`),
