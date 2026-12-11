@@ -469,7 +469,7 @@ fun NowPlayingOverlay(
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Playing 30s preview",
+                                text = if (playback.isAutoRetryingPreview) "Retrying full track..." else "Playing 30s preview",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = theme.textPrimary,
                                 maxLines = 1,
@@ -483,15 +483,28 @@ fun NowPlayingOverlay(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        TextButton(
-                            onClick = onRetryFullStream,
-                            enabled = !playback.isResolving
-                        ) {
-                            Text(
-                                text = "Retry",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = theme.warning
-                            )
+                        if (playback.isAutoRetryingPreview) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    color = theme.warning,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else {
+                            TextButton(
+                                onClick = onRetryFullStream,
+                                enabled = !playback.isResolving
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = theme.warning
+                                )
+                            }
                         }
                     }
                 }

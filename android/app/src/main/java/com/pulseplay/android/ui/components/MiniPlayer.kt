@@ -125,7 +125,7 @@ fun MiniPlayerBar(
                             shape = RoundedCornerShape(999.dp)
                         ) {
                             Text(
-                                text = "30s preview",
+                                text = if (playback.isAutoRetryingPreview) "Retrying..." else "30s preview",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = theme.warning,
                                 maxLines = 1,
