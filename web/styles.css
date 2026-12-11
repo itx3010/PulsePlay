@@ -1129,13 +1129,16 @@ html, body {
 .tr-hero-badge { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
 .pill-tag { background: var(--accent-tint); color: var(--accent); font-weight: 700; padding: 3px 10px; border-radius: 999px; }
 
-/* Track Table + Animated Equalizer Bars on Playing Track */
-.track-table { width: 100%; border-collapse: collapse; }
+.track-table-wrap { contain: layout style; }
+.track-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .track-table th { text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); padding: 0 10px 10px; border-bottom: 1px solid var(--stroke); }
 .track-table th.idx, .track-table td.idx { width: 42px; text-align: center; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.track-table th.tr-col-album, .track-table td.tr-album { width: 26%; }
+.track-table th.tr-actions, .track-table td.tr-actions { width: 164px; }
+.track-table.compact td.tr-actions { width: 132px; }
 .track-table th.num, .track-table td.num { width: 64px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 
-.track-row { cursor: pointer; transition: background 100ms ease; }
+.track-row { cursor: pointer; transition: background 100ms ease; contain: style; }
 .track-row:hover, .track-row:focus-within { background: rgba(255, 255, 255, 0.06); }
 .track-row.playing { background: rgba(var(--dynamic-rgb), 0.1); }
 .track-row.playing .tr-title { color: var(--accent); font-weight: 700; }
@@ -1174,19 +1177,38 @@ html, body {
 .tr-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .tr-thumb { width: 42px; height: 42px; border-radius: 6px; background: var(--bg-elevated); flex-shrink: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
 .tr-thumb img { width: 100%; height: 100%; object-fit: cover; }
-.tr-text { min-width: 0; }
-.tr-title { font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
+.tr-text { min-width: 0; flex: 1; }
+.tr-title { font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 
-.artist-inline-btn { appearance: none; border: 0; background: transparent; padding: 0; font: inherit; font-size: 12px; color: var(--text-secondary); cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; display: inline-block; }
+.artist-inline-btn { appearance: none; border: 0; background: transparent; padding: 0; font: inherit; font-size: 12px; color: var(--text-secondary); cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; display: inline-block; }
 .artist-inline-btn:hover { color: var(--text-primary); text-decoration: underline; }
-.tr-album { color: var(--text-secondary); font-size: 13px; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tr-actions { width: 72px; text-align: right; white-space: nowrap; }
+.tr-album { color: var(--text-secondary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tr-actions { text-align: right; white-space: nowrap; }
 .tr-actions .icon-btn { opacity: 0; }
 .track-row:hover .tr-actions .icon-btn,
 .track-row:focus-within .tr-actions .icon-btn,
 .tr-actions .heart-btn.liked { opacity: 1; }
 .heart-btn.liked { color: var(--accent); }
 .heart-btn.liked svg { fill: var(--accent); stroke: var(--accent); }
+
+.track-table-more {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 10px 6px;
+    border-top: 1px solid var(--stroke);
+    margin-top: 4px;
+}
+.track-table-more-status {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.track-table-more-btn {
+    padding: 6px 14px;
+    font-size: 12px;
+}
 
 /* Right Panel */
 .rp-head { padding: 12px 12px 10px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--stroke); }
@@ -1222,7 +1244,8 @@ html, body {
 .artist-about-name { font-family: var(--font-display); font-size: 16px; font-weight: 800; }
 .artist-about-fans { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 
-.q-item { padding: 7px 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 10px; }
+.q-list { display: flex; flex-direction: column; gap: 2px; contain: layout style; }
+.q-item { padding: 7px 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 10px; content-visibility: auto; contain-intrinsic-size: auto 52px; }
 .q-item:hover { background: var(--bg-hover); }
 .q-item.active { background: var(--accent-tint); }
 .q-item.active .q-title { color: var(--accent); }
@@ -1231,6 +1254,36 @@ html, body {
 .q-text { min-width: 0; }
 .q-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .q-artist { font-size: 11px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.q-more-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 4px;
+}
+.q-more-status {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.q-more-btn {
+    appearance: none;
+    border: 1px solid var(--stroke);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.q-more-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--stroke-strong);
+}
 
 /* Glassmorphic Beat-Reactive Bottom Mini-Player */
 .sp-player {

@@ -679,32 +679,47 @@ function el(tag, attrs = {}, ...children) {
     return node;
 }
 
+const svgTemplateCache = new Map();
+
+function cloneCachedSvg(key, buildFn) {
+    let tpl = svgTemplateCache.get(key);
+    if (!tpl) {
+        tpl = buildFn();
+        svgTemplateCache.set(key, tpl);
+    }
+    return tpl.cloneNode(true);
+}
+
 function svgPlay(size = 18) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const s = document.createElementNS(ns, 'svg');
-    s.setAttribute('viewBox', '0 0 20 20');
-    s.setAttribute('width', String(size));
-    s.setAttribute('height', String(size));
-    s.setAttribute('fill', 'currentColor');
-    const p = document.createElementNS(ns, 'polygon');
-    p.setAttribute('points', '6,4 16.5,10 6,16');
-    s.appendChild(p);
-    return s;
+    return cloneCachedSvg(`play:${size}`, () => {
+        const ns = 'http://www.w3.org/2000/svg';
+        const s = document.createElementNS(ns, 'svg');
+        s.setAttribute('viewBox', '0 0 20 20');
+        s.setAttribute('width', String(size));
+        s.setAttribute('height', String(size));
+        s.setAttribute('fill', 'currentColor');
+        const p = document.createElementNS(ns, 'polygon');
+        p.setAttribute('points', '6,4 16.5,10 6,16');
+        s.appendChild(p);
+        return s;
+    });
 }
 
 function svgHeart(size = 15, filled = false) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const s = document.createElementNS(ns, 'svg');
-    s.setAttribute('viewBox', '0 0 20 20');
-    s.setAttribute('width', String(size));
-    s.setAttribute('height', String(size));
-    s.setAttribute('fill', filled ? 'currentColor' : 'none');
-    s.setAttribute('stroke', 'currentColor');
-    s.setAttribute('stroke-width', '1.8');
-    const p = document.createElementNS(ns, 'path');
-    p.setAttribute('d', 'M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z');
-    s.appendChild(p);
-    return s;
+    return cloneCachedSvg(`heart:${size}:${filled ? 1 : 0}`, () => {
+        const ns = 'http://www.w3.org/2000/svg';
+        const s = document.createElementNS(ns, 'svg');
+        s.setAttribute('viewBox', '0 0 20 20');
+        s.setAttribute('width', String(size));
+        s.setAttribute('height', String(size));
+        s.setAttribute('fill', filled ? 'currentColor' : 'none');
+        s.setAttribute('stroke', 'currentColor');
+        s.setAttribute('stroke-width', '1.8');
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', 'M10 16.5L4.2 11C2.6 9.4 2.6 6.8 4.3 5.2C5.9 3.7 8.4 4 10 5.8C11.6 4 14.1 3.7 15.7 5.2C17.4 6.8 17.4 9.4 15.8 11L10 16.5Z');
+        s.appendChild(p);
+        return s;
+    });
 }
 
 function formatMs(ms) {
@@ -1119,8 +1134,33 @@ async function api(path, options = {}) {
     return data;
 }
 
+let likedIdSet = new Set();
+let likedTracksCacheRef = null;
+let likedTracksCacheLen = -1;
+
+function getLikedIdSet() {
+    const list = state.library?.likedTracks;
+    if (!Array.isArray(list)) {
+        if (likedIdSet.size > 0) likedIdSet = new Set();
+        likedTracksCacheRef = null;
+        likedTracksCacheLen = 0;
+        return likedIdSet;
+    }
+    if (list !== likedTracksCacheRef || list.length !== likedTracksCacheLen) {
+        likedIdSet = new Set();
+        for (let i = 0; i < list.length; i++) {
+            const id = list[i]?.id;
+            if (id) likedIdSet.add(id);
+        }
+        likedTracksCacheRef = list;
+        likedTracksCacheLen = list.length;
+    }
+    return likedIdSet;
+}
+
 function isTrackLiked(trackId) {
-    return (state.library.likedTracks || []).some((t) => t.id === trackId);
+    if (!trackId) return false;
+    return getLikedIdSet().has(trackId);
 }
 
 async function toggleLikeTrack(track) {
@@ -1165,6 +1205,7 @@ function applyThemeToDocument(themeId, customCss) {
     }
     const styleEl = document.getElementById('user-custom-css');
     if (styleEl) styleEl.textContent = customCss || '';
+    pulseEngine?.refreshThemeColors(true);
 }
 
 function createPulseLoader(label = 'Tuning the beat...') {
@@ -1200,6 +1241,7 @@ async function adaptAccentToAlbumArt(imageUrl) {
         const chosen = THEMES.find((t) => t.id === state.settings.theme) || THEMES[0];
         document.documentElement.style.setProperty('--dynamic-rgb', chosen.rgb);
     }
+    pulseEngine?.refreshThemeColors(true);
 }
 
 function syncEqualizerState() {
@@ -1287,44 +1329,48 @@ function formatBytes(bytes) {
 }
 
 function svgRadio(size = 15) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 20 20');
-    svg.setAttribute('width', String(size));
-    svg.setAttribute('height', String(size));
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.7');
-    svg.setAttribute('stroke-linecap', 'round');
-    const c = document.createElementNS(ns, 'circle');
-    c.setAttribute('cx', '10');
-    c.setAttribute('cy', '10');
-    c.setAttribute('r', '2');
-    c.setAttribute('fill', 'currentColor');
-    c.setAttribute('stroke', 'none');
-    const p1 = document.createElementNS(ns, 'path');
-    p1.setAttribute('d', 'M6.8 6.8a4.6 4.6 0 0 0 0 6.4M13.2 6.8a4.6 4.6 0 0 1 0 6.4');
-    const p2 = document.createElementNS(ns, 'path');
-    p2.setAttribute('d', 'M4.2 4.2a8.2 8.2 0 0 0 0 11.6M15.8 4.2a8.2 8.2 0 0 1 0 11.6');
-    svg.append(c, p1, p2);
-    return svg;
+    return cloneCachedSvg(`radio:${size}`, () => {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 20 20');
+        svg.setAttribute('width', String(size));
+        svg.setAttribute('height', String(size));
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '1.7');
+        svg.setAttribute('stroke-linecap', 'round');
+        const c = document.createElementNS(ns, 'circle');
+        c.setAttribute('cx', '10');
+        c.setAttribute('cy', '10');
+        c.setAttribute('r', '2');
+        c.setAttribute('fill', 'currentColor');
+        c.setAttribute('stroke', 'none');
+        const p1 = document.createElementNS(ns, 'path');
+        p1.setAttribute('d', 'M6.8 6.8a4.6 4.6 0 0 0 0 6.4M13.2 6.8a4.6 4.6 0 0 1 0 6.4');
+        const p2 = document.createElementNS(ns, 'path');
+        p2.setAttribute('d', 'M4.2 4.2a8.2 8.2 0 0 0 0 11.6M15.8 4.2a8.2 8.2 0 0 1 0 11.6');
+        svg.append(c, p1, p2);
+        return svg;
+    });
 }
 
 function svgDownload(size = 15, pinned = false) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const s = document.createElementNS(ns, 'svg');
-    s.setAttribute('viewBox', '0 0 20 20');
-    s.setAttribute('width', String(size));
-    s.setAttribute('height', String(size));
-    s.setAttribute('fill', 'none');
-    s.setAttribute('stroke', 'currentColor');
-    s.setAttribute('stroke-width', '1.9');
-    s.setAttribute('stroke-linecap', 'round');
-    s.setAttribute('stroke-linejoin', 'round');
-    const p = document.createElementNS(ns, 'path');
-    p.setAttribute('d', pinned ? 'M4.5 10.5L8.2 14.2L15.5 6.5' : 'M10 3.5V12.5M6.5 9.5L10 13L13.5 9.5M4 15.5H16');
-    s.appendChild(p);
-    return s;
+    return cloneCachedSvg(`download:${size}:${pinned ? 1 : 0}`, () => {
+        const ns = 'http://www.w3.org/2000/svg';
+        const s = document.createElementNS(ns, 'svg');
+        s.setAttribute('viewBox', '0 0 20 20');
+        s.setAttribute('width', String(size));
+        s.setAttribute('height', String(size));
+        s.setAttribute('fill', 'none');
+        s.setAttribute('stroke', 'currentColor');
+        s.setAttribute('stroke-width', '1.9');
+        s.setAttribute('stroke-linecap', 'round');
+        s.setAttribute('stroke-linejoin', 'round');
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', pinned ? 'M4.5 10.5L8.2 14.2L15.5 6.5' : 'M10 3.5V12.5M6.5 9.5L10 13L13.5 9.5M4 15.5H16');
+        s.appendChild(p);
+        return s;
+    });
 }
 
 function isTrackOffline(trackId) {
@@ -1722,8 +1768,63 @@ async function startTrackRadio(track) {
     }
 }
 
-function renderQueue() {
+const QUEUE_WINDOW_BEFORE = 12;
+const QUEUE_CHUNK_SIZE = 80;
+let queueRenderDirty = false;
+let queueChunkObserver = null;
+let queueDelegatedBound = false;
+
+function resetQueueObserver() {
+    if (queueChunkObserver) {
+        queueChunkObserver.disconnect();
+        queueChunkObserver = null;
+    }
+}
+
+function buildQueueRow(t, i) {
+    const thumb = el('div', { className: 'q-thumb' });
+    if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy', decoding: 'async' }));
+    return el(
+        'div',
+        {
+            className: `q-item${i === state.queueIndex ? ' active' : ''}`,
+            'data-q-idx': String(i),
+        },
+        thumb,
+        el(
+            'div',
+            { className: 'q-text' },
+            el(
+                'div',
+                { className: 'q-title-row' },
+                el('span', { className: 'q-title', text: t.title }),
+                t.autoQueued ? el('span', { className: 'q-radio-chip', text: 'Radio' }) : null
+            ),
+            el('div', { className: 'q-artist', text: t.artist })
+        )
+    );
+}
+
+function renderQueue(force = false) {
     queueCountEl.textContent = String(state.queue.length);
+    if (!force && (!state.rightPanelOpen || state.rightTab !== 'queue')) {
+        queueRenderDirty = true;
+        resetQueueObserver();
+        return;
+    }
+    queueRenderDirty = false;
+    resetQueueObserver();
+    if (!queueDelegatedBound && rpQueueBody) {
+        queueDelegatedBound = true;
+        rpQueueBody.addEventListener('click', (ev) => {
+            const item = ev.target.closest('.q-item[data-q-idx]');
+            if (!item || !rpQueueBody.contains(item)) return;
+            const idx = Number(item.dataset.qIdx);
+            if (Number.isInteger(idx) && state.queue[idx]) {
+                playQueueIndex(idx);
+            }
+        });
+    }
     rpQueueBody.textContent = '';
 
     const autoplayOn = state.settings.autoplayEnabled !== false;
@@ -1754,35 +1855,101 @@ function renderQueue() {
     );
     rpQueueBody.appendChild(autoHeader);
 
-    if (state.queue.length === 0) {
+    const total = state.queue.length;
+    if (total === 0) {
         rpQueueBody.appendChild(el('div', { className: 'empty-box' }, el('p', { text: 'Your queue is empty.' })));
         return;
     }
-    state.queue.forEach((t, i) => {
-        const thumb = el('div', { className: 'q-thumb' });
-        if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy' }));
-        rpQueueBody.appendChild(
-            el(
-                'div',
-                {
-                    className: `q-item${i === state.queueIndex ? ' active' : ''}`,
-                    onclick: () => playQueueIndex(i),
+
+    let windowStart =
+        total > QUEUE_CHUNK_SIZE && state.queueIndex > QUEUE_WINDOW_BEFORE * 2
+            ? Math.max(0, state.queueIndex - QUEUE_WINDOW_BEFORE)
+            : 0;
+    let windowEnd = Math.min(total, windowStart + QUEUE_CHUNK_SIZE);
+
+    const listHost = el('div', { className: 'q-list' });
+    let earlierBar = null;
+    if (windowStart > 0) {
+        const earlierBtn = el('button', {
+            className: 'q-more-btn',
+            type: 'button',
+            text: `Show earlier tracks (${windowStart} above)`,
+            onclick: () => {
+                const nextStart = Math.max(0, windowStart - QUEUE_CHUNK_SIZE);
+                const prevHeight = rpQueueBody.scrollHeight;
+                const frag = document.createDocumentFragment();
+                for (let i = nextStart; i < windowStart; i++) {
+                    frag.appendChild(buildQueueRow(state.queue[i], i));
+                }
+                listHost.insertBefore(frag, listHost.firstChild);
+                windowStart = nextStart;
+                rpQueueBody.scrollTop += rpQueueBody.scrollHeight - prevHeight;
+                if (windowStart === 0) {
+                    earlierBar?.remove();
+                    earlierBar = null;
+                } else {
+                    earlierBtn.textContent = `Show earlier tracks (${windowStart} above)`;
+                }
+            },
+        });
+        earlierBar = el('div', { className: 'q-more-bar' }, earlierBtn);
+        rpQueueBody.appendChild(earlierBar);
+    }
+
+    const initialFrag = document.createDocumentFragment();
+    for (let i = windowStart; i < windowEnd; i++) {
+        initialFrag.appendChild(buildQueueRow(state.queue[i], i));
+    }
+    listHost.appendChild(initialFrag);
+    rpQueueBody.appendChild(listHost);
+
+    if (windowEnd < total) {
+        const moreStatus = el('span', { className: 'q-more-status' });
+        const moreBtn = el('button', {
+            className: 'q-more-btn',
+            type: 'button',
+            text: 'Load more',
+        });
+        const moreBar = el('div', { className: 'q-more-bar' }, moreStatus, moreBtn);
+        const updateMoreLabel = () => {
+            moreStatus.textContent = `Showing ${windowEnd - windowStart} of ${total}`;
+        };
+        const appendQueueChunk = () => {
+            if (windowEnd >= state.queue.length) {
+                resetQueueObserver();
+                moreBar.remove();
+                return;
+            }
+            const nextEnd = Math.min(state.queue.length, windowEnd + QUEUE_CHUNK_SIZE);
+            const frag = document.createDocumentFragment();
+            for (let i = windowEnd; i < nextEnd; i++) {
+                frag.appendChild(buildQueueRow(state.queue[i], i));
+            }
+            listHost.appendChild(frag);
+            windowEnd = nextEnd;
+            if (windowEnd >= state.queue.length) {
+                resetQueueObserver();
+                moreBar.remove();
+            } else {
+                updateMoreLabel();
+            }
+        };
+        moreBtn.addEventListener('click', appendQueueChunk);
+        updateMoreLabel();
+        rpQueueBody.appendChild(moreBar);
+
+        if (typeof IntersectionObserver === 'function') {
+            queueChunkObserver = new IntersectionObserver(
+                (entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) {
+                        appendQueueChunk();
+                    }
                 },
-                thumb,
-                el(
-                    'div',
-                    { className: 'q-text' },
-                    el(
-                        'div',
-                        { className: 'q-title-row' },
-                        el('span', { className: 'q-title', text: t.title }),
-                        t.autoQueued ? el('span', { className: 'q-radio-chip', text: 'Radio' }) : null
-                    ),
-                    el('div', { className: 'q-artist', text: t.artist })
-                )
-            )
-        );
-    });
+                { root: rpQueueBody, rootMargin: '300px 0px' }
+            );
+            queueChunkObserver.observe(moreBar);
+        }
+    }
 }
 
 function makeLyricsTrackKey(track) {
@@ -2000,6 +2167,8 @@ function setRightPanel(open, tab = state.rightTab) {
     if (open && tab === 'lyrics') {
         loadLyricsForTrack(currentTrack());
         syncLyricsActiveLine((audioEl.currentTime || 0) * 1000, true);
+    } else if (open && tab === 'queue' && queueRenderDirty) {
+        renderQueue(true);
     }
 }
 
@@ -2023,6 +2192,7 @@ let serialPrefetchRunning = false;
 const serialPrefetchQueue = [];
 let visibleRowObserver = null;
 const visibleRowTrackMap = new WeakMap();
+const activeViewObservers = [];
 const pendingVisibleTracks = [];
 
 const prebufferedNext = {
@@ -2217,6 +2387,10 @@ function resetVisibleTrackObserver() {
     if (visibleRowObserver) {
         visibleRowObserver.disconnect();
         visibleRowObserver = null;
+    }
+    while (activeViewObservers.length > 0) {
+        const obs = activeViewObservers.pop();
+        obs?.disconnect();
     }
     if (visiblePrefetchTimer) {
         clearTimeout(visiblePrefetchTimer);
@@ -2829,26 +3003,41 @@ function togglePlayPause() {
     }
 }
 
+function setTrackRowPlayingState(row, isPlaying) {
+    row.classList.toggle('playing', isPlaying);
+    const idxCell = row.querySelector('td.idx');
+    if (!idxCell) return;
+    const existingEq = idxCell.querySelector('.eq-bars');
+    const numSpan = idxCell.querySelector('.idx-num');
+    if (isPlaying) {
+        if (!existingEq) {
+            if (numSpan) numSpan.classList.add('hidden');
+            const eq = el('span', { className: `eq-bars${audioEl.paused ? ' paused' : ''}`, 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span'));
+            idxCell.insertBefore(eq, idxCell.firstChild);
+        } else {
+            existingEq.classList.toggle('paused', audioEl.paused);
+        }
+    } else if (existingEq) {
+        existingEq.remove();
+        if (numSpan) numSpan.classList.remove('hidden');
+    }
+}
+
 function highlightPlayingRows() {
     const activeId = currentTrack()?.id || '';
-    document.querySelectorAll('.track-row').forEach((row) => {
-        const isPlaying = row.dataset.trackId === activeId;
-        row.classList.toggle('playing', isPlaying);
-        const idxCell = row.querySelector('td.idx');
-        if (idxCell) {
-            const existingEq = idxCell.querySelector('.eq-bars');
-            const numSpan = idxCell.querySelector('.idx-num');
-            if (isPlaying && !existingEq) {
-                if (numSpan) numSpan.classList.add('hidden');
-                const eq = el('span', { className: `eq-bars${audioEl.paused ? ' paused' : ''}`, 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span'));
-                idxCell.insertBefore(eq, idxCell.firstChild);
-            } else if (!isPlaying && existingEq) {
-                existingEq.remove();
-                if (numSpan) numSpan.classList.remove('hidden');
-            }
+    document.querySelectorAll('.track-row.playing').forEach((row) => {
+        if (row.dataset.trackId !== activeId) {
+            setTrackRowPlayingState(row, false);
         }
     });
+    if (activeId) {
+        document.querySelectorAll(`.track-row[data-track-id="${CSS.escape(activeId)}"]`).forEach((row) => {
+            setTrackRowPlayingState(row, true);
+        });
+    }
 }
+
+let lastSidebarPlaylistsKey = '';
 
 function renderSidebar() {
     const likedCount = state.library.likedTracks?.length || 0;
@@ -2873,30 +3062,47 @@ function renderSidebar() {
     document.getElementById('btn-nav-stats')?.classList.toggle('active', state.view === 'stats');
     document.getElementById('btn-home-round').classList.toggle('active', state.view === 'home');
 
-    sidebarPlaylists.textContent = '';
-    for (const pl of state.library.playlists || []) {
-        const thumb = el('span', { className: 'lib-thumb' });
-        if (pl.image) thumb.appendChild(el('img', { src: pl.image, alt: '', loading: 'lazy' }));
-        else thumb.textContent = pl.name.slice(0, 2).toUpperCase();
+    const playlists = state.library.playlists || [];
+    let playlistsKey = String(playlists.length);
+    for (let i = 0; i < playlists.length; i++) {
+        const pl = playlists[i];
+        playlistsKey += `|${pl.id}:${pl.name}:${pl.image || ''}:${pl.tracks?.length || 0}`;
+    }
+    if (playlistsKey !== lastSidebarPlaylistsKey) {
+        lastSidebarPlaylistsKey = playlistsKey;
+        sidebarPlaylists.textContent = '';
+        const frag = document.createDocumentFragment();
+        for (const pl of playlists) {
+            const thumb = el('span', { className: 'lib-thumb' });
+            if (pl.image) thumb.appendChild(el('img', { src: pl.image, alt: '', loading: 'lazy', decoding: 'async' }));
+            else thumb.textContent = pl.name.slice(0, 2).toUpperCase();
 
-        sidebarPlaylists.appendChild(
-            el(
-                'button',
-                {
-                    className: `lib-row${state.view === 'playlist' && state.activePlaylistId === pl.id ? ' active' : ''}`,
-                    type: 'button',
-                    title: pl.name,
-                    onclick: () => navigate('playlist', pl.id),
-                },
-                thumb,
+            frag.appendChild(
                 el(
-                    'span',
-                    { className: 'lib-row-text' },
-                    el('span', { className: 'lib-row-name', text: pl.name }),
-                    el('span', { className: 'lib-row-sub', text: `Playlist • ${pl.tracks?.length || 0} songs` })
+                    'button',
+                    {
+                        className: `lib-row${state.view === 'playlist' && state.activePlaylistId === pl.id ? ' active' : ''}`,
+                        'data-playlist-id': pl.id,
+                        type: 'button',
+                        title: pl.name,
+                        onclick: () => navigate('playlist', pl.id),
+                    },
+                    thumb,
+                    el(
+                        'span',
+                        { className: 'lib-row-text' },
+                        el('span', { className: 'lib-row-name', text: pl.name }),
+                        el('span', { className: 'lib-row-sub', text: `Playlist • ${pl.tracks?.length || 0} songs` })
+                    )
                 )
-            )
-        );
+            );
+        }
+        sidebarPlaylists.appendChild(frag);
+    } else {
+        const activeId = state.view === 'playlist' ? state.activePlaylistId : '';
+        sidebarPlaylists.querySelectorAll('.lib-row[data-playlist-id]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.playlistId === activeId);
+        });
     }
 
     const accName = document.getElementById('account-name');
@@ -3188,10 +3394,13 @@ function buildAlbumCard(album) {
     );
 }
 
+const TRACK_TABLE_INITIAL_BATCH = 60;
+const TRACK_TABLE_CHUNK_SIZE = 60;
+
 function buildTrackTable(tracks, compact = false, opts = {}) {
-    const activeId = currentTrack()?.id || '';
+    const list = Array.isArray(tracks) ? tracks : [];
     const removePlaylistId = opts.playlistId || '';
-    const table = el('table', { className: 'track-table' });
+    const table = el('table', { className: compact ? 'track-table compact' : 'track-table' });
     if (!compact) {
         table.appendChild(
             el(
@@ -3202,7 +3411,7 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
                     {},
                     el('th', { className: 'idx', text: '#' }),
                     el('th', { text: 'Title' }),
-                    el('th', { text: 'Album' }),
+                    el('th', { className: 'tr-col-album', text: 'Album' }),
                     el('th', { className: 'tr-actions', text: '' }),
                     el('th', { className: 'num', text: 'Time' })
                 )
@@ -3211,23 +3420,90 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
     }
     const tbody = el('tbody');
 
-    tracks.forEach((t, idx) => {
+    let hoveredRow = null;
+    tbody.addEventListener('pointerover', (ev) => {
+        const row = ev.target.closest('.track-row');
+        if (!row || row === hoveredRow || !tbody.contains(row)) return;
+        if (hoveredRow) {
+            const prevTrack = list[Number(hoveredRow.dataset.rowIdx)];
+            if (prevTrack) cancelHoverPrefetch(prevTrack);
+        }
+        hoveredRow = row;
+        const track = list[Number(row.dataset.rowIdx)];
+        if (track) scheduleHoverPrefetch(track);
+    });
+    tbody.addEventListener('pointerout', (ev) => {
+        if (!hoveredRow) return;
+        if (ev.relatedTarget && hoveredRow.contains(ev.relatedTarget)) return;
+        const track = list[Number(hoveredRow.dataset.rowIdx)];
+        if (track) cancelHoverPrefetch(track);
+        hoveredRow = null;
+    });
+    tbody.addEventListener('focusin', (ev) => {
+        const row = ev.target;
+        if (!row?.classList?.contains('track-row')) return;
+        const track = list[Number(row.dataset.rowIdx)];
+        if (track) scheduleHoverPrefetch(track, 120);
+    });
+    tbody.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter') return;
+        const row = ev.target;
+        if (!row?.classList?.contains('track-row')) return;
+        const idx = Number(row.dataset.rowIdx);
+        if (Number.isInteger(idx) && list[idx]) playTrackList(list, idx);
+    });
+    tbody.addEventListener('click', async (ev) => {
+        const actionEl = ev.target.closest('[data-action]');
+        const row = ev.target.closest('.track-row');
+        if (!row || !tbody.contains(row)) return;
+        const idx = Number(row.dataset.rowIdx);
+        const t = list[idx];
+        if (!t) return;
+        if (actionEl && tbody.contains(actionEl)) {
+            ev.stopPropagation();
+            const action = actionEl.dataset.action;
+            if (action === 'like') {
+                toggleLikeTrack(t);
+            } else if (action === 'radio') {
+                startTrackRadio(t);
+            } else if (action === 'download') {
+                toggleOfflineTrack(t);
+            } else if (action === 'add-playlist') {
+                openAddToPlaylistModal(t);
+            } else if (action === 'artist') {
+                openArtistPage({ id: t.artistId, name: t.artist });
+            } else if (action === 'remove-playlist' && removePlaylistId) {
+                try {
+                    const res = await api('/api/playlist/remove-track', {
+                        method: 'POST',
+                        body: JSON.stringify({ playlistId: removePlaylistId, trackId: t.id }),
+                    });
+                    state.library = res.library;
+                    refreshAfterPlaylistChange();
+                    toast(`Removed "${t.title}" from playlist`);
+                } catch (err) {
+                    toast(err.message || 'Could not remove track.', true);
+                }
+            }
+            return;
+        }
+        playTrackList(list, idx);
+    });
+
+    const buildRow = (t, idx, currentActiveId, currentLikedSet) => {
         const thumb = el('div', { className: 'tr-thumb' });
-        if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy' }));
+        if (t.image) thumb.appendChild(el('img', { src: t.image, alt: '', loading: 'lazy', decoding: 'async' }));
         else thumb.textContent = String(idx + 1);
 
-        const liked = isTrackLiked(t.id);
+        const liked = Boolean(t.id && currentLikedSet.has(t.id));
         const heartBtn = el(
             'button',
             {
                 className: `icon-btn sm heart-btn${liked ? ' liked' : ''}`,
                 'data-track-id': t.id,
+                'data-action': 'like',
                 type: 'button',
                 title: liked ? 'Remove from Liked Songs' : 'Save to Liked Songs',
-                onclick: (ev) => {
-                    ev.stopPropagation();
-                    toggleLikeTrack(t);
-                },
             },
             svgHeart(15, liked)
         );
@@ -3236,12 +3512,9 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
             'button',
             {
                 className: 'icon-btn sm',
+                'data-action': 'radio',
                 type: 'button',
                 title: 'Start Radio from this song',
-                onclick: (ev) => {
-                    ev.stopPropagation();
-                    startTrackRadio(t);
-                },
             },
             svgRadio(14)
         );
@@ -3250,12 +3523,9 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
             'button',
             {
                 className: 'icon-btn sm',
+                'data-action': 'add-playlist',
                 type: 'button',
                 title: 'Add to Playlist',
-                onclick: (ev) => {
-                    ev.stopPropagation();
-                    openAddToPlaylistModal(t);
-                },
             },
             '+'
         );
@@ -3268,11 +3538,8 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
                 className: `icon-btn sm dl-btn${pinnedOffline ? ' pinned' : ''}${busyOffline ? ' busy' : ''}`,
                 type: 'button',
                 'data-track-id': t.id,
+                'data-action': 'download',
                 title: pinnedOffline ? 'Remove Offline Copy' : 'Download for Offline Playback',
-                onclick: (ev) => {
-                    ev.stopPropagation();
-                    toggleOfflineTrack(t);
-                },
             },
             svgDownload(14, pinnedOffline)
         );
@@ -3282,22 +3549,9 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
                   'button',
                   {
                       className: 'icon-btn sm',
+                      'data-action': 'remove-playlist',
                       type: 'button',
                       title: 'Remove from Playlist',
-                      onclick: async (ev) => {
-                          ev.stopPropagation();
-                          try {
-                              const res = await api('/api/playlist/remove-track', {
-                                  method: 'POST',
-                                  body: JSON.stringify({ playlistId: removePlaylistId, trackId: t.id }),
-                              });
-                              state.library = res.library;
-                              refreshAfterPlaylistChange();
-                              toast(`Removed "${t.title}" from playlist`);
-                          } catch (err) {
-                              toast(err.message || 'Could not remove track.', true);
-                          }
-                      },
                   },
                   '×'
               )
@@ -3305,37 +3559,29 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
 
         const artistBtn = el('button', {
             className: 'artist-inline-btn',
+            'data-action': 'artist',
             type: 'button',
             title: `Open artist ${t.artist}`,
             text: t.artist,
-            onclick: (ev) => {
-                ev.stopPropagation();
-                openArtistPage({ id: t.artistId, name: t.artist });
-            },
         });
 
-        const row = el(
+        const isPlaying = t.id === currentActiveId;
+        return el(
             'tr',
             {
-                className: `track-row${t.id === activeId ? ' playing' : ''}`,
+                className: `track-row${isPlaying ? ' playing' : ''}`,
                 'data-track-id': t.id,
+                'data-row-idx': String(idx),
                 tabindex: '0',
-                onpointerenter: () => scheduleHoverPrefetch(t),
-                onpointerleave: () => cancelHoverPrefetch(t),
-                onfocus: () => scheduleHoverPrefetch(t, 120),
-                onclick: () => playTrackList(tracks, idx),
-                onkeydown: (ev) => {
-                    if (ev.key === 'Enter') playTrackList(tracks, idx);
-                },
             },
             !compact
                 ? el(
                       'td',
                       { className: 'idx' },
-                      t.id === activeId
+                      isPlaying
                           ? el('span', { className: `eq-bars${audioEl.paused ? ' paused' : ''}`, 'aria-hidden': 'true' }, el('span'), el('span'), el('span'), el('span'))
                           : null,
-                      el('span', { className: `idx-num${t.id === activeId ? ' hidden' : ''}`, text: String(idx + 1) }),
+                      el('span', { className: `idx-num${isPlaying ? ' hidden' : ''}`, text: String(idx + 1) }),
                       el('span', { className: 'idx-play' }, svgPlay(13))
                   )
                 : null,
@@ -3353,12 +3599,77 @@ function buildTrackTable(tracks, compact = false, opts = {}) {
             el('td', { className: 'tr-actions' }, heartBtn, radioBtn, dlBtn, addPlBtn, removeBtn),
             el('td', { className: 'num', text: t.durationMs ? formatMs(t.durationMs) : '—' })
         );
-        tbody.appendChild(row);
-        observeVisibleTrackRow(row, t);
-    });
+    };
 
+    let renderedCount = 0;
+    const appendBatch = (count) => {
+        if (renderedCount >= list.length) return;
+        const end = Math.min(list.length, renderedCount + count);
+        const currentActiveId = currentTrack()?.id || '';
+        const currentLikedSet = getLikedIdSet();
+        const frag = document.createDocumentFragment();
+        for (let idx = renderedCount; idx < end; idx++) {
+            const t = list[idx];
+            const row = buildRow(t, idx, currentActiveId, currentLikedSet);
+            frag.appendChild(row);
+            observeVisibleTrackRow(row, t);
+        }
+        tbody.appendChild(frag);
+        renderedCount = end;
+    };
+
+    appendBatch(TRACK_TABLE_INITIAL_BATCH);
     table.appendChild(tbody);
-    return table;
+
+    if (renderedCount >= list.length) {
+        return table;
+    }
+
+    const wrap = el('div', { className: 'track-table-wrap' }, table);
+    const statusText = el('span', { className: 'track-table-more-status' });
+    const loadMoreBtn = el('button', {
+        className: 'btn ghost track-table-more-btn',
+        type: 'button',
+        text: 'Load more',
+    });
+    const moreBar = el('div', { className: 'track-table-more' }, statusText, loadMoreBtn);
+    let chunkObserver = null;
+
+    const updateMoreBar = () => {
+        if (renderedCount >= list.length) {
+            if (chunkObserver) {
+                chunkObserver.disconnect();
+                chunkObserver = null;
+            }
+            moreBar.remove();
+            return;
+        }
+        statusText.textContent = `Showing ${renderedCount} of ${list.length} songs`;
+    };
+
+    const loadNextChunk = () => {
+        appendBatch(TRACK_TABLE_CHUNK_SIZE);
+        updateMoreBar();
+    };
+
+    loadMoreBtn.addEventListener('click', loadNextChunk);
+    updateMoreBar();
+    wrap.appendChild(moreBar);
+
+    if (typeof IntersectionObserver === 'function') {
+        chunkObserver = new IntersectionObserver(
+            (entries) => {
+                if (entries.some((entry) => entry.isIntersecting)) {
+                    loadNextChunk();
+                }
+            },
+            { root: viewRoot, rootMargin: '600px 0px' }
+        );
+        chunkObserver.observe(moreBar);
+        activeViewObservers.push(chunkObserver);
+    }
+
+    return wrap;
 }
 
 async function openArtistPage({ id = '', name = '' }) {
@@ -5250,7 +5561,7 @@ function renderDownloadsView() {
         return;
     }
 
-    viewRoot.appendChild(createTrackTable(tracks));
+    viewRoot.appendChild(buildTrackTable(tracks));
 }
 
 let activeListeningSession = null;
