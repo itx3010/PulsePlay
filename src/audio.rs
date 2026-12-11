@@ -29,8 +29,8 @@ const NEGATIVE_YTDLP_TTL: Duration = Duration::from_secs(5);
 const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(25);
 const MIN_PREFERRED_FULL_TRACK_MS: u64 = 45_000;
 const YTDLP_EXTRACTOR_PROFILES: &[&str] = &[
-    "youtube:player_client=android_vr,android,tv_embedded,web;skip=hls,dash,translated_subs",
-    "youtube:player_client=ios,android,web_safari;skip=hls,dash,translated_subs",
+    "youtube:skip=hls,dash,translated_subs",
+    "youtube:player_client=android,web_safari;skip=hls,dash,translated_subs",
 ];
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -294,10 +294,27 @@ pub struct AudioResolver {
     http: Client,
     store: Option<Arc<JsonStore>>,
     yt_dlp_status: Mutex<Option<CachedYtDlp>>,
+    resolved_program: RwLock<Option<PathBuf>>,
     stream_cache: RwLock<HashMap<String, StreamEntry>>,
     yt_map: RwLock<HashMap<String, YtMapEntry>>,
     local_index: RwLock<Vec<LocalAudioItem>>,
     inflight: Arc<StdMutex<InflightMap>>,
+    prefetching: Arc<StdMutex<HashSet<String>>>,
+}
+
+struct PrefetchGuard {
+    set: Arc<StdMutex<HashSet<String>>>,
+    keys: Vec<String>,
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            for k in &self.keys {
+                guard.remove(k);
+            }
+        }
+    }
 }
 
 impl AudioResolver {
@@ -308,7 +325,6 @@ impl AudioResolver {
         if let Some(st) = &store {
             let saved_yt: HashMap<String, YtMapEntry> = st.read("yt-map.json");
             for (k, v) in saved_yt.into_iter().take(MAX_YT_MAP_ENTRIES) {
-                // Skip legacy keys with empty title after "::"
                 let has_title = k
                     .split_once("::")
                     .map(|(_, t)| !t.trim().is_empty())
@@ -334,10 +350,45 @@ impl AudioResolver {
             http,
             store,
             yt_dlp_status: Mutex::new(None),
+            resolved_program: RwLock::new(None),
             stream_cache: RwLock::new(stream_cache),
             yt_map: RwLock::new(yt_map),
             local_index: RwLock::new(Vec::new()),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
+            prefetching: Arc::new(StdMutex::new(HashSet::new())),
+        }
+    }
+
+    async fn resolve_yt_dlp_program(&self) -> Result<PathBuf, String> {
+        if let Ok(guard) = self.resolved_program.read() {
+            if let Some(ref p) = *guard {
+                if p == Path::new("yt-dlp") || p.is_file() {
+                    return Ok(p.clone());
+                }
+            }
+        }
+
+        let data_dir = self.store.as_deref().map(|s| s.data_dir().to_path_buf());
+        let resolved = tokio::task::spawn_blocking(move || {
+            bundled_deps::resolve_yt_dlp(data_dir.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| bundled_deps::ResolvedYtDlp::SystemPath(PathBuf::from("yt-dlp")));
+
+        match resolved {
+            bundled_deps::ResolvedYtDlp::Bundled(p) | bundled_deps::ResolvedYtDlp::Sibling(p) => {
+                if let Ok(mut guard) = self.resolved_program.write() {
+                    *guard = Some(p.clone());
+                }
+                Ok(p)
+            }
+            bundled_deps::ResolvedYtDlp::SystemPath(_) => {
+                let (status, program) = self.check_yt_dlp_inner().await;
+                if !status.available {
+                    return Err("yt-dlp is required to stream audio tracks (or configure a Local Music Folder in Settings).".to_string());
+                }
+                Ok(program)
+            }
         }
     }
 
@@ -382,6 +433,11 @@ impl AudioResolver {
                 bundled: false,
             },
         };
+        if status.available {
+            if let Ok(mut rp) = self.resolved_program.write() {
+                *rp = Some(program.clone());
+            }
+        }
         *guard = Some(CachedYtDlp {
             status: status.clone(),
             program: program.clone(),
@@ -590,10 +646,7 @@ impl AudioResolver {
         targets: &[String],
         extractor_args: &str,
     ) -> Result<Vec<ExtractedItem>, String> {
-        let (status, program) = self.check_yt_dlp_inner().await;
-        if !status.available {
-            return Err("yt-dlp is required to stream audio tracks (or configure a Local Music Folder in Settings).".to_string());
-        }
+        let program = self.resolve_yt_dlp_program().await?;
 
         let mut cmd = Command::new(&program);
         cmd.args([
@@ -716,10 +769,10 @@ impl AudioResolver {
     }
 
     pub async fn search_tracks_yt_dlp(&self, query: &str, limit: usize) -> Result<Vec<Track>, String> {
-        let (status, program) = self.check_yt_dlp_inner().await;
-        if !status.available {
-            return Err("yt-dlp is not available for live search.".to_string());
-        }
+        let program = self
+            .resolve_yt_dlp_program()
+            .await
+            .map_err(|_| "yt-dlp is not available for live search.".to_string())?;
         let safe_limit = limit.clamp(1, 20);
         let search_arg = format!("ytsearch{safe_limit}:{}", query.trim());
 
@@ -950,22 +1003,35 @@ impl AudioResolver {
         }))
         .await;
 
-        let mut batch_items: Vec<(ResolveInput, String, String, InflightGuard)> = Vec::new();
-        if let Ok(mut map) = self.inflight.lock() {
+        let mut batch_items: Vec<(ResolveInput, String, String)> = Vec::new();
+        let mut reserved_keys: Vec<String> = Vec::new();
+        {
+            let inflight_guard = self.inflight.lock().ok();
+            let mut prefetch_guard = self.prefetching.lock().ok();
             for (t, key, yt_id) in with_ids {
-                if yt_id.is_empty() || self.get_cached(&key).is_some() || map.contains_key(&key) {
+                if yt_id.is_empty() || self.get_cached(&key).is_some() {
                     continue;
                 }
-                let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx);
-                let guard = InflightGuard {
-                    map: Arc::clone(&self.inflight),
-                    key: key.clone(),
-                    tx: Some(tx),
-                };
-                batch_items.push((t, key, yt_id, guard));
+                if inflight_guard
+                    .as_ref()
+                    .map(|m| m.contains_key(&key))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(ref mut pf) = prefetch_guard {
+                    if !pf.insert(key.clone()) {
+                        continue;
+                    }
+                    reserved_keys.push(key.clone());
+                }
+                batch_items.push((t, key, yt_id));
             }
         }
+        let _prefetch_guard = PrefetchGuard {
+            set: Arc::clone(&self.prefetching),
+            keys: reserved_keys,
+        };
 
         if batch_items.is_empty() {
             return 0;
@@ -973,26 +1039,25 @@ impl AudioResolver {
 
         let urls: Vec<String> = batch_items
             .iter()
-            .map(|(_, _, yt_id, _)| format!("https://www.youtube.com/watch?v={yt_id}"))
+            .map(|(_, _, yt_id)| format!("https://www.youtube.com/watch?v={yt_id}"))
             .collect();
 
-        let extracted_res = self.extract_with_yt_dlp(&urls).await;
+        let extracted_res = self
+            .extract_with_yt_dlp_profile(&urls, YTDLP_EXTRACTOR_PROFILES[0])
+            .await;
         let mut by_id: HashMap<String, ExtractedItem> = match extracted_res {
             Ok(list) => list.into_iter().map(|e| (e.youtube_id.clone(), e)).collect(),
             Err(_) => HashMap::new(),
         };
 
         let mut ok_count = 0usize;
-        for (t, key, yt_id, guard) in batch_items {
+        for (t, key, yt_id) in batch_items {
+            if self.get_cached(&key).is_some() {
+                continue;
+            }
             if let Some(ex) = by_id.remove(&yt_id) {
-                let entry = self.insert_remote_entry(&key, &ex, &t.title, &t.artist, &yt_id);
+                let _ = self.insert_remote_entry(&key, &ex, &t.title, &t.artist, &yt_id);
                 ok_count += 1;
-                guard.complete(Ok(entry));
-            } else {
-                guard.complete(Err(format!(
-                    "Prefetch did not resolve \"{} - {}\".",
-                    t.artist, t.title
-                )));
             }
         }
         if ok_count > 0 {
@@ -1184,7 +1249,11 @@ mod tests {
     fn test_ytdlp_profiles_and_full_track_selection() {
         assert!(YTDLP_VERSION_TIMEOUT.as_secs() >= 20);
         assert!(YTDLP_EXTRACTOR_PROFILES.len() >= 2);
-        assert!(YTDLP_EXTRACTOR_PROFILES[0].contains("android_vr"));
+        assert_eq!(
+            YTDLP_EXTRACTOR_PROFILES[0],
+            "youtube:skip=hls,dash,translated_subs"
+        );
+        assert!(!YTDLP_EXTRACTOR_PROFILES[0].contains("android_vr"));
 
         let short_clip = ExtractedItem {
             youtube_id: "short000001".to_string(),
