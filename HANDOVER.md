@@ -120,6 +120,34 @@ What looked right and was wrong. One entry per trap: what happens, why, and how 
 Newest first. One entry per change that a later reader needs the story of: what was done, what
 was verified, what was left.
 
+- **2026-12-11** — Desktop & Android Next-Track Audio Pre-Buffering + Search/Scroll Serial Prefetch (`feat/prebuffer-and-search-prefetch`):
+  - **Windows Desktop (`src/audio.rs`, `src/server.rs`, `web/index.html`, `web/pulse-engine.js`, `web/app.js`)**:
+    - Added a standby `<audio id="audio-el-next">` deck connected into `PulseEngine`'s shared Web Audio
+      EQ/compressor/gain/analyser chain (`audioEls` + `setActiveAudioEl`), pre-resolving and pre-buffering
+      the next sequential queue track (+1) after playback starts and hot-swapping decks in `playQueueIndex`
+      for instant transitions (with automatic retry fallback if the pre-buffered stream errors).
+    - Serialized Rust `AudioResolver::prefetch_tracks` with `prefetch_lock` and `has_active_user_resolve`
+      yielding so background prefetches never run concurrently or compete with user clicks, and added
+      `wait: true` support to `POST /api/prefetch` so client `AbortController` cancellation drops the
+      handler and kills `yt-dlp` via `kill_on_drop(true)`.
+    - Added a cancellable serial low-priority prefetcher in `web/app.js` that pre-resolves tracks +2/+3
+      in playlists, serially pre-resolves the top 5 search results after a `300ms` settle delay, observes
+      visible rows on scroll (`IntersectionObserver`) + hover/focus, and cancels immediately on track
+      clicks, new search input, or navigation.
+  - **Android (`YouTubeAudioResolver.kt`, `PlaybackController.kt`, `PulseViewModel.kt`, `SearchScreen.kt`, `PulsePlayRoot.kt`)**:
+    - Added `activeUserResolves` yielding, `isCached`, `selectPrefetchCandidates`, and cancellable serial
+      `prefetchTracksSerially` to `YouTubeAudioResolver`.
+    - Upgraded `PlaybackController` to pre-resolve and queue the next sequential track (+1) directly onto
+      ExoPlayer (`addMediaItem`) for native gapless pre-buffering and instant `onMediaItemTransition` /
+      `skipNext()` promotion, followed by serialized pre-resolving of tracks +2 and +3, while clearing
+      queued items cleanly on shuffle/repeat/queue changes and recovering cleanly if item 1 errors.
+    - Wired `PulseViewModel` and `SearchScreen` (`LazyListState` visible-item tracking) to serially
+      pre-resolve the top 5 search results after typing settles plus visible rows on scroll, cancelling
+      immediately on typing, clearing, leaving search, or tapping any track.
+  - **Verification**: `cargo test` (`76/76`), `node --test pwa/tests/pwa.test.mjs` (`22/22`),
+    `node --check web/app.js web/pulse-engine.js`, and Android `./gradlew testDebugUnitTest` (JDK 17)
+    all green.
+
 - **2026-12-11** — Android Playback Hardening, Auto-Retry & `v1.2.4` Release (PRs #36, #37, #39):
   - **PR #36 (`fix/android-playback-hardening`)**: hardened `PlaybackController.kt` to retry fresh
     full-stream resolution once after invalidating expired cached URLs on `onPlayerError`, removed
