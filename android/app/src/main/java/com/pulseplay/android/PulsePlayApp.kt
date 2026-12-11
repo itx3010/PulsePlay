@@ -4,6 +4,7 @@ import android.app.Application
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.pulseplay.android.data.audio.AudioDiskCache
 import com.pulseplay.android.data.audio.OkHttpNewPipeDownloader
 import com.pulseplay.android.data.audio.SponsorBlockClient
 import com.pulseplay.android.data.audio.YouTubeAudioResolver
@@ -28,6 +29,8 @@ class PulsePlayApp : Application() {
     lateinit var catalog: DeezerCatalogClient
         private set
     lateinit var spotifyImporter: SpotifyImporter
+        private set
+    lateinit var audioDiskCache: AudioDiskCache
         private set
     lateinit var audioResolver: YouTubeAudioResolver
         private set
@@ -67,7 +70,9 @@ class PulsePlayApp : Application() {
         store = PulseStore(File(filesDir, "pulseplay_data"))
         catalog = DeezerCatalogClient(httpClient)
         spotifyImporter = SpotifyImporter(httpClient)
-        audioResolver = YouTubeAudioResolver(store)
+        audioDiskCache = AudioDiskCache(File(cacheDir, "audio_cache"), httpClient)
+        audioResolver = YouTubeAudioResolver(store, httpClient, audioDiskCache)
+        audioResolver.warmInnerTubeSession()
         sponsorBlockClient = SponsorBlockClient(httpClient)
         appUpdater = AppUpdater(this, httpClient)
         playbackController = PlaybackController(

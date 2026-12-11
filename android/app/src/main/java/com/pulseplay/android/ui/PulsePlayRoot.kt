@@ -266,6 +266,7 @@ fun PulsePlayRoot(viewModel: PulseViewModel) {
                             MainTab.THEMES -> ThemesSettingsScreen(
                                 settings = settings,
                                 cacheStats = ui.cacheStats,
+                                diskCacheStats = ui.diskCacheStats,
                                 updateState = updateState,
                                 onSelectTheme = viewModel::selectTheme,
                                 onToggleLiveMotion = viewModel::setLiveMotionEnabled,

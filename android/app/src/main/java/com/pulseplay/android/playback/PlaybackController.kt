@@ -21,6 +21,7 @@ import com.pulseplay.android.data.audio.SponsorBlockClient
 import com.pulseplay.android.data.audio.YouTubeAudioResolver
 import com.pulseplay.android.data.catalog.DeezerCatalogClient
 import com.pulseplay.android.data.model.RepeatMode
+import com.pulseplay.android.data.model.ResolvedAudioStream
 import com.pulseplay.android.data.model.Track
 import com.pulseplay.android.data.stats.ListeningStatsEngine
 import com.pulseplay.android.data.store.PulseStore
@@ -107,7 +108,8 @@ class PlaybackController(
         val streamUrl: String,
         val videoId: String,
         val bitrateKbps: Int,
-        val durationMs: Long
+        val durationMs: Long,
+        val stream: ResolvedAudioStream? = null
     )
 
     internal companion object {
@@ -616,9 +618,11 @@ class PlaybackController(
             var isPreviewFallback = false
             var previewReason: String? = null
             var resolvedVideoId: String? = null
+            var resolvedStream: ResolvedAudioStream? = null
             val (streamUrl, bitrate, resolvedDurMs) = resolved.fold(
                 onSuccess = { stream ->
                     resolvedVideoId = stream.videoId
+                    resolvedStream = stream
                     Triple(
                         stream.streamUrl,
                         stream.bitrateKbps,
@@ -657,6 +661,11 @@ class PlaybackController(
                 isPreview = isPreviewFallback,
                 previewReason = previewReason
             )
+
+            val fullStream = resolvedStream
+            if (!isPreviewFallback && fullStream != null) {
+                audioResolver.cacheStreamInBackground(track, fullStream)
+            }
 
             if (shouldAutoRetryPreviewFallback(track, isPreviewFallback, hasRetriedStreamForCurrentTrack)) {
                 scheduleAutoRetryFromPreview(track, token)
@@ -713,6 +722,7 @@ class PlaybackController(
                         startPositionMs = resumeMs,
                         playWhenReady = wasPlaying
                     )
+                    audioResolver.cacheStreamInBackground(track, stream)
                     val vid = stream.videoId
                     if (vid.isNotBlank() && store.settings.value.sponsorblockEnabled) {
                         sponsorJob = launch {
@@ -787,6 +797,7 @@ class PlaybackController(
                         isPreview = false,
                         previewReason = null
                     )
+                    audioResolver.cacheStreamInBackground(track, stream)
                     val vid = stream.videoId
                     if (vid.isNotBlank() && store.settings.value.sponsorblockEnabled) {
                         sponsorJob = launch {
@@ -961,6 +972,7 @@ class PlaybackController(
             )
         }
 
+        promoted.stream?.let { audioResolver.cacheStreamInBackground(promoted.track, it) }
         extractAdaptiveAccent(promoted.track.image)
         if (promoted.videoId.isNotBlank() && store.settings.value.sponsorblockEnabled) {
             sponsorJob = scope.launch {
@@ -1034,7 +1046,8 @@ class PlaybackController(
                         streamUrl = stream.streamUrl,
                         videoId = stream.videoId,
                         bitrateKbps = stream.bitrateKbps,
-                        durationMs = durMs
+                        durationMs = durMs,
+                        stream = stream
                     )
                 }
             }
